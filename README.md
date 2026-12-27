@@ -8,9 +8,11 @@ The [workstation guide](docs/workstation.md) covers the wardrobe, pack optimisat
 
 Download the installer, portable executable and SHA256SUMS.txt from the [latest GitHub release](https://github.com/Scorpion7162/vclothtool/releases/latest). Both builds are unsigned. Compare the output of `Get-FileHash` with the published checksums. The installer adds Start menu and Open With integration. The portable build runs without installation.
 
-Starting with v0.1.126, vClothTool checks GitHub in the background when it opens. If a newer version is available, choose **Yes** to download the installer. The app checks its size and SHA-256 digest before launching Setup. Save your work and close the editor before continuing. No GitHub account, GitHub CLI or separate updater is required. If you are offline, startup continues quietly. To retry, use **File → Check for updates** or **Ctrl+K → Check for GitHub updates**.
+Starting with v0.1.127, vClothTool checks GitHub in the background when it opens. When a newer release is available, choose **Yes** to update and restart. You can also use **File → Check for updates**. No installer, GitHub account or GitHub CLI is needed for these updates.
 
-If you have v0.1.125 or earlier, install the latest release manually once. Setup updates the installed app. For a portable copy, download the standalone executable separately. The offline private update channel remains available.
+The editor downloads the standalone executable, checks its size and SHA-256 digest, then asks about unsaved projects before restarting. Cancel the save prompt to stay on the current version. The application folder needs to be writable. Installed and portable copies update in place and keep their original filename. The previous executable stays in a `.vcloth-update-*` folder beside the app. If the replacement fails to open, the editor attempts to restore the previous version automatically.
+
+Users on v0.1.126 will see Setup once more. If you have v0.1.125 or earlier, download the latest release manually once. The offline private update channel remains available.
 
 ## Local Windows releases
 

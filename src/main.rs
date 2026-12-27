@@ -444,6 +444,7 @@ enum Action {
     AutoClipping,
     ThirdPartyNotices,
     GithubUpdate,
+    InstallUpdate(AnyWindowHandle),
     CheckUpdate,
     ShowUpdate,
     PreferUpdate(bool),
@@ -2067,6 +2068,7 @@ struct Studio {
     review: Option<import_review::Review>,
     import_job: std::sync::Weak<import_scan::Job>,
     texture_sizes: Option<(Arc<import_scan::Job>, Box<import_scan::SizeReview>)>,
+    pending_update: Option<updates::github::Pending>,
     scanned_import: Option<Box<import_scan::Prepared>>,
     local_copies: Option<Vec<session::LocalCopy>>,
     history_panel: Option<[Vec<String>; 2]>,
@@ -2196,6 +2198,7 @@ impl Studio {
             review: None,
             import_job: Default::default(),
             texture_sizes: None,
+            pending_update: None,
             scanned_import: None,
             local_copies: None,
             history_panel: None,
@@ -4492,7 +4495,7 @@ impl Studio {
         }
         true
     }
-    fn confirm_close(&mut self, window: Option<AnyWindowHandle>, cx: &mut Context<Self>) -> bool {
+    fn can_close(&mut self, window: Option<AnyWindowHandle>, cx: &mut Context<Self>) -> bool {
         if !self.busy {
             self.save_workspace();
             self.save_thumbnail();
@@ -4524,6 +4527,12 @@ impl Studio {
         {
             self.message = "Apply or discard texture layers before closing.".into();
             cx.notify();
+            return false;
+        }
+        true
+    }
+    fn confirm_close(&mut self, window: Option<AnyWindowHandle>, cx: &mut Context<Self>) -> bool {
+        if !self.can_close(window, cx) {
             return false;
         }
         if self.dirty || (window.is_some() && self.tabs.iter().any(|tab| tab.dirty)) {
@@ -6146,11 +6155,16 @@ impl Studio {
                 self.message = message;
                 return Ok(());
             }
-            GithubUpdate => {
-                let root = session_file()
-                    .ok_or_else(|| anyhow::anyhow!("Missing settings directory"))?
-                    .with_file_name("github-updates");
-                self.message = updates::github::check(&root, false)?;
+            GithubUpdate => return Ok(()),
+            InstallUpdate(_) => {
+                let update = self
+                    .pending_update
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("Missing update"))?;
+                if self.dirty || self.tabs.iter().any(|tab| tab.dirty) {
+                    self.resolve_close(true)?;
+                }
+                update.install()?;
                 return Ok(());
             }
             ThirdPartyNotices => {
@@ -8382,6 +8396,10 @@ impl Studio {
         if self.texture_sizes.is_some() {
             return;
         }
+        if matches!(a, Action::GithubUpdate) {
+            self.check_github(false, cx);
+            return;
+        }
         // Shell dialogs pump their own message loop. Never enter it from a GPUI callback.
         if self.path.is_some()
             && self.quick.is_none()
@@ -8424,7 +8442,6 @@ impl Studio {
                     | Action::Save
                     | Action::CrashReport
                     | Action::ThirdPartyNotices
-                    | Action::GithubUpdate
                     | Action::ConfigureUpdate(_)
                     | Action::CheckUpdate
                     | Action::ShowUpdate
@@ -8669,6 +8686,44 @@ impl Studio {
         cx.notify();
     }
 
+    fn check_github(&mut self, startup: bool, cx: &mut Context<Self>) {
+        use updates::github::Check;
+        if !startup {
+            self.message = "Checking GitHub for updates…".into();
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { updates::github::check(startup) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(Check::Message(text)) if !startup => s.message = text,
+                    Ok(Check::Message(_)) => return,
+                    Err(e) => s.message = format!("Update failed. {e:#}"),
+                    Ok(Check::Ready(update)) => {
+                        let Some(handle) = cx.windows().first().copied() else {
+                            return;
+                        };
+                        if s.busy
+                            || s.import_job.upgrade().is_some()
+                            || cx.try_global::<ImageExport>().is_some()
+                        {
+                            s.message =
+                                "Finish the current operation, then check for updates again."
+                                    .into();
+                        } else if s.can_close(Some(handle), cx) {
+                            s.pending_update = Some(update);
+                            s.spawn_native(Action::InstallUpdate(handle), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn spawn_native(&mut self, a: Action, cx: &mut Context<Self>) {
         use tools::Tool as T;
         self.tools.cancel_check();
@@ -8697,7 +8752,7 @@ impl Studio {
         let operation = match a {
             Action::ConfigureUpdate(false) => "Configure private updates",
             Action::ConfigureUpdate(true) => "Disable private updates",
-            Action::GithubUpdate => "Check GitHub for updates",
+            Action::InstallUpdate(_) => "Installing update and restarting…",
             Action::CheckUpdate => "Check private update",
             Action::ShowUpdate => "Verify staged update",
             Action::PreferUpdate(true) => "Verify startup update",
@@ -8982,7 +9037,9 @@ impl Studio {
                 // Keep failures visible. Only the restored document owns
                 // the dirty tabs and the recovery marker.
                 let close = match a {
-                    Action::ResolveClose(Some(handle)) if succeeded => {
+                    Action::InstallUpdate(handle) | Action::ResolveClose(Some(handle))
+                        if succeeded =>
+                    {
                         if let Some(session) = &s.session {
                             session.finish();
                         }
@@ -14013,19 +14070,7 @@ fn run_ui() {
                     }
                     if let Some(local) = session_file() {
                         #[cfg(windows)]
-                        {
-                            let root = local.with_file_name("github-updates");
-                            cx.background_spawn(async move {
-                                if let Err(error) = updates::github::check(&root, true) {
-                                    rfd::MessageDialog::new()
-                                        .set_title("vClothTool update")
-                                        .set_description(format!("Update failed. {error:#}"))
-                                        .set_level(rfd::MessageLevel::Error)
-                                        .show();
-                                }
-                            })
-                            .detach();
-                        }
+                        s.check_github(true, cx);
                         cx.spawn(async move |this, cx| {
                             let status = match cx
                                 .background_spawn(async move {
@@ -14151,6 +14196,7 @@ fn run_ui() {
         )
         .unwrap();
         updates::confirm_started();
+        updates::github::confirm_restart();
         cx.activate(true);
     });
 }
