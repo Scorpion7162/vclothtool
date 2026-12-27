@@ -1,6 +1,6 @@
 [package]
 name = "vclothtool"
-version = "0.1.125"
+version = "0.1.126"
 edition = "2024"
 
 [features]
@@ -41,6 +41,7 @@ gpui = { path = "compat/gpui" }
 [target.'cfg(windows)'.dependencies]
 gpui = { path = "compat/gpui", default-features = false, features = ["windows-manifest"] }
 windows = { version = "0.61.3", features = [
+    "Win32_Networking_WinHttp",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Memory",

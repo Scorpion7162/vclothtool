@@ -6,9 +6,11 @@ Both builds require Windows 10 version 1803 (build 17134) or later on x64. The d
 
 The [workstation guide](docs/workstation.md) covers the wardrobe, pack optimisation, duplicate review, recovery and offline updates. See also [viewport controls](docs/viewport.md), [ID migration](docs/migration.md) and [custom shortcuts](docs/shortcuts.md).
 
-Download the installer, portable executable and SHA256SUMS.txt from the [latest private GitHub release](https://github.com/Scorpion7162/vclothtool/releases/latest). Both builds are unsigned. Compare the output of `Get-FileHash` with the published checksums. The installer adds Start menu and Open With integration. The portable build runs without installation.
+Download the installer, portable executable and SHA256SUMS.txt from the [latest GitHub release](https://github.com/Scorpion7162/vclothtool/releases/latest). Both builds are unsigned. Compare the output of `Get-FileHash` with the published checksums. The installer adds Start menu and Open With integration. The portable build runs without installation.
 
-Choose **File → Check for updates** or **Ctrl+K → Check for GitHub updates**. For this private repository, install GitHub CLI in its default Windows location and run `gh auth login` with an account that has access. The app checks only on request. It asks before downloading, checks the installer against the GitHub release asset digest and launches Setup. Save and close the editor before continuing. Setup updates the installed copy. Download the portable executable separately to replace a portable copy. The offline private update channel remains available.
+Starting with v0.1.126, vClothTool checks GitHub in the background when it opens. If a newer version is available, choose **Yes** to download the installer. The app checks its size and SHA-256 digest before launching Setup. Save your work and close the editor before continuing. No GitHub account, GitHub CLI or separate updater is required. If you are offline, startup continues quietly. To retry, use **File → Check for updates** or **Ctrl+K → Check for GitHub updates**.
+
+If you have v0.1.125 or earlier, install the latest release manually once. Setup updates the installed app. For a portable copy, download the standalone executable separately. The offline private update channel remains available.
 
 ## Local Windows releases
 
@@ -16,9 +18,9 @@ Use PowerShell 7, Rust MSVC, Visual Studio C++ build tools, Python 3 with the py
 
 1. Set a new numeric version in Cargo.toml, run `cargo check` to refresh Cargo.lock, and commit your changes on master.
 2. Run `./scripts/release.ps1` for a local build under `dist/releases`.
-3. When ready, run `./scripts/release.ps1 -Publish`. This builds locally, checks the files, pushes the clean master commit and creates a private GitHub release with both executables and checksums. Existing remote tags are protected. No Actions workflow is required.
+3. When ready, run `./scripts/release.ps1 -Publish`. This builds locally, checks the files, pushes the clean master commit and creates a GitHub release with both executables and checksums. Existing remote tags are protected. No Actions workflow is required.
 
-See the [roadmap](docs/roadmap.md) and [third-party notices](assets/THIRD-PARTY-NOTICES.txt). Keep these builds private pending asset redistribution clearance.
+See the [roadmap](docs/roadmap.md) and [third-party notices](assets/THIRD-PARTY-NOTICES.txt).
 
 Both versions include the male and female preview characters, textures and running clips. Studio prepares the models in `%LOCALAPPDATA%\vClothTool\cache\freemode` on first use. Custom `peds` folders take precedence when they contain a recognised body model. Empty folders and texture-only folders fall back to the next available character source.
 

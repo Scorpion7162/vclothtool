@@ -6150,7 +6150,7 @@ impl Studio {
                 let root = session_file()
                     .ok_or_else(|| anyhow::anyhow!("Missing settings directory"))?
                     .with_file_name("github-updates");
-                self.message = updates::github::check(&root)?;
+                self.message = updates::github::check(&root, false)?;
                 return Ok(());
             }
             ThirdPartyNotices => {
@@ -14012,6 +14012,20 @@ fn run_ui() {
                         s.act(Action::DropFiles, cx);
                     }
                     if let Some(local) = session_file() {
+                        #[cfg(windows)]
+                        {
+                            let root = local.with_file_name("github-updates");
+                            cx.background_spawn(async move {
+                                if let Err(error) = updates::github::check(&root, true) {
+                                    rfd::MessageDialog::new()
+                                        .set_title("vClothTool update")
+                                        .set_description(format!("Update failed. {error:#}"))
+                                        .set_level(rfd::MessageLevel::Error)
+                                        .show();
+                                }
+                            })
+                            .detach();
+                        }
                         cx.spawn(async move |this, cx| {
                             let status = match cx
                                 .background_spawn(async move {
