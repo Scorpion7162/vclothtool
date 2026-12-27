@@ -1,0 +1,47 @@
+{
+  "image-0.25.10": {
+    "1-52": ["src/codecs/jpeg/transform.rs"],
+    "293-298": ["src/lib.rs"]
+  },
+  "lazy_static-1.5.1": {
+    "1-6": ["src/core_lazy.rs", "src/inline_lazy.rs", "src/lib.rs"]
+  },
+  "half-2.7.1": {
+    "1-7": [".reuse/dep5"]
+  },
+  "serde_json-1.0.154": {
+    "1-9": ["src/lexical/mod.rs"]
+  },
+  "serde_json_lenient-0.2.4": {
+    "1-9": ["src/lexical/mod.rs"]
+  },
+  "siphasher-1.0.4": {
+    "1-9": ["src/sip.rs", "src/sip128.rs", "src/tests.rs", "src/tests128.rs"]
+  },
+  "flume-0.11.1": {
+    "1-10": ["tests/golang.rs"],
+    "1-21": ["tests/mpsc.rs"]
+  },
+  "unicode-properties-0.1.5": {
+    "1-9": ["src/lib.rs", "src/tables.rs"]
+  },
+  "itertools-0.14.0": {
+    "7-8": ["src/zip_longest.rs"]
+  },
+  "ar_archive_writer-0.5.5": {
+    "1-4": [
+      "src/alignment.rs",
+      "src/archive.rs",
+      "src/coff.rs",
+      "src/coff_import_file.rs",
+      "src/mangler.rs",
+      "src/math_extras.rs",
+      "src/object_reader.rs"
+    ],
+    "3-6": ["src/archive_writer.rs"]
+  },
+  "zune-inflate-0.2.54": {
+    "1-5": ["src/lib.rs", "src/encoder.rs"],
+    "1-7": ["src/encoder/fast_match_finder.rs"]
+  }
+}

@@ -1,0 +1,8 @@
+* text=auto
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.zip binary
+*.png binary
+*.ycd binary
+/assets/THIRD-PARTY-NOTICES.txt text eol=lf

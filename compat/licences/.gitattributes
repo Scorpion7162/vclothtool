@@ -1,0 +1,4 @@
+# Retain the upstream byte sequences checked by scripts/release_notices.py.
+**/* -text
+manifest.json text eol=lf
+README.md text eol=lf

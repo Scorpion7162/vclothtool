@@ -1,0 +1,70 @@
+[package]
+name = "vclothtool"
+version = "0.1.125"
+edition = "2024"
+
+[features]
+ui-tests = ["gpui/test-support"]
+
+[dependencies]
+rayon="1.12"
+glob="0.3"
+tiny_http="0.12"
+base64="0.22"
+bytemuck={version="1",features=["derive"]}
+serde = {version="1",features=["derive"]}
+serde_json="1"
+anyhow="1"
+walkdir="2"
+same-file="1"
+flate2="1"
+image="0.25"
+texpresso="2"
+half="2"
+glam="0.30"
+rfd="0.17"
+tempfile="3"
+sha2="0.10"
+md-5="0.10"
+roxmltree="0.20"
+quick-xml="0.41"
+zip={version="4",default-features=false,features=["deflate-flate2"]}
+uuid={version="1",features=["v4"]}
+rmp = "0.8"
+lz4_flex = "0.13"
+libdeflater = "1.27.1"
+pnblock = "0.1.0"
+
+[target.'cfg(not(windows))'.dependencies]
+gpui = { path = "compat/gpui" }
+
+[target.'cfg(windows)'.dependencies]
+gpui = { path = "compat/gpui", default-features = false, features = ["windows-manifest"] }
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Threading",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+anyhow = "1"
+windows = { version = "0.61.3", features = ["Win32_Graphics_Direct3D_Fxc"] }
+
+[patch.crates-io]
+stacksafe-macro = { path = "compat/stacksafe-macro" }
+
+[profile.dev]
+debug=0
+
+
+
+
