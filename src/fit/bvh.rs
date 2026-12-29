@@ -112,6 +112,43 @@ fn canonical_edge(u: u32, v: u32) -> (u32, u32) {
 }
 
 impl Surface {
+    // Registration only needs vertex normals, so it skips edge maps and face storage.
+    pub(super) fn compute_vertex_normals(
+        positions: &[DVec3],
+        triangles: &[[u32; 3]],
+        eps: f64,
+        vertex_normals: &mut [DVec3],
+        mut on_face: impl FnMut(usize, [u32; 3], DVec3),
+    ) {
+        vertex_normals.fill(DVec3::ZERO);
+        for (fi, &tri) in triangles.iter().enumerate() {
+            let [a, b, c] = tri.map(|i| positions[i as usize]);
+            let alt = triangle_altitude(a, b, c);
+            if alt <= eps || !alt.is_finite() {
+                continue;
+            }
+            let cross = (b - a).cross(c - a);
+            let len = cross.length();
+            if len <= 1e-30 {
+                continue;
+            }
+            let fn_unit = cross / len;
+            on_face(fi, tri, fn_unit);
+
+            // Angle-weighted vertex pseudonormals (§6.2 & §6.4).
+            let corners = [(a, b, c), (b, c, a), (c, a, b)];
+            for (k, (p0, p1, p2)) in corners.into_iter().enumerate() {
+                let d1 = (p1 - p0).normalize_or_zero();
+                let d2 = (p2 - p0).normalize_or_zero();
+                let angle = d1.dot(d2).clamp(-1.0, 1.0).acos();
+                vertex_normals[tri[k] as usize] += fn_unit * angle;
+            }
+        }
+        for n in vertex_normals {
+            *n = n.normalize_or_zero();
+        }
+    }
+
     pub(crate) fn new(
         positions: Vec<DVec3>,
         triangles: Vec<[u32; 3]>,
@@ -128,46 +165,25 @@ impl Surface {
         let mut vertex_normals = vec![DVec3::ZERO; vcount];
         let mut face_normals = vec![DVec3::ZERO; fcount];
         let mut valid_face = vec![false; fcount];
-        let mut degenerate_faces = 0usize;
         let mut edge_accum: HashMap<(u32, u32), (DVec3, u32)> = HashMap::new();
 
-        for (fi, &tri) in triangles.iter().enumerate() {
-            let [a, b, c] = tri.map(|i| positions[i as usize]);
-            let alt = triangle_altitude(a, b, c);
-            if alt <= eps || !alt.is_finite() {
-                degenerate_faces += 1;
-                continue;
-            }
-            let cross = (b - a).cross(c - a);
-            let len = cross.length();
-            if len <= 1e-30 {
-                degenerate_faces += 1;
-                continue;
-            }
-            let fn_unit = cross / len;
-            face_normals[fi] = fn_unit;
-            valid_face[fi] = true;
-
-            // Angle-weighted vertex pseudonormals (§6.2 & §6.4).
-            let corners = [(a, b, c), (b, c, a), (c, a, b)];
-            for (k, (p0, p1, p2)) in corners.into_iter().enumerate() {
-                let d1 = (p1 - p0).normalize_or_zero();
-                let d2 = (p2 - p0).normalize_or_zero();
-                let angle = d1.dot(d2).clamp(-1.0, 1.0).acos();
-                vertex_normals[tri[k] as usize] += fn_unit * angle;
-            }
-
-            for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                let key = canonical_edge(u, v);
-                let entry = edge_accum.entry(key).or_insert((DVec3::ZERO, 0));
-                entry.0 += fn_unit;
-                entry.1 += 1;
-            }
-        }
-
-        for n in &mut vertex_normals {
-            *n = n.normalize_or_zero();
-        }
+        Self::compute_vertex_normals(
+            &positions,
+            &triangles,
+            eps,
+            &mut vertex_normals,
+            |fi, tri, fn_unit| {
+                face_normals[fi] = fn_unit;
+                valid_face[fi] = true;
+                for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    let key = canonical_edge(u, v);
+                    let entry = edge_accum.entry(key).or_insert((DVec3::ZERO, 0));
+                    entry.0 += fn_unit;
+                    entry.1 += 1;
+                }
+            },
+        );
+        let degenerate_faces = valid_face.iter().filter(|&&valid| !valid).count();
         let mut edge_normals = HashMap::with_capacity(edge_accum.len());
         let mut boundary_edges = HashMap::new();
         let mut boundary_vertices = vec![false; vcount];
@@ -410,7 +426,8 @@ impl TriBvh {
             .collect();
 
         let mut bvh = Self {
-            nodes: Vec::with_capacity(items.len().max(1) * 2),
+            // Median splitting stops no later than this complete tree depth.
+            nodes: Vec::with_capacity(items.len().div_ceil(LEAF_LIMIT).next_power_of_two() * 2 - 1),
             faces: Vec::with_capacity(items.len()),
         };
         if !items.is_empty() {
@@ -458,9 +475,11 @@ impl TriBvh {
             2
         };
 
-        // Stable median split with deterministic face-ID tie-breaker.
-        slice.sort_by(|a, b| a.3[axis].total_cmp(&b.3[axis]).then_with(|| a.0.cmp(&b.0)));
+        // A total key gives the same two face sets as sorting, in linear time.
         let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| {
+            a.3[axis].total_cmp(&b.3[axis]).then_with(|| a.0.cmp(&b.0))
+        });
         let left_idx = self.nodes.len();
         self.nodes.push(Node {
             min: DVec3::ZERO,

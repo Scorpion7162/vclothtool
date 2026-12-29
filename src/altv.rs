@@ -90,6 +90,7 @@ pub fn export(output: &Path, name: &str, project: &crate::project::Project) -> R
             metadata.insert((*file).to_owned(), (*kind).to_owned());
         }
 
+        let mut created = std::collections::HashSet::new();
         for entry in fs::read_dir(built.join("stream"))? {
             let entry = entry?;
             let file = entry.file_name();
@@ -120,7 +121,11 @@ pub fn export(output: &Path, name: &str, project: &crate::project::Project) -> R
                     .context("Unexpected clothing stream file")?;
                 archive_dir.join(collection).join(file)
             };
-            fs::create_dir_all(destination.parent().context("Missing asset parent")?)?;
+            let parent = destination.parent().context("Missing asset parent")?;
+            if !created.contains(parent) {
+                fs::create_dir_all(parent)?;
+                created.insert(parent.to_owned());
+            }
             fs::rename(entry.path(), &destination)
                 .with_context(|| format!("Moving alt:V asset {}", destination.display()))?;
         }

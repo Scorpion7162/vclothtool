@@ -543,7 +543,7 @@ Desktop port reviews check every output path and file’s contents before public
 
 Use `preview_build` to check the exact file list, sizes and hashes before publishing a saved project. It runs the selected exporter using temporary storage. [MCP usage and arguments](docs/mcp.md) cover all four targets.
 
-Use **Start MCP** on the welcome screen or Project panel to start an optional authenticated loopback endpoint. **Copy MCP settings** places credentials on the clipboard. Share them only with a trusted local client. **Stop MCP** revokes the session. The executable also supports stdio via `--mcp`. See [MCP configuration and tools](docs/mcp.md). MCP operates on files on disk. Save pending changes before using them from a client.
+Use **Start MCP** on the welcome screen or Project panel to start an optional authenticated loopback endpoint. **Copy MCP settings** places credentials on the clipboard. Share them only with a trusted local client. **Stop MCP** revokes the session. The executable also supports stdio via `--mcp`. See [MCP configuration and tools](docs/mcp.md). Most tools use saved files. The desktop connection also exposes live controls. Use `desktop_state` to check for unsaved work, `preview_desktop` to render the current scene and `control_desktop` to adjust the view or save an independent snapshot. Trusted clients can also update managed builds and undo or redo project changes.
 
 ## Keyboard
 
@@ -553,7 +553,39 @@ For a headless snapshot, call MCP `snapshot_project` with `project` set to the s
 
 After importing garments, tattoos or makeup, choose **Check project** in the status bar or press F8. Press F8 again to open the next issue, or Shift+F8 to go back. Garment issues select the affected model or variation. Artwork-only projects show the file and issue in the status bar. Use **Ctrl+K → Save validation report** for a JSON list of artwork issues. After repairing an external file, use **Ctrl+K → Validate project** to refresh the results.
 
-Ctrl+N creates a project. Ctrl+O opens one. Ctrl+I imports, Ctrl+S saves and Ctrl+B builds. Ctrl+Z and Ctrl+Y undo and redo. Ctrl+F filters by filename, gender, component, index, tag or group. Escape clears the filter. Up and Down select models. Left and Right rotate. Space cycles textures. F5 reloads the preview. Delete removes a project entry.
+Ctrl+N creates a project. Ctrl+O opens one. Ctrl+I imports, Ctrl+S saves and Ctrl+B builds. Ctrl+Z undoes. Ctrl+Y or Ctrl+Shift+Z redoes. Ctrl+F filters by filename, gender, component, index, tag or group. Include the .ytd or .ydd extension to find texture or alternate model filenames. In the library or import review, put an exact filename in double quotes to match spaces, punctuation and words that would otherwise act as filters. For example, `female "male prop (1).ydd"` finds a female garment with that filename. Matching ignores case. Escape dismisses the open picker or comparison before resetting filters. Up and Down select models. Left and Right rotate. Space cycles textures. F5 reloads the preview. Delete removes a project entry.
+
+Alt+F opens File. Use Up and Down to choose an action, Right for Import, and Left or Escape to return. Enter activates the focused row. F6 cycles through Library, Preview, Inspector and Project. Use Tab or Shift+Tab within a region. With the library visible, Alt+Down opens the category list. Use the arrows or Page Up and Page Down to move, then Enter to select. Shift+F10 opens the selected garment's context menu. In Commands, use Page Up and Page Down or the mouse wheel to reach later results.
+
+In Settings, use Left and Right to change sections, then Up and Down and Space to choose an option. In Build pack, use Up and Down for the target, Tab and Space for options and Ctrl+Enter to continue. In the optimisation review, Ctrl+Up and Ctrl+Down move between rows. Space previews a row or changes the proposed merge. Ctrl+Enter applies the reviewed choices.
+
+In a 3D view, Ctrl+arrows pan, Ctrl+Shift+arrows orbit and + or − zoom. In Quick Look, Tab and Shift+Tab step through meshes, H hides or shows a mesh, S solos it and A restores all meshes.
+
+Press **M** over a 3D garment in Studio or Quick Look to inspect a surface without a mouse. Move the target with the arrow keys. Hold Shift for larger steps. Home centres the target. Enter or Space reports the mesh, triangle and UV coordinates at that point. Escape leaves inspection and keeps the preview open.
+
+| Texture editor keys | Action |
+| --- | --- |
+| B, E, I, C | Paint, restore, sample a colour or enter a hex colour |
+| Arrows, Alt+arrows | Move the reticle by 1 or 16 logical pixels |
+| Space, Shift+arrows | Dab or sample at the reticle, or draw while moving |
+| [ and ] | Decrease or increase the brush radius |
+| Page Up and Page Down | Select the previous or next layer. Hold Shift to reorder |
+| F2, V, O | Rename the selected layer, toggle visibility or compare the original |
+| Ctrl+Enter, Ctrl+Delete | Apply to a copy or request confirmation to discard layers |
+
+In Wipe, Shift+Left and Shift+Right move the divider. Escape returns to the live preview. In the tattoo editor, arrows move the design and Shift+arrows make smaller adjustments. Ctrl+Left or Ctrl+Right adjusts width and Ctrl+Up or Ctrl+Down adjusts height. Q and E rotate by 15 degrees, or one degree with Shift. X changes gender and Z changes zone. In 3D, use Ctrl+Shift+arrows to orbit and + or − to zoom without moving the artwork.
+
+Press **F7** to explore visible controls in the current panel or dialog. A double outline marks the current control. Use **Tab** or **Shift+Tab** to move, then **Enter** or **Space** to activate it. Escape or F7 leaves this mode. Press F7 again to explore the next set of controls after an action. F6 still offers faster access to common actions, including all six inspector tabs.
+
+**Alt+Page Up** and **Alt+Page Down** scroll the inspector or open tool panel. **Alt+Home** and **Alt+End** jump to its ends. To resize a panel without dragging, press **Ctrl+K**, type **resize sidebar** and choose which panel to widen or narrow.
+
+Windows UI Automation exposes the current context and individual visible controls. Screen readers and other automation clients can inspect button names, disabled states, checkbox states and edit values. Supported fields accept replacement text. Editing a draft still requires the usual confirmation to apply it.
+
+In shared single-line fields, click to place the caret, drag or Shift-click to extend a selection, and double-click to select the field. Windows text automation lets assistive tools read, find and select text in these fields. In Project details, Notes supports the same selection gestures. Up and Down follow wrapped lines, Home and End jump within a line, and Ctrl+Home and Ctrl+End move to the beginning and end of the notes. Hold Shift to extend a selection.
+
+Studio follows light and dark Windows contrast themes and adjusts colour pairs that would make labels difficult to read. Preview and brush colours stay unchanged. Larger Windows text settings also enlarge controls when there is space. At the largest setting, a 2,000 × 1,280 logical client area can display text at 225%. Maximise the window or enlarge it to give the interface more room.
+
+If Windows interrupts an import, retry with the same destination. Studio can clean up matching temporary files that it can verify against the retry. Changed or unrecognised folders are left alone.
 
 ## Development
 
@@ -872,7 +904,7 @@ MCP `edit_makeup` takes a new `destination`, an optional source `project` and ex
 
 The source project stays unchanged. These managed assets support standalone or mixed resources and project or resource ZIPs. For paired builds supply a separate Enhanced dictionary for every makeup slot, named after the target slot. Studio copies the supplied files without converting or certifying their edition. Split FiveM clothing builds write one separate `<name>_makeup` resource alongside the collections. Paired builds include a copy for each edition. The name prefix is limited to 41 characters.
 
-Select a head with a Legacy skin YTD and choose **F1 → Preview makeup layer**. Pick a transparent PNG or a matching mp_fm_faov_*.ytd dictionary. The preview blends up to eight layers in order on the current skin entry, preserving skin alpha. The layer list opens in **Project → Tools** with the top layer first. Use **Hide** or **Show** to compare a layer, **−** and **+** to adjust opacity in 10% steps, and **Up**, **Down** or **Remove** to change the stack. F1 also provides top-layer controls. **Save preview PNG** captures the result. **Remove last makeup layer** removes the current top layer. Switching models or skin dictionaries clears the layers. Use **Save makeup stack** before switching heads or closing Studio. The editable stack is separate from clothing project saves and builds. This previews the selected mesh UVs without game-specific tinting or facial deformation.
+Select a head with a Legacy skin YTD and choose **F1 → Preview makeup layer**. Pick a transparent PNG or a matching mp_fm_faov_*.ytd dictionary. The preview blends up to eight layers in order on the current skin entry, preserving skin alpha. The layer list opens in **Project → Tools** with the top layer first. Use **Hide** or **Show** to compare a layer, **−** and **+** to adjust opacity in 10% steps, and **Up**, **Down** or **Remove** to change the stack. F1 also provides top-layer controls. **Save preview PNG** captures the result. **Remove last makeup layer** removes the current top layer. Switching models, skin dictionaries or entries pauses the preview. Return to the original head, dictionary and entry to resume. Studio offers to save unsaved layers before replacing the stack, closing its tab or exiting. Cancel either prompt to keep editing. Reloading or restoring a clothing project retains the stack in its tab. The editable stack is separate from clothing project saves and builds. This previews the selected mesh UVs without game-specific tinting or facial deformation.
 
 **Save makeup stack** creates a portable `.vmakeup` file with lossless PNG copies of each layer and its name, order, visibility and opacity. Choose a head with a skin YTD and use **Open makeup stack** to restore it or try it on a different head. A stack contains no head model or skin. Original layer files are unnecessary after saving. Opening a stack asks before replacing existing preview layers.
 

@@ -653,6 +653,24 @@ fn item_paths(item: &mut crate::pack::Item) -> impl Iterator<Item = &mut String>
     item_paths_for_mode(item, true)
 }
 
+pub(crate) fn item_asset_paths(item: &crate::pack::Item) -> impl Iterator<Item = &String> {
+    std::iter::once(&item.model)
+        .chain(&item.textures)
+        .chain(&item.physics)
+        .chain(&item.alternates)
+        .chain(
+            item.first_person_mask
+                .as_ref()
+                .and_then(|m| m.custom.as_ref())
+                .into_iter()
+                .flat_map(|custom| {
+                    [&custom.drawable, &custom.archetypes]
+                        .into_iter()
+                        .chain(&custom.texture)
+                }),
+        )
+}
+
 pub(crate) fn item_paths_for_mode(
     item: &mut crate::pack::Item,
     addon: bool,
@@ -858,7 +876,7 @@ impl Project {
         crate::pack::clothing_info::recover(self, root, warnings);
     }
 
-    fn validate_metadata(&self) -> Result<()> {
+    pub(crate) fn validate_metadata(&self) -> Result<()> {
         for name in self
             .catalog_tags
             .iter()
@@ -901,6 +919,16 @@ impl Project {
         }
         Ok(())
     }
+    /// Visit the same paths in the same order as asset_paths_mut, without cloning the project.
+    pub(crate) fn asset_paths(&self) -> impl Iterator<Item = &String> {
+        self.zone_meshes
+            .iter()
+            .map(|m| &m.path)
+            .chain(self.tattoos.iter().flat_map(|d| [&d.png, &d.template]))
+            .chain(self.items.iter().flat_map(item_asset_paths))
+            .chain(self.makeup.values())
+    }
+
     fn asset_paths_mut(&mut self) -> impl Iterator<Item = &mut String> {
         self.zone_meshes
             .iter_mut()
@@ -927,15 +955,23 @@ impl Project {
 pub type ManagedPaths = std::collections::HashMap<String, String>;
 
 fn identical(a: &Path, b: &Path) -> Result<bool> {
+    compare_bytes(a, b, false)
+}
+
+fn compare_bytes(a: &Path, b: &Path, allow_partial: bool) -> Result<bool> {
     let mut left = fs::File::open(a)?;
     let mut right = fs::File::open(b)?;
     let mut remaining = left.metadata()?.len();
-    if remaining != right.metadata()?.len() {
+    let target = right.metadata()?.len();
+    if remaining > target || (!allow_partial && remaining != target) {
         return Ok(false);
     }
     let mut x = [0; 16384];
     let mut y = [0; 16384];
     while remaining > 0 {
+        if allow_partial {
+            crate::progress::checkpoint()?;
+        }
         let n = remaining.min(x.len() as u64) as usize;
         left.read_exact(&mut x[..n])?;
         right.read_exact(&mut y[..n])?;
@@ -966,6 +1002,8 @@ pub(super) fn identical_bytes(bytes: &[u8], b: &Path) -> Result<bool> {
 }
 
 pub(crate) mod autosave;
+mod import_stage;
+pub(crate) use import_stage::ImportStage;
 pub(crate) mod store;
 #[cfg(test)]
 fn store(root: &Path, src: &Path) -> Result<PathBuf> {
@@ -985,7 +1023,9 @@ pub(crate) fn revision_folder(path: &Path) -> bool {
 /// Skip internal copies during discovery. Selecting a revision folder directly
 /// still works for recovery, and normal project open resolves explicit paths.
 pub(crate) fn source_entry(entry: &walkdir::DirEntry) -> bool {
-    entry.depth() == 0 || !entry.file_type().is_dir() || !revision_folder(entry.path())
+    entry.depth() == 0
+        || !entry.file_type().is_dir()
+        || (!revision_folder(entry.path()) && !import_stage::is_private(entry.file_name()))
 }
 
 pub fn draft_path(path: &Path) -> PathBuf {
@@ -1046,7 +1086,7 @@ fn require_unused(path: &Path) -> Result<()> {
     ] {
         ensure!(
             store::unlinked(candidate)?.is_none(),
-            "Already exists: {}",
+            "Choose a new project name to preserve existing files. Already exists: {}",
             candidate.display()
         );
     }
@@ -1141,6 +1181,8 @@ pub(crate) fn save_copy_with_generated(
         Some(parent),
     )?;
     let tmp = manifest_temp(path, &snapshot)?;
+    // A sync client can add a project or its recovery files during a long copy.
+    require_unused(path)?;
     crate::progress::begin_commit()?;
     publish_directory(&staged, &root)?;
     if enhanced.available() {
@@ -1247,12 +1289,12 @@ pub(crate) fn save_with_assets(
     assets: &MergeAssets,
 ) -> Result<PathBuf> {
     let dest = std::path::absolute(destination)?;
-    let (parent, name) = validate_import_folder(&dest)?;
-    let stage = tempfile::tempdir_in(parent)?;
+    let (_, name) = validate_import_folder(&dest)?;
+    let stage = ImportStage::new(&dest)?;
     stage_named(stage.path(), name, project)?;
     assets.copy_into(stage.path())?;
     crate::progress::begin_commit()?;
-    publish_directory(stage.path(), &dest)?;
+    stage.publish(&dest)?;
     Ok(dest.join(format!("{name}.vcloth")))
 }
 
@@ -1363,7 +1405,7 @@ pub(crate) fn from_paired_resource(
     );
     let dest = std::path::absolute(destination)?;
     ensure_import_destination(&source, &dest)?;
-    let (parent, name) = validate_import_folder(&dest)?;
+    let (_, name) = validate_import_folder(&dest)?;
     let scratch = tempfile::tempdir()?;
     let mut makeup = Default::default();
     let mut tattoos = crate::tattoo::Recovered::default();
@@ -1383,7 +1425,7 @@ pub(crate) fn from_paired_resource(
         ..Default::default()
     };
     project.recover_resource_settings(&source, None, &mut warnings);
-    let stage = tempfile::tempdir_in(parent)?;
+    let stage = ImportStage::new(&dest)?;
     stage_named(stage.path(), name, project)?;
     if let Some(folder) = enhanced {
         // Only a private extraction folder on the destination volume is moved.
@@ -1394,7 +1436,7 @@ pub(crate) fn from_paired_resource(
         !dest.try_exists()? && !dest.is_symlink(),
         "Choose an unused folder name."
     );
-    publish_directory(stage.path(), &dest)?;
+    stage.publish(&dest)?;
     Ok((dest.join(format!("{name}.vcloth")), warnings))
 }
 
@@ -2827,32 +2869,71 @@ fn check_relink_targets<'a>(
     paths: &ManagedPaths,
     existing: impl Iterator<Item = &'a str>,
 ) -> Result<()> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    #[derive(Default)]
+    struct Group<'a, 'b> {
+        replacements: Vec<(&'a str, &'a str)>,
+        live: HashSet<&'b str>,
+    }
     if paths.is_empty() {
         return Ok(());
     }
-    let mut by_name = HashMap::new();
+    let mut by_name = HashMap::<_, Group>::new();
     for (i, (source, target)) in paths.iter().enumerate() {
         if i % 256 == 0 {
             crate::progress::checkpoint()?;
         }
         let leaf = Path::new(target).file_name().context("Missing asset filename")?;
-        by_name.entry(leaf.to_ascii_lowercase()).or_insert_with(Vec::new).push((source, target));
+        by_name.entry(leaf.to_ascii_lowercase()).or_default().replacements.push((source, target));
     }
     for (i, name) in existing.enumerate() {
         if i % 256 == 0 {
             crate::progress::checkpoint()?;
         }
         let Some(leaf) = Path::new(name).file_name() else { continue };
-        if let Some(candidates) = by_name.get(&leaf.to_ascii_lowercase()) {
-            for (source, target) in candidates {
-                ensure!(
-                    !same_file::is_same_file(name, target)?,
-                    "Already in use · {name}\nChoose a separate replacement for {source}."
-                );
+        if let Some(group) = by_name.get_mut(&leaf.to_ascii_lowercase()) {
+            group.live.insert(name);
+        }
+    }
+    // Keep handles open while comparing identities, including on Windows.
+    // Batch repeated basenames to bound handle use on large linked trees.
+    for group in by_name.into_values().filter(|g| !g.live.is_empty()) {
+        for batch in group.replacements.chunks(128) {
+            crate::progress::checkpoint()?;
+            let mut targets = HashMap::with_capacity(batch.len());
+            for &(source, target) in batch {
+                targets.entry(same_file::Handle::from_path(target)?).or_insert(source);
+            }
+            for &name in &group.live {
+                crate::progress::checkpoint()?;
+                if let Some(source) = targets.get(&same_file::Handle::from_path(name)?) {
+                    anyhow::bail!("Already in use · {name}\nChoose a separate replacement for {source}.");
+                }
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn relink_checks_duplicate_leaf_identities_across_batches() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut paths = ManagedPaths::new();
+    for i in 0..130 {
+        let dir = temp.path().join(i.to_string());
+        fs::create_dir(&dir)?;
+        let file = dir.join("hat.ydd");
+        fs::write(&file, "same bytes")?;
+        paths.insert(format!("lost/{i}/hat.ydd"), file.display().to_string());
+    }
+    let live = temp.path().join("hat.ydd");
+    fs::write(&live, "same bytes")?;
+    let name = live.to_str().unwrap();
+    check_relink_targets(&paths, [name, name].into_iter())?;
+    fs::remove_file(&live)?;
+    fs::hard_link(paths.values().last().unwrap(), &live)?;
+    let error = check_relink_targets(&paths, [name].into_iter()).unwrap_err();
+    assert!(error.to_string().contains("Already in use"));
     Ok(())
 }
 
@@ -3922,7 +4003,9 @@ fn save_copy_stages_outfits_and_refuses_stale_sidecars() -> Result<()> {
     for ext in ["bak", "history"] {
         let old = dest.with_added_extension(ext);
         fs::write(&old, b"keep")?;
-        assert!(save_copy(&dest, &source, project.clone()).is_err());
+        let message = save_copy(&dest, &source, project.clone()).unwrap_err().to_string();
+        assert!(message.contains("Choose a new project name"));
+        assert!(message.contains(&old.display().to_string()));
         assert_eq!(fs::read(&old)?, b"keep");
         fs::remove_file(old)?;
     }

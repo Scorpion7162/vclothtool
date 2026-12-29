@@ -148,6 +148,8 @@ pub(crate) fn check_layers(
     let mut protected = BTreeSet::new();
     let mut digests = AssetDigests::new();
     let mut merged_digests = AssetDigests::new();
+    let mut rows = OutfitRows::new(items);
+    let mut merged_rows = OutfitRows::new(merge.map_or(&[], |(after, _)| after));
     for name in names(project_path)? {
         crate::progress::checkpoint()?;
         let file = path(project_path, &name)?;
@@ -158,7 +160,7 @@ pub(crate) fn check_layers(
         for piece in std::iter::once(&manifest.active).chain(&manifest.marked) {
             crate::progress::checkpoint()?;
             // Existing gaps must not prevent the other layers from being protected.
-            let resolved = piece.resolve_cached(items, &mut digests, |index| {
+            let resolved = piece.resolve_cached(&mut rows, &mut digests, |index| {
                 // A blank at the saved ID blocks resolution even if a different
                 // row is the better filename match. Compact cleanup adds no blanks.
                 if stable {
@@ -180,7 +182,7 @@ pub(crate) fn check_layers(
                     .ok()
                     .map(|&(row, texture)| (row - removed.partition_point(|&i| i < row), texture));
                 let actual = piece
-                    .resolve_cached(after, &mut merged_digests, |_| {})
+                    .resolve_cached(&mut merged_rows, &mut merged_digests, |_| {})
                     .ok();
                 ensure!(
                     actual == expected,
@@ -258,6 +260,8 @@ fn inspect(file: &Path, items: &[Item]) -> Result<(Manifest, Vec<Gap>)> {
     let (manifest, bytes) = read_manifest(&mut archive)?;
     let revision = Sha256::digest(&bytes).into();
     let mut missing = Vec::new();
+    let mut rows = OutfitRows::new(items);
+    let mut digests = AssetDigests::new();
     for (row, piece) in std::iter::once(&manifest.active)
         .chain(&manifest.marked)
         .enumerate()
@@ -265,14 +269,16 @@ fn inspect(file: &Path, items: &[Item]) -> Result<(Manifest, Vec<Gap>)> {
         if row != 0 && piece == &manifest.active {
             continue;
         }
-        let resolved = piece.resolve(items).and_then(|(index, _)| {
-            if row == 0
-                && let Some(alt) = &manifest.alternate
-            {
-                alt.resolve_alternate(&items[index])?;
-            }
-            Ok(())
-        });
+        let resolved = piece
+            .resolve_cached(&mut rows, &mut digests, |_| {})
+            .and_then(|(index, _)| {
+                if row == 0
+                    && let Some(alt) = &manifest.alternate
+                {
+                    alt.resolve_alternate(&items[index])?;
+                }
+                Ok(())
+            });
         if resolved.is_err() {
             missing.push(Gap {
                 row,
@@ -406,9 +412,14 @@ pub fn replace(
         replacement.resolve(items)?.0 == index,
         "Ambiguous replacement"
     );
+    let mut rows = OutfitRows::new(items);
+    let mut digests = AssetDigests::new();
     for piece in std::iter::once(&manifest.active).chain(&manifest.marked) {
         ensure!(
-            piece == old || !piece.resolve(items).is_ok_and(|(i, _)| i == index),
+            piece == old
+                || !piece
+                    .resolve_cached(&mut rows, &mut digests, |_| {})
+                    .is_ok_and(|(i, _)| i == index),
             "That garment is already worn"
         );
     }

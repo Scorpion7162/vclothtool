@@ -27,17 +27,30 @@ impl Format {
     }
 }
 
+pub(crate) fn check_selection(
+    items: &[Item],
+    selected: &BTreeSet<usize>,
+    format: Format,
+) -> Result<()> {
+    ensure!(!selected.is_empty(), "Select at least one garment");
+    ensure!(
+        selected.last().is_some_and(|&i| i < items.len()),
+        "Missing selected garment"
+    );
+    ensure!(
+        format != Format::Ytd || selected.iter().any(|&i| !items[i].textures.is_empty()),
+        "No YTD files attached. Choose PNG or DDS to extract textures embedded in YDD models."
+    );
+    Ok(())
+}
+
 pub fn export(
     items: &[Item],
     selected: &BTreeSet<usize>,
     dest: &Path,
     format: Format,
 ) -> Result<usize> {
-    ensure!(!selected.is_empty(), "Select at least one garment");
-    ensure!(
-        selected.last().is_some_and(|&i| i < items.len()),
-        "Missing selected garment"
-    );
+    check_selection(items, selected, format)?;
     ensure!(
         !dest.try_exists()? && !dest.is_symlink(),
         "Choose an unused export folder"
@@ -49,11 +62,6 @@ pub fn export(
     let extension = if dds { "dds" } else { "png" };
     for (ordinal, &number) in selected.iter().enumerate() {
         let item = &items[number];
-        progress::report(format_args!(
-            "Exporting garment {} of {}",
-            ordinal + 1,
-            selected.len()
-        ));
         let mask = item
             .first_person_mask
             .as_ref()
@@ -89,10 +97,17 @@ pub fn export(
             if format == Format::Ytd && kind != "variation" {
                 continue;
             }
+            let name = crate::filename(source);
+            let failed_source = || format!("Garment {} · {name}", number + 1);
+            progress::report(format_args!(
+                "Exporting garment {} of {} · {name}",
+                ordinal + 1,
+                selected.len()
+            ));
             let relative = format!("item_{:06}/{kind}_{position:03}", number + 1);
             let mut record = serde_json::json!({
                 "item":number, "slot":item.slot, "gender":item.gender,
-                "source":crate::filename(source), "kind":kind, "position":position,
+                "source":name, "kind":kind, "position":position,
                 "drawable_id":item.index, "collection":item.collection,
                 "reserved_drawable":item.reserved_drawable,
             });
@@ -109,24 +124,23 @@ pub fn export(
                     Path::new(source)
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case(ext)),
-                    "Garment {} requires a .{ext} source",
-                    number + 1
+                    "{} · Expected a .{ext} file",
+                    failed_source()
                 );
                 std::fs::create_dir_all(path.parent().unwrap())?;
-                let mut input = File::open(source).with_context(|| {
-                    format!("Garment {} · {}", number + 1, crate::filename(source))
-                })?;
-                let metadata = input.metadata()?;
+                let mut input = File::open(source).with_context(failed_source)?;
+                let metadata = input.metadata().with_context(failed_source)?;
                 ensure!(
                     metadata.is_file() && metadata.len() > 0,
-                    "Expected a nonempty .{ext} file"
+                    "{} · Expected a nonempty .{ext} file",
+                    failed_source()
                 );
                 let mut output = File::create_new(path)?;
-                let bytes = std::io::copy(&mut input, &mut output)?;
+                let bytes = progress::copy(&mut input, &mut output).with_context(failed_source)?;
                 ensure!(
                     bytes == metadata.len(),
-                    "Source size changed for garment {}",
-                    number + 1
+                    "{} · File size changed while copying. Finish saving the source, then retry.",
+                    failed_source()
                 );
                 record["file"] = file.into();
                 record["bytes"] = bytes.into();
@@ -140,7 +154,7 @@ pub fn export(
                 &stage.path().join(&relative),
                 dds,
             )
-            .with_context(|| format!("Garment {} · {}", number + 1, crate::filename(source)))?;
+            .with_context(failed_source)?;
             for (entry, name) in names.into_iter().enumerate() {
                 record["entry"] = entry.into();
                 record["name"] = name.into();
@@ -162,6 +176,36 @@ pub fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_export_identifies_the_source_and_does_not_publish() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("export");
+        let bad = root.path().join("damaged.ydd");
+        texture::dictionary_fixture(&bad, true, *b"BAD!", 4, 96)?;
+        let items = [
+            Item::default(),
+            Item {
+                model: bad.display().to_string(),
+                ..Default::default()
+            },
+        ];
+        let selected = BTreeSet::from([1]);
+        let error = check_selection(&items, &selected, Format::Ytd).unwrap_err();
+        assert!(error.to_string().contains("PNG or DDS"));
+        for format in [Format::Png, Format::Dds] {
+            let error = export(&items, &selected, &dest, format).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("Garment 2 · damaged.ydd"), "{message}");
+            assert!(message.contains("Texture entry 1"), "{message}");
+            assert!(!dest.exists());
+        }
+        std::fs::write(&bad, [])?;
+        let error = export(&items, &selected, &dest, Format::Ydd).unwrap_err();
+        assert!(error.to_string().contains("Garment 2 · damaged.ydd"));
+        assert!(!dest.exists());
+        Ok(())
+    }
+
     #[test]
     fn full_source_export_preserves_physics_and_custom_mask() -> Result<()> {
         let root = tempfile::tempdir()?;

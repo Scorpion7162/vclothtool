@@ -167,7 +167,7 @@ impl FirstPersonMask {
         )
     }
 
-    pub(super) fn validate(&self, item: &Item) -> Result<()> {
+    pub(crate) fn validate(&self, item: &Item) -> Result<()> {
         ensure!(
             item.supports_first_person_mask(),
             "First-person mask models require a mask, undershirt, hat or glasses"
@@ -203,10 +203,16 @@ impl FirstPersonMask {
     }
 }
 
+#[derive(Default)]
+pub(super) struct WrittenAssets {
+    sources: BTreeMap<String, PathBuf>,
+    dictionaries: BTreeMap<PathBuf, String>,
+}
+
 pub(super) fn stream_assets(
     stream: &Path,
     mask: &FirstPersonMask,
-    written: &mut BTreeMap<String, PathBuf>,
+    written: &mut WrittenAssets,
     manifest: &mut String,
     mut copy: impl FnMut(&str, PathBuf, &'static str) -> Result<()>,
 ) -> Result<()> {
@@ -233,19 +239,23 @@ pub(super) fn stream_assets(
     // Register its canonical source once, then validate each referenced model.
     let dictionary = Path::new(&assets.archetypes).canonicalize()?;
     let registered = written
-        .iter()
-        .find(|(name, path)| name.ends_with(".ytyp") && **path == dictionary)
-        .map(|(name, _)| name.clone())
+        .dictionaries
+        .get(&dictionary)
+        .cloned()
         .unwrap_or_else(|| format!("{model}.ytyp"));
     let inputs = [
         (&assets.drawable, format!("{model}.ydr"), "ydr"),
         (&assets.archetypes, registered.clone(), "ytyp"),
     ];
     for (source, name, ext) in inputs.into_iter().chain(texture) {
-        let path = Path::new(source)
-            .canonicalize()
-            .with_context(|| format!("Opening mask asset {source}"))?;
-        if let Some(previous) = written.get(&name) {
+        let path = if ext == "ytyp" {
+            dictionary.clone()
+        } else {
+            Path::new(source)
+                .canonicalize()
+                .with_context(|| format!("Opening mask asset {source}"))?
+        };
+        if let Some(previous) = written.sources.get(&name) {
             ensure!(*previous == path, "Conflicting custom mask asset {name}");
             continue;
         }
@@ -259,11 +269,12 @@ pub(super) fn stream_assets(
         );
         copy(source, stream.join(&name), ext)?;
         if ext == "ytyp" {
+            written.dictionaries.insert(path.clone(), name.clone());
             manifest.push_str(&format!(
                 "file 'stream/{name}'\ndata_file 'DLC_ITYP_REQUEST' 'stream/{name}'\n"
             ));
         }
-        written.insert(name, path);
+        written.sources.insert(name, path);
     }
     crate::dlc::validate_fps_mask_archetype(
         &stream.join(registered),

@@ -64,7 +64,7 @@ fn textures(file: &Resource) -> Result<BTreeSet<String>> {
 struct Plan {
     copies: Files,
     manifest: String,
-    summary: String,
+    summary: Vec<String>,
 }
 
 fn plan(source: &Path) -> Result<Plan> {
@@ -74,6 +74,7 @@ fn plan(source: &Path) -> Result<Plan> {
         .into_iter()
         .filter_entry(crate::project::source_entry)
     {
+        crate::progress::checkpoint()?;
         let entry = entry?;
         if !entry.file_type().is_file() {
             continue;
@@ -102,6 +103,7 @@ fn plan(source: &Path) -> Result<Plan> {
     let mut shop = vec![];
     let mut dictionaries = BTreeMap::new();
     for (name, path) in &files {
+        crate::progress::checkpoint()?;
         if name.ends_with(".ytd") {
             let entries =
                 textures(&Resource::open(path)?).with_context(|| format!("Reading {name}"))?;
@@ -121,6 +123,7 @@ fn plan(source: &Path) -> Result<Plan> {
         }
     }
     for (name, path) in &files {
+        crate::progress::checkpoint()?;
         if !(name.ends_with(".meta") || name.ends_with(".xml")) {
             if !name.ends_with(".ytd") {
                 Resource::open(path).with_context(|| format!("Reading {name}"))?;
@@ -225,7 +228,7 @@ fn plan(source: &Path) -> Result<Plan> {
     Ok(Plan {
         copies,
         manifest,
-        summary: info.join(" | "),
+        summary: info,
     })
 }
 
@@ -253,13 +256,7 @@ pub(crate) fn validate_makeup_name(name: &str) -> Result<()> {
 
 pub(crate) fn validate_makeup_file(name: &str, path: &Path) -> Result<()> {
     validate_makeup_name(name)?;
-    let diffuse = name.trim_end_matches(".ytd");
-    ensure!(
-        crate::texture::TextureEditor::entries(path)?
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(diffuse)),
-        "Missing diffuse texture {diffuse} in {name}"
-    );
+    diffuse_entry(path, name.trim_end_matches(".ytd"))?;
     Ok(())
 }
 
@@ -390,25 +387,24 @@ pub(crate) fn replacement_ytd(
         copied == size,
         "Makeup file changed while copying. Choose it again."
     );
-    validate_ytd_entry(&output, slot)?;
+    validate_makeup_file(slot, &output)?;
     Ok(BTreeMap::from([(
         slot.to_owned(),
         output.to_str().context("Invalid makeup path")?.to_owned(),
     )]))
 }
 
-fn validate_ytd_entry(output: &Path, slot: &str) -> Result<()> {
-    let stem = slot.trim_end_matches(".ytd");
-    let entries = crate::texture::TextureEditor::entries(output)?;
+fn diffuse_entry(path: &Path, stem: &str) -> Result<usize> {
+    let entries = crate::texture::TextureEditor::entries(path)?;
+    let mut matches = entries.iter().enumerate()
+        .filter(|(_, name)| name.eq_ignore_ascii_case(stem));
+    let (index, _) = matches.next()
+        .with_context(|| format!("Missing diffuse texture {stem} in {}", path.display()))?;
     ensure!(
-        entries
-            .iter()
-            .filter(|name| name.eq_ignore_ascii_case(stem))
-            .count()
-            == 1,
-        "Choose a YTD with exactly one {stem} entry."
+        matches.next().is_none(),
+        "Duplicate diffuse texture {stem}. Choose a YTD with exactly one {stem} entry."
     );
-    Ok(())
+    Ok(index)
 }
 
 /// Use a known game dictionary to choose the destination slot explicitly.
@@ -417,7 +413,7 @@ pub(crate) fn assign_makeup(
     template: &Path,
     folder: &Path,
 ) -> Result<BTreeMap<String, String>> {
-    let (stem, _) = overlay_entry(template)?;
+    let (stem, entry) = overlay_entry(template)?;
     let slot = format!("{stem}.ytd");
     validate_makeup_name(&slot)?;
     let output = folder.join(&slot);
@@ -429,16 +425,22 @@ pub(crate) fn assign_makeup(
         .as_str()
     {
         "ytd" => {
-            validate_ytd_entry(source, &slot)?;
+            validate_makeup_file(&slot, source)?;
             fs::copy(source, &output)?;
         }
         "png" => render_overlay(template, source, folder)?,
-        "dds" => {
+        kind @ ("dds" | "vmakeup") => {
             let png = folder.join("artwork.png");
-            makeup_image(source)?.save(&png)?;
+            let image = if kind == "vmakeup" {
+                let size = crate::texture::comparison_image(template, entry)?.dimensions();
+                artwork(&open_stack(source)?, Some(size))?
+            } else {
+                makeup_image(source)?
+            };
+            image.save(&png)?;
             render_overlay(template, &png, folder)?;
         }
-        _ => anyhow::bail!("Choose a PNG, DDS or YTD file."),
+        _ => anyhow::bail!("Choose a PNG, DDS, YTD or .vmakeup file."),
     }
     validate_makeup_file(&slot, &output)?;
     Ok(BTreeMap::from([(
@@ -448,7 +450,6 @@ pub(crate) fn assign_makeup(
 }
 
 fn overlay_entry(template: &Path) -> Result<(String, usize)> {
-    use crate::texture::TextureEditor;
     let name = template
         .file_stem()
         .and_then(|n| n.to_str())
@@ -462,11 +463,7 @@ fn overlay_entry(template: &Path) -> Result<(String, usize)> {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("ytd")),
         "Choose an existing mp_fm_faov_*.ytd facial overlay."
     );
-    let names = TextureEditor::entries(template)?;
-    let index = names
-        .iter()
-        .position(|n| n.eq_ignore_ascii_case(&name))
-        .context("Template has no diffuse entry matching its filename")?;
+    let index = diffuse_entry(template, &name)?;
     Ok((name, index))
 }
 
@@ -731,11 +728,22 @@ fn blend_layers(
             }
             // Skin alpha is a material channel. Exported artwork instead
             // accumulates coverage with straight-alpha source-over.
-            let under = if preserve_skin {
-                255
-            } else {
-                u32::from(skin[3])
-            };
+            if alpha == 255 || (!preserve_skin && skin[3] == 0) {
+                skin.0[..3].copy_from_slice(&paint.0[..3]);
+                if !preserve_skin {
+                    skin[3] = alpha as u8;
+                }
+                continue;
+            }
+            if preserve_skin || skin[3] == 255 {
+                // Fully covered background: cancel the common factor of 255.
+                for c in 0..3 {
+                    let mixed = u32::from(skin[c]) * (255 - alpha) + u32::from(paint[c]) * alpha;
+                    skin[c] = ((mixed + 127) / 255) as u8;
+                }
+                continue;
+            }
+            let under = u32::from(skin[3]);
             let fg = alpha * 255;
             let bg = under * (255 - alpha);
             let total = fg + bg;
@@ -743,15 +751,13 @@ fn blend_layers(
                 skin[c] = ((u32::from(skin[c]) * bg + u32::from(paint[c]) * fg + total / 2) / total)
                     as u8;
             }
-            if !preserve_skin {
-                skin[3] = ((total + 127) / 255) as u8;
-            }
+            skin[3] = ((total + 127) / 255) as u8;
         }
     }
     base
 }
 
-fn artwork(layers: &[MakeupLayer], size: Option<(u32, u32)>) -> Result<image::RgbaImage> {
+pub(crate) fn artwork(layers: &[MakeupLayer], size: Option<(u32, u32)>) -> Result<image::RgbaImage> {
     let largest = layers
         .iter()
         .filter(|l| l.visible && l.opacity > 0)
@@ -795,6 +801,7 @@ pub(crate) fn export_layers(
         );
         let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().context("Choose a folder")?)?;
         artwork(layers, None)?.write_to(tmp.as_file_mut(), image::ImageFormat::Png)?;
+        crate::progress::begin_commit()?;
         tmp.persist_noclobber(dest)?;
     }
     Ok(())
@@ -1053,10 +1060,15 @@ pub fn makeup_folder(source: &Path, dest: &Path, extract: bool) -> Result<usize>
 }
 
 pub fn inspect(source: &Path) -> Result<String> {
-    Ok(describe_companions(source, plan(source)?.summary))
+    Ok(inspect_plan(source)?.1.join(" | "))
 }
 
-fn describe_companions(dir: &Path, mut summary: String) -> String {
+pub(crate) fn inspect_plan(source: &Path) -> Result<(Files, Vec<String>)> {
+    let plan = plan(source)?;
+    Ok((plan.copies, describe_companions(source, plan.summary)))
+}
+
+fn describe_companions(dir: &Path, mut summary: Vec<String>) -> Vec<String> {
     for name in [
         "PedDecalOverlays.xml",
         "illenium-tattoos.lua.txt",
@@ -1066,8 +1078,7 @@ fn describe_companions(dir: &Path, mut summary: String) -> String {
         "rcore-tattooNames.lua.txt",
     ] {
         if dir.join(name).is_file() {
-            summary.push_str(" | ");
-            summary.push_str(name);
+            summary.push(name.to_owned());
         }
     }
     summary
@@ -1091,6 +1102,7 @@ pub(crate) fn build_with_shop(
     )?;
     fs::create_dir(stage.path().join("stream"))?;
     for (name, path) in p.copies {
+        crate::progress::checkpoint()?;
         fs::copy(path, stage.path().join(name))?;
     }
     fs::write(stage.path().join("fxmanifest.lua"), &p.manifest)?;
@@ -1102,7 +1114,7 @@ pub(crate) fn build_with_shop(
     for (name, contents) in configs {
         fs::write(stage.path().join(name), contents)?;
     }
-    let summary = describe_companions(stage.path(), p.summary);
+    let summary = describe_companions(stage.path(), p.summary).join(" | ");
     crate::project::publish_directory(stage.path(), dest)?;
     Ok(summary)
 }
@@ -1143,6 +1155,29 @@ mod tests {
         pointer(&mut data, 192, 0x10000000);
         data[240..240 + name.len()].copy_from_slice(name.as_bytes());
         resource(&data)
+    }
+
+    #[test]
+    fn ambiguous_makeup_dictionary_is_rejected_before_preview_or_import() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let stem = "mp_fm_faov_eyebrowm_006";
+        let slot = format!("{stem}.ytd");
+        let path = tmp.path().join(&slot);
+        let mut data = vec![0; 1024];
+        pointer(&mut data, 48, 64);
+        data[56] = 2;
+        pointer(&mut data, 64, 80);
+        pointer(&mut data, 72, 80);
+        pointer(&mut data, 120, 240);
+        data[240..240 + stem.len()].copy_from_slice(stem.as_bytes());
+        fs::write(&path, resource(&data)?)?;
+        for error in [
+            overlay_entry(&path).unwrap_err(),
+            validate_makeup_file(&slot, &path).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("Duplicate diffuse"), "{error:#}");
+        }
+        Ok(())
     }
 
     #[test]

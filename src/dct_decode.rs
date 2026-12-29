@@ -15,49 +15,29 @@ fn check_container(header: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn take<'a>(input: &mut &'a [u8], len: u32) -> Result<&'a [u8]> {
-    let (head, rest) = input
-        .split_at_checked(len as usize)
-        .context("Truncated Durty project")?;
-    *input = rest;
-    Ok(head)
+// Saves and native packages share the MessagePack-CSharp Lz4BlockArray
+// envelope. Stream saves too, so compressed and expanded copies of the
+// entire project never need to coexist with the parsed tree.
+pub(super) fn decode_file(file: std::fs::File) -> Result<Value> {
+    let input = std::io::BufReader::new(file).take(MAX_BYTES as u64 + 1);
+    let mut stream = BlockStream::open(input, MAX_BYTES as u64)?;
+    let value = decode_project(&mut stream)?;
+    ensure!(stream.file.limit() > 0, "Durty project exceeds 256 MiB");
+    Ok(value)
 }
 
-// MessagePack-CSharp Lz4BlockArray stores a stream of uncompressed block
-// lengths in extension 98, followed by one binary value per compressed block.
-pub(super) fn decode(mut bytes: &[u8]) -> Result<Value> {
-    check_container(bytes)?;
+#[cfg(test)]
+pub(super) fn decode(bytes: &[u8]) -> Result<Value> {
     ensure!(bytes.len() <= MAX_BYTES, "Durty project exceeds 256 MiB");
-    let count = mp::read_array_len(&mut bytes)? as usize;
-    ensure!((2..=MAX_BLOCKS + 1).contains(&count), "Invalid block count");
-    let meta = mp::read_ext_meta(&mut bytes)?;
-    ensure!(meta.typeid == 98, "Unsupported Durty project encoding");
-    let mut lengths = take(&mut bytes, meta.size)?;
-    let mut data = Vec::new();
-    for _ in 1..count {
-        let size: u32 = mp::read_int(&mut lengths)?;
-        let size = size as usize;
-        ensure!(
-            size > 0 && size <= MAX_BYTES - data.len(),
-            "Invalid expanded project size"
-        );
-        let len = mp::read_bin_len(&mut bytes)?;
-        let block = take(&mut bytes, len)?;
-        let start = data.len();
-        data.try_reserve(size)?;
-        data.resize(start + size, 0);
-        let written = lz4_flex::block::decompress_into(block, &mut data[start..])?;
-        ensure!(written == size, "Incorrect expanded block size");
-    }
-    ensure!(
-        lengths.is_empty() && bytes.is_empty(),
-        "Unexpected block data"
-    );
-    let mut input = data.as_slice();
+    decode_project(BlockStream::open(bytes, MAX_BYTES as u64)?)
+}
+
+fn decode_project(stream: impl Read) -> Result<Value> {
+    let mut input = std::io::BufReader::new(stream);
     let mut budget = MAX_NODES;
     let value = parse(&mut input, 0, &mut budget)?;
     ensure!(
-        input.is_empty() && value.is_object(),
+        input.fill_buf()?.is_empty() && value.is_object(),
         "Expected a single project map"
     );
     Ok(value)
@@ -130,14 +110,14 @@ fn parse(input: &mut impl BufRead, depth: usize, budget: &mut usize) -> Result<V
 
 // Durty v1 packages use the same C# block envelope as project files. Binary
 // assets follow the metadata. Decode one block at a time, even for large packs.
-struct PackageStream {
-    file: std::io::BufReader<std::fs::File>,
+struct BlockStream<R> {
+    file: R,
+    compressed: Vec<u8>,
     sizes: std::vec::IntoIter<usize>,
     current: std::io::Cursor<Vec<u8>>,
 }
-impl PackageStream {
-    fn open(file: std::fs::File) -> Result<Self> {
-        let mut file = std::io::BufReader::new(file);
+impl<R: BufRead> BlockStream<R> {
+    fn open(mut file: R, max_expanded: u64) -> Result<Self> {
         check_container(file.fill_buf()?)?;
         let count = mp::read_array_len(&mut file)? as usize;
         ensure!(
@@ -156,7 +136,7 @@ impl PackageStream {
             let size: u32 = mp::read_int(&mut lengths)?;
             total += u64::from(size);
             ensure!(
-                size > 0 && size as usize <= MAX_BYTES && total <= 16u64 << 30,
+                size > 0 && size as usize <= MAX_BYTES && total <= max_expanded,
                 "Package exceeds extraction limit"
             );
             sizes.push(size as usize);
@@ -164,6 +144,7 @@ impl PackageStream {
         ensure!(lengths.limit() == 0, "Unexpected package lengths");
         Ok(Self {
             file,
+            compressed: Vec::new(),
             sizes: sizes.into_iter(),
             current: std::io::Cursor::default(),
         })
@@ -176,16 +157,16 @@ impl PackageStream {
                 len <= lz4_flex::block::get_maximum_output_size(size),
                 "Invalid compressed block length"
             );
-            let mut bytes = Vec::new();
+            self.compressed.clear();
             self.file
                 .by_ref()
                 .take(len as u64)
-                .read_to_end(&mut bytes)?;
-            ensure!(bytes.len() == len, "Truncated package block");
+                .read_to_end(&mut self.compressed)?;
+            ensure!(self.compressed.len() == len, "Truncated package block");
             let block = self.current.get_mut();
             block.resize(size, 0);
             ensure!(
-                lz4_flex::block::decompress_into(&bytes, block)? == size,
+                lz4_flex::block::decompress_into(&self.compressed, block)? == size,
                 "Package block size mismatch"
             );
             self.current.set_position(0);
@@ -195,7 +176,7 @@ impl PackageStream {
         Ok(())
     }
 }
-impl Read for PackageStream {
+impl<R: BufRead> Read for BlockStream<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.current.fill_buf()?.is_empty() {
             self.next_block().map_err(std::io::Error::other)?;
@@ -210,7 +191,10 @@ pub(super) fn package(
         &mut Value,
     ) -> Result<Option<std::collections::HashMap<String, std::path::PathBuf>>>,
 ) -> Result<Value> {
-    let mut stream = std::io::BufReader::new(PackageStream::open(file)?);
+    let mut stream = std::io::BufReader::new(BlockStream::open(
+        std::io::BufReader::new(file),
+        16u64 << 30,
+    )?);
     let mut input = stream.by_ref().take(MAX_BYTES as u64);
     let fields = mp::read_map_len(&mut input)?;
     let mut budget = MAX_NODES;
@@ -307,6 +291,24 @@ pub(crate) mod tests {
         for end in 0..bytes.len() {
             assert!(decode(&bytes[..end]).is_err());
         }
+    }
+
+    #[test]
+    fn streams_split_values_and_rejects_trailing_bytes() -> Result<()> {
+        // Split a UTF-8 character between compressed blocks.
+        let mut bytes = vec![0x93, 0xc7, 2, 98, 5, 1];
+        for part in [&b"\x81\xa1x\xa2\xc3"[..], &b"\xa9"[..]] {
+            let block = lz4_flex::block::compress(part);
+            bytes.extend([0xc4, block.len() as u8]);
+            bytes.extend(block);
+        }
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), &bytes)?;
+        assert_eq!(decode_file(file.reopen()?)?["x"], "\u{e9}");
+        bytes.push(0);
+        std::fs::write(file.path(), &bytes)?;
+        assert!(decode_file(file.reopen()?).is_err());
+        Ok(())
     }
 
     #[test]

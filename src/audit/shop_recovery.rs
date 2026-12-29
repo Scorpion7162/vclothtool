@@ -81,11 +81,14 @@ impl Plan {
                 change.item + 1,
                 change.variation + 1
             );
-            staged.push((change.item, change.variation, change.after.clone()));
+            staged.push(change);
         }
+        drop(hashes);
         let count = staged.len();
-        for (item, variation, xml) in staged {
-            items[item].shop_entries.insert(variation, xml);
+        for change in staged {
+            items[change.item]
+                .shop_entries
+                .insert(change.variation, change.after.clone());
         }
         Ok(count)
     }
@@ -121,10 +124,10 @@ fn eligible(item: &Item) -> bool {
     item.durty_origin.is_some() && !item.reserved_drawable && !item.model.is_empty()
 }
 
-fn fingerprint(
-    item: &Item,
+fn fingerprint<'a>(
+    item: &'a Item,
     variation: usize,
-    hashes: &mut HashMap<String, Option<Hash>>,
+    hashes: &mut HashMap<&'a str, Option<Hash>>,
 ) -> Option<Key> {
     let texture = item.textures.get(variation)?;
     if item.reserved_drawable
@@ -134,9 +137,9 @@ fn fingerprint(
     {
         return None;
     }
-    let mut hash = |path: &String| {
+    let mut hash = |path: &'a str| {
         *hashes
-            .entry(path.clone())
+            .entry(path)
             .or_insert_with(|| super::digest(path).ok())
     };
     Some((

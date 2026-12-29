@@ -1,4 +1,4 @@
-use super::{Layer, TextureEditor};
+use super::{Layer, TextureEditor, TextureLayer};
 use anyhow::{Context, Result, ensure};
 use std::{io::Write, path::Path, sync::Arc};
 
@@ -17,6 +17,23 @@ impl TextureEditor {
             .position(|layer| layer.external_path.as_ref() == Some(&path))
     }
 
+    pub(super) fn check_export_path(&self, path: &Path) -> Result<()> {
+        // A missing link can reappear on the next watch tick.
+        if self.linked_count() > 0
+            && let Some(link) = crate::project::open_paths::matching(
+                path,
+                self.layers.iter().filter_map(TextureLayer::linked_path),
+            )
+            && let Some(index) = self.layers.iter().position(|l| l.linked_path() == Some(link))
+        {
+            anyhow::bail!(
+                "This file is linked to layer {}. Export to a different filename to preserve the linked image.",
+                index + 1
+            );
+        }
+        Ok(())
+    }
+
     pub fn export_linked_png(&mut self, path: &Path) -> Result<usize> {
         ensure!(
             path.extension()
@@ -29,13 +46,7 @@ impl TextureEditor {
             .unwrap_or(Path::new("."))
             .canonicalize()?;
         let destination = folder.join(path.file_name().context("Missing PNG filename")?);
-        ensure!(
-            !self
-                .layers
-                .iter()
-                .any(|l| l.external_path.as_ref() == Some(&destination)),
-            "This file is already linked"
-        );
+        self.check_export_path(&destination)?;
         let mut out = tempfile::NamedTempFile::new_in(&folder)?;
         let pixels = self.image();
         pixels.write_to(&mut out, image::ImageFormat::Png)?;
@@ -82,6 +93,57 @@ impl TextureEditor {
 mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn exporting_cannot_replace_or_recreate_a_linked_image() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("jacket.ytd");
+        crate::texture::dictionary_fixture(&source, false, *b"DXT1", 4, 96)?;
+        let mut ed = TextureEditor::open(&source)?;
+        assert_eq!(ed.source_stem(), "jacket");
+        let png = dir.path().join("paint.png");
+        let dds = dir.path().join("paint.dds");
+        ed.export_linked_png(&png)?;
+        ed.export_dds(&dds)?;
+        ed.reload_external_image(&dds)?;
+        let before = std::fs::read(&png)?;
+        ed.paint([0.5, 0.5], 2, [200, 0, 0, 128]);
+        let error = ed.export_png(&dir.path().join("./paint.png")).unwrap_err();
+        assert!(error.to_string().contains("layer 1"));
+        assert_eq!(std::fs::read(&png)?, before);
+        let error = ed.export_dds(&dds).unwrap_err();
+        assert!(error.to_string().contains("layer 2"));
+        std::fs::remove_file(&png)?;
+        assert!(ed.export_png(&png).is_err());
+        #[cfg(windows)]
+        {
+            let alias = dir.path().join("PAINT.PNG");
+            assert!(ed.export_png(&alias).is_err());
+            assert!(ed.export_linked_png(&alias).is_err());
+        }
+        assert!(!png.exists());
+        let copy = dir.path().join("result.png");
+        ed.export_png(&copy)?;
+        assert_eq!(image::open(copy)?.into_rgba8(), ed.image());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_link_reports_required_size_and_preserves_layer_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("image.png");
+        let mut ed = TextureEditor::for_test("test.ytd", RgbaImage::new(8, 8));
+        for width in [4, 16] {
+            RgbaImage::new(width, 8).save(&path)?;
+            let error = ed.reload_external_image(&path).unwrap_err().to_string();
+            assert!(error.contains("8×8"), "{error}");
+        }
+        std::fs::write(&path, b"broken")?;
+        let error = ed.reload_external_image(&path).unwrap_err();
+        assert!(error.to_string().contains("Incomplete image"));
+        assert!(ed.layers().is_empty() && !ed.can_undo());
+        Ok(())
+    }
 
     #[test]
     fn linked_exports_and_refresh_are_transactional() -> Result<()> {

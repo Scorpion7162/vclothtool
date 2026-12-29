@@ -1059,26 +1059,23 @@ pub fn read_selected_with_relocation(
     let mut save = parse_save(&bytes)?;
     drop(bytes);
     if let Some(indices) = selection.and_then(|s| s.indices) {
-        let selected = indices
-            .iter()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut selected = indices.to_vec();
+        selected.sort_unstable();
+        selected.dedup();
         ensure!(
             !selected.is_empty() && selected.len() == indices.len(),
             "Select distinct grzy garments"
         );
-        let mut next = 0;
+        let mut wanted = selected.into_iter().peekable();
+        let mut next = 0usize;
         for group in save.groups.iter_mut().chain(&mut save.addons) {
             group.drawables.retain(|_| {
-                let keep = selected.contains(&next);
+                let keep = wanted.next_if_eq(&next).is_some();
                 next += 1;
                 keep
             });
         }
-        ensure!(
-            selected.last().is_some_and(|i| *i < next),
-            "Grzy garment index out of range"
-        );
+        ensure!(wanted.next().is_none(), "Grzy garment index out of range");
     }
     let encrypted = save
         .groups

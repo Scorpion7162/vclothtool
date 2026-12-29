@@ -146,7 +146,6 @@ impl Review {
         let items = merged.then(|| self.plan.items.clone());
         let original = d.original.clone();
         let resources = d.resources.clone();
-        let kept = self.choices.kept.clone();
         cx.spawn(async move |this, cx| {
             // Coalesce rapid checkbox changes. Companion files can require disk access.
             cx.background_executor()
@@ -155,14 +154,24 @@ impl Review {
             if ticket.strong_count() == 0 {
                 return;
             }
+            // Snapshot only the surviving request. Both decisions and the
+            // resource scan are in file order, so a single cursor suffices.
+            let Ok(Some(kept)) = this.update(cx, |s, _| {
+                s.pack_review.as_ref().map(|r| {
+                    r.choices.kept.iter().copied().collect::<Vec<_>>()
+                })
+            }) else {
+                return;
+            };
             let result = cx
                 .background_spawn(async move {
+                    let mut kept = kept.into_iter().peekable();
                     audit::projected_duplicates(
                         items.as_deref().unwrap_or(&original.items),
                         resources.iter().enumerate().map(|(i, f)| {
                             (
                                 f.source.as_str(),
-                                if kept.contains(&i) {
+                                if kept.next_if_eq(&i).is_some() {
                                     f.original
                                 } else {
                                     f.proposed

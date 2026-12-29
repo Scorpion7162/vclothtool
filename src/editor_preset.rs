@@ -102,18 +102,31 @@ pub(super) struct Preset {
 
 impl Preset {
     pub fn capture(studio: &Studio) -> Self {
+        Self::from_project(&studio.p, &studio.renderer, studio.transparent, studio.uhd)
+    }
+
+    pub(super) fn from_project(
+        project: &Project,
+        renderer: &crate::DesktopRenderer,
+        transparent: bool,
+        uhd: bool,
+    ) -> Self {
         Self {
             version: 1,
-            settings: studio.p.new_from_settings(),
-            quality: studio.renderer.quality,
-            samples: studio.renderer.samples,
-            budget_mib: studio.renderer.budget_mib,
-            auto_budget: studio.renderer.auto_budget,
-            native_motion: studio.renderer.native_motion,
-            backdrop: studio.renderer.backdrop,
-            transparent: studio.transparent,
-            uhd: studio.uhd,
+            settings: project.new_from_settings(),
+            quality: renderer.quality,
+            samples: renderer.samples,
+            budget_mib: renderer.budget_mib,
+            auto_budget: renderer.auto_budget,
+            native_motion: renderer.native_motion,
+            backdrop: renderer.backdrop,
+            transparent,
+            uhd,
         }
+    }
+
+    pub(super) fn into_settings(self) -> Project {
+        self.settings
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

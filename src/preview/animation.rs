@@ -366,7 +366,12 @@ impl Animation {
         time: f32,
         out: &mut BoneTransform,
     ) {
-        let track = self.tracks.get(&bone).copied().unwrap_or_default();
+        // Most clips use the same tag for all skeletal and facial channels.
+        // Keep the borrowed row, including a miss, for all four lookups.
+        let track = self.tracks.get(&bone);
+        if track.is_none() && face_tags == [Some(bone); 3] && extra_euler.is_empty() {
+            return;
+        }
         let vector = |index| {
             let (a, b, mix) = self.samples(index, time);
             Vec3::new(a[0], a[1], a[2]).lerp(Vec3::new(b[0], b[1], b[2]), mix)
@@ -379,7 +384,7 @@ impl Animation {
             };
             quat(a).map(|a| a.lerp(quat(b).unwrap_or(a), mix))
         };
-        let index = |kind: TrackKind| track[kind as usize];
+        let index = |kind: TrackKind| track?[kind as usize];
         if let Some(value) = index(TrackKind::Translation).map(vector) {
             out.translation = Some(value);
         }
@@ -399,7 +404,11 @@ impl Animation {
         }
         let face_index = |kind: TrackKind| {
             let tag = face_tags[kind as usize - TrackKind::FaceDisplacement as usize]?;
-            self.tracks.get(&tag)?[kind as usize]
+            if tag == bone {
+                index(kind)
+            } else {
+                self.tracks.get(&tag)?[kind as usize]
+            }
         };
         // Apply CodeWalker's preview conventions for directly mapped facial channels.
         if let Some(value) = face_index(TrackKind::FaceDisplacement).map(vector) {
@@ -576,12 +585,13 @@ impl AnimationClip {
         let face_tags = self.facial_tags_for(bone);
         self.0.layers.iter().any(|layer| {
             let tracks = &layer.animation.tracks;
-            tracks.get(&bone).is_some_and(|indices| {
+            let direct = tracks.get(&bone);
+            direct.is_some_and(|indices| {
                 indices[..TrackKind::FaceDisplacement as usize]
                     .iter()
                     .any(Option::is_some)
             }) || face_tags.iter().enumerate().any(|(channel, tag)| {
-                tag.and_then(|id| tracks.get(&id)).is_some_and(|indices| {
+                tag.and_then(|id| if id == bone { direct } else { tracks.get(&id) }).is_some_and(|indices| {
                     indices[TrackKind::FaceDisplacement as usize + channel].is_some()
                 })
             })

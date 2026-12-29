@@ -155,9 +155,11 @@ fn write_source(writer: &mut impl Write, source: Source<'_>, expected_len: u32) 
                 .with_context(|| format!("Reading RPF entry {}", path.display()))?;
             let mut header = [0u8; 16];
             let mut written = 0u64;
-            if expected_len >= 16 {
+            // Only sentinel-sized resources need a rewritten header. Stream
+            // ordinary entries in one pass without a separate 16-byte read.
+            if expected_len >= LARGE_RESOURCE {
                 file.read_exact(&mut header)?;
-                if &header[..4] == b"RSC7" && expected_len >= LARGE_RESOURCE {
+                if &header[..4] == b"RSC7" {
                     let size = expected_len.to_le_bytes();
                     for (offset, value) in [7, 14, 5, 2].into_iter().zip(size) {
                         header[offset] = value;
@@ -268,9 +270,8 @@ pub fn write_sources<W: Write + Seek>(writer: &mut W, files: &[(&str, Source<'_>
     ] {
         writer.write_all(&word.to_le_bytes())?;
     }
-    for row in rows {
-        writer.write_all(&row)?;
-    }
+    writer.write_all(rows.as_flattened())?;
+    drop(rows);
     writer.write_all(&names)?;
     pad(writer, header_padded - header_used)?;
     for id in order {
@@ -286,10 +287,11 @@ pub fn write_sources<W: Write + Seek>(writer: &mut W, files: &[(&str, Source<'_>
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::write;
+    use super::{Source, write, write_sources};
     use anyhow::Result;
     use std::{
         collections::{BTreeMap, BTreeSet},
+        fs,
         io::Cursor,
     };
 
@@ -399,6 +401,17 @@ pub(crate) mod tests {
             decode(nested)["freemode/jeans.ydd"],
             (resource.as_slice(), Some((0x0102_0304, 0x0506_0708)))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_file_sources_match_in_memory_archives() -> Result<()> {
+        let resource = b"RSC7\x02\x00\x00\x00\x04\x03\x02\x01\x08\x07\x06\x05data";
+        let file = tempfile::NamedTempFile::new()?;
+        fs::write(file.path(), resource)?;
+        let mut output = Cursor::new(Vec::new());
+        write_sources(&mut output, &[("top.ydd", Source::File(file.path()))])?;
+        assert_eq!(output.into_inner(), encode(&[("top.ydd", resource)])?);
         Ok(())
     }
 

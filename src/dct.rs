@@ -21,6 +21,7 @@ struct Assets {
     row: usize,
     unverified: usize,
     allow_relink: bool,
+    duplicates: HashMap<String, HashMap<String, Option<usize>>>,
     checksums: HashMap<String, HashMap<String, Option<PathBuf>>>,
     scratch: Option<PathBuf>,
 }
@@ -69,6 +70,7 @@ impl Assets {
             row: 0,
             unverified: 0,
             allow_relink: false,
+            duplicates: HashMap::new(),
             checksums: HashMap::new(),
             scratch: None,
         })
@@ -166,9 +168,12 @@ impl Assets {
                     let checksum = fallback
                         .then(|| record["FileContentChecksum"].as_str())
                         .flatten();
-                    resolve_duplicate(paths, checksum)?.with_context(|| {
-                        format!("Multiple files named {candidate}. Choose a more specific folder.")
-                    })?
+                    resolve_duplicate(&mut self.duplicates, &filename, paths, checksum)?
+                        .with_context(|| {
+                            format!(
+                                "Multiple files named {candidate}. Choose a more specific folder."
+                            )
+                        })?
                 };
                 self.original += i;
                 return asset(
@@ -295,24 +300,49 @@ fn source_checksums(mut paths: Vec<PathBuf>) -> Result<HashMap<PathBuf, String>>
     Ok(paths.into_iter().zip(hashes).collect())
 }
 
+// Build at most one index per ambiguous filename per import. This is
+// only for choosing a source. Copy/eager verification still checks its bytes.
 fn resolve_duplicate<'a>(
+    cache: &mut HashMap<String, HashMap<String, Option<usize>>>,
+    filename: &str,
     paths: &'a [PathBuf],
     checksum: Option<&str>,
 ) -> Result<Option<&'a PathBuf>> {
     let Some(expected) = valid_checksum(checksum) else {
         return Ok(None);
     };
-    let mut found = None;
-    let mut block = vec![0u8; 65536];
-    for path in paths {
-        if expected.eq_ignore_ascii_case(&file_checksum(path, &mut block)?) {
-            if found.is_some() {
-                return Ok(None);
-            }
-            found = Some(path);
+    if !cache.contains_key(filename) {
+        let mut index = HashMap::with_capacity(paths.len());
+        let mut block = vec![0u8; 65536];
+        for (i, path) in paths.iter().enumerate() {
+            index
+                .entry(file_checksum(path, &mut block)?)
+                .and_modify(|p| *p = None)
+                .or_insert(Some(i));
         }
+        cache.insert(filename.to_owned(), index);
     }
-    Ok(found)
+    Ok(cache[filename]
+        .get(&expected.to_ascii_lowercase())
+        .copied()
+        .flatten()
+        .map(|i| &paths[i]))
+}
+
+#[test]
+fn duplicate_index_preserves_ambiguity_and_unique_matches() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let paths = ["a", "b", "c"].map(|n| temp.path().join(n));
+    for (path, bytes) in paths.iter().zip(["shared", "unique", "shared"]) {
+        std::fs::write(path, bytes)?;
+    }
+    let mut cache = HashMap::new();
+    for path in &paths {
+        let checksum = file_checksum(path, &mut [0; 64])?.to_ascii_uppercase();
+        let found = resolve_duplicate(&mut cache, "model.ydd", &paths, Some(&checksum))?;
+        assert_eq!(found, (path == &paths[1]).then_some(path));
+    }
+    Ok(())
 }
 
 fn number(row: &Value, key: &str) -> Result<u32> {
@@ -821,7 +851,7 @@ fn decode_save(path: &Path) -> Result<Value> {
         unlinked(path)?.is_some_and(|m| m.is_file() && m.len() <= 256 * 1024 * 1024),
         "Select a local Durty project up to 256 MiB"
     );
-    let data = crate::dct_decode::decode(&std::fs::read(path)?)?;
+    let data = crate::dct_decode::decode_file(std::fs::File::open(path)?)?;
     ensure!(
         data["SaveVersion"] == 5,
         "Only Durty save version 5 is supported"
@@ -1968,27 +1998,32 @@ fn select_rows(data: &mut Value, indices: &[usize]) -> Result<()> {
         !indices.is_empty(),
         "Select at least one garment or artwork row"
     );
-    let selected: std::collections::BTreeSet<_> = indices.iter().copied().collect();
+    let mut selected = indices.to_vec();
+    selected.sort_unstable();
+    selected.dedup();
     ensure!(selected.len() == indices.len(), "Repeated garment index");
     let rows = data["ClothData"]
         .as_array()
         .context("Missing Durty clothing list")?;
     let start = rows.len();
-    let designs = data["DecorationData"]
+    let (garments, artwork) = selected.split_at(selected.partition_point(|&i| i < start));
+    let mut wanted = artwork.iter().copied().peekable();
+    let mut tattoos = Vec::new();
+    let mut end = start;
+    for row in data["DecorationData"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| native_decoration(r));
-    let design_count = designs.clone().count();
-    let tattoos: Vec<_> = designs
-        .enumerate()
-        .filter(|(i, _)| selected.contains(&(start + i)))
-        .map(|(_, row)| row.clone())
-        .collect();
-    let mut end = start + design_count;
+        .filter(|r| native_decoration(r))
+    {
+        if wanted.next_if_eq(&end).is_some() {
+            tattoos.push(row.clone());
+        }
+        end += 1;
+    }
     let mut faces = Vec::new();
     for (row, _, _) in replacements(data) {
-        if selected.contains(&end) {
+        if wanted.next_if_eq(&end).is_some() {
             faces.push(row.clone());
         }
         end += 1;
@@ -2000,9 +2035,10 @@ fn select_rows(data: &mut Value, indices: &[usize]) -> Result<()> {
     data["DecorationData"] = Value::Array(tattoos);
     data[FACE_LISTS[0]] = Value::Array(faces);
     data[FACE_LISTS[1]] = Value::Array(Vec::new());
-    let mut index = 0;
+    let mut wanted = garments.iter().copied().peekable();
+    let mut index = 0usize;
     data["ClothData"].as_array_mut().unwrap().retain(|_| {
-        let keep = selected.contains(&index);
+        let keep = wanted.next_if_eq(&index).is_some();
         index += 1;
         keep
     });

@@ -3,15 +3,20 @@ use anyhow::Context as _;
 
 mod migration;
 pub(crate) use migration::backup::check as check_backup;
-pub(crate) use migration::{MigrationMode, migrate_ids};
+pub(crate) use migration::{MigrationMode, migrate_files, migrate_ids};
 
 const PAGE: usize = 10;
+const CLEANUP_TABS: [&str; 4] = ["Copies", "Drawable IDs", "Kept separate", "Saved outfits"];
+const MERGE_TABS: [&str; 4] = ["Garments", "Drawable IDs", "Texture IDs", "Saved outfits"];
+const PROTECTED_TABS: [&str; 4] = ["Kept separate", "Saved outfits", "", ""];
+const MIGRATION_TABS: [&str; 4] = ["Needs review", "Outfit edits", "ID mapping", "New assets"];
 
 pub(super) struct Review {
     pub(super) merge: Option<Box<advanced_duplicates::merge::Pending>>,
     dest: PathBuf,
     content: Content,
     page: usize,
+    record_row: usize,
     query: String,
     largest: bool,
     by_size: Vec<usize>,
@@ -35,12 +40,11 @@ struct RecordImpact {
 
 struct RecordFocus {
     index: usize,
-    page: usize,
     query: String,
 }
 
 #[derive(Default)]
-struct Results {
+pub(crate) struct Results {
     kept_only: bool,
     records: Vec<RecordImpact>,
     focus: Option<RecordFocus>,
@@ -85,6 +89,7 @@ impl Review {
                 inventory,
             },
             page: 0,
+            record_row: 0,
         })
     }
 
@@ -95,6 +100,7 @@ impl Review {
             dest,
             content: Content::Results(result),
             page: 0,
+            record_row: 0,
             query: String::new(),
             largest: false,
             by_size: vec![],
@@ -175,6 +181,88 @@ impl Review {
         matches!(self.content, Content::Results(_))
     }
 
+    pub(super) fn accessibility(&self) -> String {
+        let position = self.page * PAGE + self.record_row;
+        let index = self.matches.get(position).copied();
+        let (title, current, hint) = match &self.content {
+            Content::Port { inventory, .. } => (
+                format!("Copy resource. {} files", inventory.files.len()),
+                index.map(|i| inventory.files[i].0.clone()),
+                "Enter copies all files, including hidden files. F2 changes sort order",
+            ),
+            Content::Results(r) => {
+                let (title, tabs, hint) = if let Some(merge) = &self.merge {
+                    if merge.cleanup.is_some() {
+                        (
+                            "Review duplicate removal",
+                            CLEANUP_TABS,
+                            "Ctrl+Enter removes all copies, including hidden rows",
+                        )
+                    } else {
+                        (
+                            "Merge marked garments",
+                            MERGE_TABS,
+                            "Ctrl+Enter merges all, including hidden rows",
+                        )
+                    }
+                } else if r.kept_only {
+                    ("No removable duplicates", PROTECTED_TABS, "Escape closes")
+                } else if self.showing_records() {
+                    (
+                        "Clothing ID migration",
+                        MIGRATION_TABS,
+                        "Enter inspects a record",
+                    )
+                } else {
+                    ("Clothing ID migration", MIGRATION_TABS, "Escape goes back")
+                };
+                let current = index.map(|i| {
+                    let (left, right) = &r.rows[r.tab][i];
+                    format!("{left}. {right}")
+                });
+                let tab = tabs
+                    .get(r.tab)
+                    .copied()
+                    .unwrap_or(if self.showing_records() {
+                        "Affected records"
+                    } else {
+                        "Texture IDs"
+                    });
+                (format!("{title}. {tab}"), current, hint)
+            }
+        };
+        let row = current.map_or_else(
+            || "No matching entries".into(),
+            |label| format!("{} of {}. {label}", position + 1, self.matches.len()),
+        );
+        let tabs = if self.is_results() {
+            " F2 changes tabs."
+        } else {
+            ""
+        };
+        format!("{title}. {row}. Up and Down move. {hint}.{tabs}")
+    }
+
+    fn showing_records(&self) -> bool {
+        matches!(&self.content, Content::Results(r) if r.tab == 4 && !r.records.is_empty())
+    }
+
+    pub(super) fn enter(&self) -> Option<Action> {
+        if self.showing_records() {
+            let index = *self.matches.get(self.page * PAGE + self.record_row)?;
+            return Some(Action::MigrationRecord(Some(index)));
+        }
+        (!self.is_results()).then_some(Action::PublishPort)
+    }
+
+    pub(super) fn back(&self) -> Action {
+        if matches!(&self.content, Content::Results(r) if r.focus.is_some()) {
+            Action::MigrationRecord(None)
+        } else {
+            Action::CancelPort
+        }
+    }
+
     pub(super) fn select_record(&mut self, index: Option<usize>) {
         let Content::Results(r) = &mut self.content else {
             return;
@@ -186,7 +274,6 @@ impl Review {
             }
             r.focus = Some(RecordFocus {
                 index,
-                page: self.page,
                 query: std::mem::take(&mut self.query),
             });
             r.tab = usize::from(r.records[index].ranges[0].is_empty());
@@ -195,7 +282,10 @@ impl Review {
             r.tab = 4;
             self.query = focus.query;
             self.filter();
-            self.page = focus.page.min(self.last());
+            if let Ok(position) = self.matches.binary_search(&focus.index) {
+                self.page = position / PAGE;
+                self.record_row = position % PAGE;
+            }
         }
     }
 
@@ -237,6 +327,7 @@ impl Review {
 
     fn filter(&mut self) {
         self.page = 0;
+        self.record_row = 0;
         self.matches.clear();
         self.matched_bytes = 0;
         let query = self.query.to_lowercase().replace('\\', "/");
@@ -251,7 +342,17 @@ impl Review {
                         lower.push_str(left);
                         lower.push(' ');
                         lower.push_str(right);
-                        let text = lower.to_lowercase().replace('\\', "/");
+                        let text = if lower.is_ascii() {
+                            lower.make_ascii_lowercase();
+                            lower.as_str()
+                        } else {
+                            &lower.to_lowercase()
+                        };
+                        let text = if text.contains('\\') {
+                            &text.replace('\\', "/")
+                        } else {
+                            text
+                        };
                         if !terms.iter().all(|t| text.contains(t)) {
                             continue;
                         }
@@ -305,8 +406,18 @@ impl Review {
 
     pub(super) fn key(&mut self, key: &str, typed: Option<&str>) {
         match key {
-            "home" => self.page = 0,
-            "end" => self.page = self.last(),
+            "up" | "down" | "home" | "end" => {
+                let pos = self.page * PAGE + self.record_row;
+                let end = self.matches.len().saturating_sub(1);
+                let next = match key {
+                    "home" => 0,
+                    "end" => end,
+                    "up" => pos.saturating_sub(1),
+                    _ => (pos + 1).min(end),
+                };
+                self.page = next / PAGE;
+                self.record_row = next % PAGE;
+            }
             "backspace" => {
                 self.query.pop();
                 self.filter();
@@ -318,15 +429,19 @@ impl Review {
     }
 
     pub(super) fn step(&mut self, delta: i8) {
-        self.page = self
+        let next = self
             .page
             .saturating_add_signed(delta as isize)
             .min(self.last());
+        if next != self.page {
+            self.page = next;
+            self.record_row = 0;
+        }
     }
 
-    pub(super) fn panel(&self, cx: &mut Context<Studio>) -> Div {
+    pub(super) fn panel(&self, window: &mut Window, cx: &mut Context<Studio>) -> Div {
         use crate::Action::*;
-        let mut view = col().p_4().flex_1().min_h_0();
+        let mut view = col().accessible_scope().p_4().flex_1().min_h_0();
         let total = match &self.content {
             Content::Port {
                 source,
@@ -356,13 +471,13 @@ impl Review {
                         (
                             "Review duplicate removal",
                             "Remove all   Ctrl+Enter",
-                            ["Copies", "Drawable IDs", "Kept separate", "Saved outfits"],
+                            CLEANUP_TABS,
                         )
                     } else {
                         (
                             "Merge marked garments",
                             "Merge all   Ctrl+Enter",
-                            ["Garments", "Drawable IDs", "Texture IDs", "Saved outfits"],
+                            MERGE_TABS,
                         )
                     };
                     (
@@ -378,15 +493,24 @@ impl Review {
                         row()
                             .child(div().flex_1().text_lg().child("No removable duplicates"))
                             .child(Studio::button("Close   Esc", CancelPort, false, cx)),
-                        ["Kept separate", "Saved outfits", "", ""],
+                        PROTECTED_TABS,
                     )
                 } else {
                     (
                         row()
                             .child(div().flex_1().text_lg().child("Clothing ID migration"))
                             .child(Studio::button("Show in Explorer", RevealOutput, false, cx))
-                            .child(Studio::button("Close   Esc", CancelPort, false, cx)),
-                        ["Needs review", "Outfit edits", "ID mapping", "New assets"],
+                            .child(Studio::button(
+                                if r.focus.is_some() {
+                                    "Close"
+                                } else {
+                                    "Close   Esc"
+                                },
+                                CancelPort,
+                                false,
+                                cx,
+                            )),
+                        MIGRATION_TABS,
                     )
                 };
                 view = view.child(header).child(note(r.summary.clone()));
@@ -395,7 +519,7 @@ impl Review {
                     view = view.child(
                         row()
                             .child(Studio::button(
-                                "All records",
+                                "All records   Esc",
                                 MigrationRecord(None),
                                 false,
                                 cx,
@@ -440,6 +564,17 @@ impl Review {
                 .bg(rgb(PANEL))
                 .p_2()
                 .truncate()
+                .accessible_name("Filter files and records")
+                .accessible_value(self.query.clone())
+                .accessible_typing(true)
+                .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                    if let Some(review) = &mut s.port_review {
+                        review.query.clear();
+                        review.append(text);
+                        cx.notify();
+                    }
+                }))
+                .accessible_focused(self.matches.is_empty())
                 .child(if self.query.is_empty() {
                     if self.is_results() {
                         "Type to filter either column".to_owned()
@@ -451,7 +586,9 @@ impl Review {
                 }),
         );
         if !self.query.is_empty() {
-            search = search.child(Studio::button("Clear", PortClear, false, cx));
+            search = search.child(
+                Studio::button("Clear", PortClear, false, cx).accessible_name("Clear filter"),
+            );
         }
         search = search.child(Studio::button(
             if self.is_results() {
@@ -479,18 +616,47 @@ impl Review {
                 inv.bytes as f64 / 1048576.
             ),
         };
-        let mut pages = row().child(div().flex_1().child(count)).child(note(format!(
-            "Page {} of {}",
-            self.page + 1,
-            self.last() + 1
-        )));
+        let mut pages = row()
+            .child(div().flex_1().child(count))
+            .when(self.showing_records(), |r| {
+                r.child(note("↑ ↓ Select record   Enter Inspect"))
+            })
+            .when(
+                !self.query.is_empty() && (self.merge.is_some() || !self.is_results()),
+                |r| {
+                    r.child(
+                        note(if self.merge.is_some() {
+                            "Apply includes all pages and hidden rows"
+                        } else {
+                            "Copy includes all files, even hidden ones"
+                        })
+                        .text_color(rgb(ui::WARNING_TEXT)),
+                    )
+                },
+            )
+            .child(note(format!(
+                "Page {} of {}",
+                self.page + 1,
+                self.last() + 1
+            )));
         if self.page > 0 {
             pages = pages.child(Studio::button("Previous   ←", PortPage(-1), false, cx));
         }
         if self.page < self.last() {
             pages = pages.child(Studio::button("Next   →", PortPage(1), false, cx));
         }
-        let mut list = col().gap_1().flex_1().min_h_0();
+        let mut list = col()
+            .gap_1()
+            .flex_1()
+            .min_h_0()
+            .id("port-files")
+            .track_scroll(&review_scroll(
+                window,
+                cx,
+                self.page,
+                self.record_row + usize::from(self.is_results()),
+            ))
+            .overflow_y_scroll();
         if let Content::Results(r) = &self.content {
             let (left, right) = if r.kept_only {
                 [("Garment", "Reason"), ("Outfit layer", "Status")][r.tab]
@@ -536,30 +702,48 @@ impl Review {
                 "No matching entries"
             }));
         }
-        for &index in self.matches.iter().skip(self.page * PAGE).take(PAGE) {
+        for (position, &index) in self
+            .matches
+            .iter()
+            .skip(self.page * PAGE)
+            .take(PAGE)
+            .enumerate()
+        {
             let Content::Port { inventory: inv, .. } = &self.content else {
                 if let Content::Results(r) = &self.content {
                     let (left, right) = &r.rows[r.tab][index];
+                    let inspectable = r.tab == 4 && !r.records.is_empty();
+                    let active = position == self.record_row;
                     list = list.child(
                         row()
-                            .bg(rgb(PANEL))
+                            .when(!inspectable, |row| {
+                                row.accessible_name(format!("{left}. {right}"))
+                                    .accessible_focused(active)
+                            })
+                            .flex_none()
+                            .bg(rgb(if position == self.record_row { ui::ACCENT_SOFT } else { PANEL }))
                             .px_3()
                             .py_1()
                             .child(div().flex_1().min_w_0().child(left.clone()))
                             .child(div().flex_1().min_w_0().child(right.clone()))
-                            .when(r.tab == 4 && !r.records.is_empty(), |row| {
-                                row.child(
-                                    ui::styled_button(
-                                        ("inspect-record", index),
-                                        "Inspect",
-                                        ui::BtnStyle::Ghost,
-                                    )
-                                    .on_click(cx.listener(
+                            .when(inspectable, |row| {
+                                let inspect = ui::styled_button(
+                                    ("inspect-record", index),
+                                    if active { "Inspect   ↵" } else { "Inspect" },
+                                    ui::BtnStyle::Chip(active),
+                                )
+                                .accessible_name(format!("Inspect {left}. {right}"))
+                                .accessible_focused(active);
+                                #[cfg(all(test, feature = "ui-tests"))]
+                                let inspect = inspect
+                                    .when(active, |b| b.debug_selector(|| "active-record".into()));
+                                row.border_l_2()
+                                    .border_color(rgb(if active { ui::FOCUS_RING } else { PANEL }))
+                                    .child(inspect.on_click(cx.listener(
                                         move |studio, _, _, cx| {
                                             studio.act(MigrationRecord(Some(index)), cx)
                                         },
-                                    )),
-                                )
+                                    )))
                             }),
                     );
                 }
@@ -568,22 +752,18 @@ impl Review {
             let (path, bytes) = &inv.files[index];
             list = list.child(
                 row()
+                    .accessible_name(format!("{path}. {bytes} bytes"))
+                    .accessible_focused(position == self.record_row)
+                    .flex_none()
                     .rounded_md()
-                    .bg(rgb(PANEL))
+                    .bg(rgb(if position == self.record_row { ui::ACCENT_SOFT } else { PANEL }))
                     .px_3()
                     .py_1()
                     .child(div().min_w_0().flex_1().truncate().child(path.clone()))
                     .child(note(format!("{bytes} B"))),
             );
         }
-        view.child(search).child(pages).child(
-            div()
-                .id("port-files")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(list),
-        )
+        view.child(search).child(pages).child(list)
     }
 }
 
@@ -633,8 +813,7 @@ mod tests {
         assert!(review.publish().is_err());
     }
 
-    #[test]
-    fn inspect_record_is_exact_and_preserves_search_and_page() {
+    fn migration_review() -> Review {
         let mut r = super::Results::default();
         for index in 0..15 {
             let title = format!("/row/{} · Blue", index + 1);
@@ -648,8 +827,90 @@ mod tests {
         }
         let mut review = Review::results("saved".into(), r);
         review.select_tab(4);
+        review
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn keyboard_reveals_migration_record_and_returns_to_it(cx: &mut gpui::TestAppContext) {
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut studio = crate::Studio::blank(cx.focus_handle());
+            studio.focus.focus(window, cx);
+            // Migration actions are project-only. Welcome ignores them.
+            studio.path = Some("pack.vcloth".into());
+            let mut review = migration_review();
+            let super::Content::Results(r) = &mut review.content else {
+                unreachable!()
+            };
+            for (_, status) in &mut r.rows[4] {
+                *status = "Partial only\n1 unresolved\n2 changes".into();
+            }
+            studio.port_review = Some(review);
+            studio
+        });
+        view.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(640.)));
+        view.run_until_parked();
+        view.simulate_keystrokes("down down down down down down down down down");
+        view.run_until_parked();
+        editor.update(view, |s, _| {
+            assert_eq!(s.port_review.as_ref().unwrap().record_row, 9);
+        });
+        let bounds = view.debug_bounds("active-record").unwrap();
+        assert!(
+            bounds.top() > gpui::px(0.) && bounds.bottom() < gpui::px(640.),
+            "{bounds:?}"
+        );
+        view.simulate_keystrokes("enter");
+        editor.update(view, |s, _| {
+            assert_eq!(s.port_review.as_ref().unwrap().matches, [9])
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| {
+            let review = s.port_review.as_ref().unwrap();
+            assert!(review.showing_records());
+            assert_eq!(review.record_row, 9);
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| {
+            assert!(s.port_review.is_none());
+            assert!(!s.dirty);
+        });
+    }
+
+    #[test]
+    fn summaries_track_read_only_rows_without_enabling_copy() {
+        let mut review = migration_review();
+        review.select_tab(0);
+        review.key("end", None);
+        assert!(review.accessibility().contains("Needs review. 15 of 15. /row/15"));
+        assert!(review.enter().is_none());
+        review.key("up", None);
+        assert!(review.accessibility().contains("/row/14"));
+    }
+
+    #[test]
+    fn inspect_record_is_exact_and_preserves_search_and_page() {
+        use crate::Action;
+        let mut review = migration_review();
         review.append("blue partial");
+        review.key("end", None);
+        assert!(matches!(
+            review.enter(),
+            Some(Action::MigrationRecord(Some(14)))
+        ));
+        for _ in 0..5 {
+            review.key("up", None);
+        }
+        assert_eq!((review.page, review.record_row), (0, 9));
+        review.key("down", None);
+        assert!(matches!(
+            review.enter(),
+            Some(Action::MigrationRecord(Some(10)))
+        ));
+        review.key("home", None);
         review.select_record(Some(0));
+        assert!(review.enter().is_none());
+        assert!(matches!(review.back(), Action::MigrationRecord(None)));
         assert_eq!(review.matches, [0]);
         review.toggle_sort();
         assert_eq!(review.matches, [0]);
@@ -662,7 +923,19 @@ mod tests {
         review.select_record(None);
         assert_eq!(review.query, "blue partial");
         assert_eq!(review.page, 1);
+        assert!(matches!(
+            review.enter(),
+            Some(Action::MigrationRecord(Some(12)))
+        ));
+        assert!(matches!(review.back(), Action::CancelPort));
         assert_eq!(review.matches.len(), 15);
+        review.append("absent");
+        assert!(review.enter().is_none());
+        review.clear();
+        assert!(matches!(
+            review.enter(),
+            Some(Action::MigrationRecord(Some(0)))
+        ));
         assert!(review.publish().is_err());
     }
 
@@ -676,6 +949,7 @@ mod tests {
             std::fs::write(root.join(format!("stream/Shirt{i:02}.ydd")), vec![0u8; i])?;
         }
         let mut review = Review::new(root, temp.path().join("copy"), false)?;
+        assert!(matches!(review.enter(), Some(crate::Action::PublishPort)));
         review.key("end", None);
         assert_eq!(review.page, 1);
         review.append(r"STREAM\shirt1 YDD");

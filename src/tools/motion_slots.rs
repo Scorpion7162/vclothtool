@@ -14,7 +14,7 @@ const LIMIT: u64 = 256 << 20;
 const MAGIC: &[u8; 4] = b"VMS1";
 
 #[derive(Clone)]
-pub(super) struct Source {
+pub(crate) struct Source {
     data: Arc<Vec<u8>>,
     pub female: Option<bool>,
 }
@@ -111,7 +111,7 @@ pub(super) fn reset(path: &Path) -> Result<()> {
     }
 }
 
-pub(super) struct Saved {
+pub(crate) struct Saved {
     pub source: Source,
     pub library: AnimationLibrary,
     pub index: usize,
@@ -175,22 +175,37 @@ impl Source {
     }
 
     pub fn save(&self, path: &Path, index: usize, phase: f32) -> Result<()> {
-        self.write(path, index, phase, MAGIC)
+        self.write(path, index, phase, MAGIC, true)
     }
 
     pub fn save_preset(&self, path: &Path, female: bool, index: usize, phase: f32) -> Result<()> {
-        ensure!(
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("vmotion")),
-            "Choose a .vmotion filename"
-        );
-        self.write(path, index, phase, preset_magic(female))
+        self.write(path, index, phase, preset_magic(female), true)
     }
 
-    fn write(&self, path: &Path, index: usize, phase: f32, magic: &[u8; 4]) -> Result<()> {
+    pub fn save_new(&self, path: &Path, female: bool, index: usize, phase: f32) -> Result<()> {
+        self.write(path, index, phase, preset_magic(female), false)
+    }
+
+    fn write(
+        &self,
+        path: &Path,
+        index: usize,
+        phase: f32,
+        magic: &[u8; 4],
+        replace: bool,
+    ) -> Result<()> {
+        ensure!(
+            magic == MAGIC
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("vmotion")),
+            "Choose a .vmotion filename"
+        );
         ensure!((0.0..=1.0).contains(&phase), "Invalid playback position");
         let parent = path.parent().context("Missing settings directory")?;
-        fs::create_dir_all(parent)?;
+        if replace {
+            fs::create_dir_all(parent)?;
+        }
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         let mut header = [0u8; 12];
         header[..4].copy_from_slice(magic);
@@ -200,7 +215,12 @@ impl Source {
         file.write_all(&digest(&header, &self.data))?;
         file.write_all(&self.data)?;
         file.as_file().sync_all()?;
-        file.persist(path)?;
+        if replace {
+            file.persist(path)?;
+        } else {
+            crate::progress::begin_commit()?;
+            file.persist_noclobber(path)?;
+        }
         Ok(())
     }
 

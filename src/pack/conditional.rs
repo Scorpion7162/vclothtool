@@ -206,14 +206,34 @@ fn prune_triggers(items: &mut [Item], mut outgoing: HashSet<Uuid>) {
     }
 }
 
-pub(crate) fn reserve_batch(items: &mut [Item], changes: Vec<(usize, Item)>) {
+fn removed_links(removed: impl Iterator<Item = Item>) -> (HashSet<Uuid>, BTreeSet<Uuid>) {
     let mut outgoing = HashSet::new();
     let mut orphaned = BTreeSet::new();
-    for (idx, blank) in changes {
-        let old = std::mem::replace(&mut items[idx], blank);
+    for old in removed {
         outgoing.extend(tag_ids(&old, ID).filter_map(Result::ok));
         orphaned.extend(references(&old).map(|(id, _)| id));
     }
+    (outgoing, orphaned)
+}
+
+pub(crate) fn reserve_batch(items: &mut [Item], changes: Vec<(usize, Item)>) {
+    let (outgoing, orphaned) = removed_links(
+        changes
+            .into_iter()
+            .map(|(idx, blank)| std::mem::replace(&mut items[idx], blank)),
+    );
+    prune_triggers(items, outgoing);
+    prune_orphan_ids(items, orphaned);
+}
+
+pub(crate) fn remove_conditional_items(items: &mut Vec<Item>, rows: &BTreeSet<usize>) {
+    let mut selected = rows.iter().copied().peekable();
+    let mut index = 0;
+    let (outgoing, orphaned) = removed_links(items.extract_if(.., |_| {
+        let remove = selected.next_if_eq(&index).is_some();
+        index += 1;
+        remove
+    }));
     prune_triggers(items, outgoing);
     prune_orphan_ids(items, orphaned);
 }

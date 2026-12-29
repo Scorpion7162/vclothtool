@@ -1,5 +1,23 @@
 use super::*;
 
+// Index only requested names. Duplicate entries must stay ambiguous even when
+// the same name appears more than twice.
+pub(super) fn lookup<'a, T>(
+    names: &'a [String],
+    requested: &BTreeMap<String, T>,
+) -> BTreeMap<&'a str, Option<usize>> {
+    let mut indices = BTreeMap::new();
+    for (i, name) in names.iter().enumerate() {
+        if requested.contains_key(name) {
+            indices
+                .entry(name.as_str())
+                .and_modify(|index| *index = None)
+                .or_insert(Some(i));
+        }
+    }
+    indices
+}
+
 // Legacy shader parameters normally share the dictionary descriptor. Some
 // drawables instead store a separate named sampler in the same shader group.
 pub(super) fn apply(
@@ -11,6 +29,7 @@ pub(super) fn apply(
 ) -> Result<()> {
     let mut targets = BTreeMap::new();
     let mut final_names = BTreeSet::new();
+    let indices = lookup(names, renames);
     for (old, new) in renames {
         ensure!(
             !new.trim().is_empty()
@@ -21,11 +40,11 @@ pub(super) fn apply(
                     .any(|c| c.is_ascii_control() || matches!(c, b'/' | b'\\' | b':')),
             "Invalid embedded texture name {new:?}"
         );
-        let mut matches = entries.iter().zip(names).filter(|(_, n)| *n == old);
-        let (&descriptor, _) = matches
-            .next()
-            .with_context(|| format!("Missing embedded texture {old}"))?;
-        ensure!(matches.next().is_none(), "Ambiguous embedded texture {old}");
+        let index = indices
+            .get(old.as_str())
+            .with_context(|| format!("Missing embedded texture {old}"))?
+            .with_context(|| format!("Ambiguous embedded texture {old}"))?;
+        let descriptor = entries[index];
         ensure!(
             final_names.insert(new.to_ascii_lowercase()),
             "Duplicate embedded texture name {new}"
@@ -55,7 +74,7 @@ pub(super) fn apply(
         if b.short(dict + 56)? == 0 {
             continue;
         }
-        let members = b.list(dict + 48)?;
+        let mut members = b.list(dict + 48)?;
         if !members.iter().any(|t| targets.contains_key(t)) {
             continue;
         }
@@ -67,7 +86,7 @@ pub(super) fn apply(
                 && pointers + 8 * members.len() <= file.1,
             "Invalid embedded texture hash table"
         );
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(members.len());
         let mut group_names = BTreeMap::new();
         for (i, &descriptor) in members.iter().enumerate() {
             let mut hash = u32::from_le_bytes(b.read(hashes + 4 * i)?);
@@ -93,6 +112,8 @@ pub(super) fn apply(
         if b.short(group + 24)? == 0 {
             continue;
         }
+        // Hash/pointer pairs above need dictionary order. Samplers only need membership.
+        members.sort_unstable();
         for shader in b.list(group + 16)? {
             let count = usize::from(b.read::<1>(shader + 16)?[0]);
             if count == 0 {
@@ -106,7 +127,7 @@ pub(super) fn apply(
                     continue;
                 }
                 let sampler = b.ptr(at + 8)?;
-                if members.contains(&sampler) || b.read::<8>(sampler + 40)? == [0; 8] {
+                if members.binary_search(&sampler).is_ok() || b.read::<8>(sampler + 40)? == [0; 8] {
                     continue;
                 }
                 ensure!(sampler + 48 <= file.1, "Invalid shader texture descriptor");
@@ -158,4 +179,12 @@ pub(super) fn apply(
         }
     }
     Ok(())
+}
+
+#[test]
+fn lookup_preserves_case_and_detects_ambiguous_names() {
+    let names = ["x", "X", "x", "other", "x"].map(String::from);
+    let requested = BTreeMap::from([("x".to_owned(), ()), ("X".to_owned(), ())]);
+    let indices = lookup(&names, &requested);
+    assert_eq!(indices, BTreeMap::from([("x", None), ("X", Some(1))]));
 }

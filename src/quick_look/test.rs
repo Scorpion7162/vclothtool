@@ -35,7 +35,8 @@ fn triangle_viewer() -> super::Viewer {
     let scene = viewport_triangle();
     let image = |pixels| super::frame(image::RgbaImage::from_raw(128, 128, pixels).unwrap());
     super::Viewer {
-        files: vec![],
+        files: Default::default(),
+        model_slot: None,
         index: 0,
         entries: Default::default(),
         label: String::new(),
@@ -47,7 +48,7 @@ fn triangle_viewer() -> super::Viewer {
         drag: None,
         bounds: Default::default(),
         inspected: false,
-        panel_size: [128.; 2],
+        target: size,
     }
 }
 
@@ -60,6 +61,19 @@ fn quick_shortcuts(cx: &mut gpui::TestAppContext) {
         studio.quick = Some(triangle_viewer());
         studio
     });
+    window.simulate_keystrokes("m left home enter");
+    editor.update(window, |s, _| {
+        assert!(s.quick.as_ref().unwrap().inspected);
+        assert!(s.message.contains("triangle 1"), "{}", s.message);
+    });
+    window.simulate_keystrokes("right =");
+    editor.update(window, |s, _| {
+        assert!(!s.message.contains("triangle"));
+        assert_eq!(s.quick.as_ref().unwrap().camera[2], 1.2);
+        assert!(s.tools.mesh_cursor.is_some());
+    });
+    window.simulate_keystrokes("- escape");
+    editor.update(window, |s, _| assert!(s.quick.is_some() && s.tools.mesh_cursor.is_none()));
     for key in ["ctrl-w", "ctrl-r", "alt-left", "shift-f", "ctrl-escape"] {
         window.simulate_keystrokes(key);
         editor.update(window, |s, _| {
@@ -71,6 +85,12 @@ fn quick_shortcuts(cx: &mut gpui::TestAppContext) {
     window.simulate_keystrokes("w");
     editor.update(window, |s, _| {
         assert!(s.quick.as_ref().unwrap().view.wireframe);
+    });
+    window.simulate_keystrokes("ctrl-up ctrl-shift-right =");
+    editor.update(window, |s, _| {
+        let q = s.quick.as_ref().unwrap();
+        assert_eq!(q.pan, [0.35, -0.02]);
+        assert_eq!(q.camera, [0.02, 0., 1.2]);
     });
     window.simulate_keystrokes("escape");
     editor.update(window, |s, _| assert!(s.quick.is_none()));
@@ -136,9 +156,11 @@ fn quick_look_workflow() {
         assert!(!Arc::ptr_eq(&first, &s.quick.as_ref().unwrap().frame));
         s.open_paths(vec![model.clone(), ytd.clone(), ytd.clone()])
             .unwrap();
+        let paths = s.quick.as_ref().unwrap().files.clone();
         let previous = s.pending_render.begin();
         s.camera_dirty = true;
         s.run(Action::QuickStep(1)).unwrap();
+        assert!(Arc::ptr_eq(&paths, &s.quick.as_ref().unwrap().files));
         assert!(!s.pending_render.active());
         assert!(!s.camera_dirty);
         let current = s.pending_render.begin();

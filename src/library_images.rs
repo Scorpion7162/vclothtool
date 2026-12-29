@@ -116,19 +116,29 @@ impl Key {
         let Some((file, key)) = revision.and_then(|key| self.cache_path(key)) else {
             return self.checked_image(revision, self.render());
         };
-        if file
-            .metadata()
-            .is_ok_and(|m| m.len() == (EDGE * EDGE * 4 + 32) as u64)
-            && let Ok(bytes) = std::fs::read(&file)
-            && bytes.starts_with(&key)
-            && let Some(img) =
-                image::RgbaImage::from_raw(EDGE as u32, EDGE as u32, bytes[32..].to_vec())
-        {
+        if let Some(img) = Self::read_tile(&file, key) {
             // The tile matches the lookup key, but a source may have changed
             // while reading the tile from disk.
             return self.checked_image(Some(key), Some(img));
         }
         self.finish_render(&file, key, self.render())
+    }
+
+    fn read_tile(path: &Path, key: [u8; 32]) -> Option<image::RgbaImage> {
+        use std::io::Read;
+        // Slots are shared. Reject collisions before allocating or reading the pixels.
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut stored = [0; 32];
+        if file.metadata().ok()?.len() != (EDGE * EDGE * 4 + stored.len()) as u64 {
+            return None;
+        }
+        file.read_exact(&mut stored).ok()?;
+        if stored != key {
+            return None;
+        }
+        let mut img = image::RgbaImage::new(EDGE as u32, EDGE as u32);
+        file.read_exact(img.as_mut()).ok()?;
+        Some(img)
     }
 
     fn render(&self) -> Option<image::RgbaImage> {
@@ -334,6 +344,9 @@ pub(super) fn tile(
         .justify_center()
         .text_xs()
         .text_color(rgb(MUTED));
+    if item.reserved_drawable {
+        return base.child("Res");
+    }
     let entry = request(cache, item, texture, (body, None), epoch, window, cx);
     match entry {
         Some(Some(image)) => base.child(img(image).size_full().object_fit(ObjectFit::Contain)),
@@ -366,6 +379,7 @@ pub(super) fn variation(
     cache: &Entity<Cache>,
     item: &pack::Item,
     index: usize,
+    active: bool,
     epoch: Instant,
     window: &mut Window,
     cx: &mut Context<Studio>,
@@ -378,10 +392,8 @@ pub(super) fn variation(
         request(cache, item, Some(texture), (false, None), epoch, window, cx)
     };
     let hint = entry.clone().flatten();
-    let label = match slot {
-        Some((_, name)) => format!("{} · {name}", index + 1),
-        None => format!("{} · {}", index + 1, filename(texture)),
-    };
+    let name = slot.map_or_else(|| filename(texture), |(_, name)| name.to_owned());
+    let label = format!("{} · {name}", index + 1);
     let tile = div()
         .size(px(30.))
         .flex_none()
@@ -393,6 +405,12 @@ pub(super) fn variation(
         .text_xs();
     div()
         .id(("texture-variation", index))
+        .accessible_name(format!(
+            "Texture variation {} of {}, {name}{}",
+            index + 1,
+            item.textures.len(),
+            if active { ", selected" } else { "" }
+        ))
         .tooltip(move |_, cx| {
             cx.new(|_| VariationHint {
                 image: hint.clone(),
@@ -519,6 +537,24 @@ fn request(
 mod tests {
     use super::{Instant, Key, PathBuf, Result, pack};
     #[test]
+    fn tile_reader_rejects_collisions_and_wrong_sizes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tile = tmp.path().join("cache.tile");
+        let mut data = vec![42; 32 + super::EDGE * super::EDGE * 4];
+        data[..32].fill(1);
+        std::fs::write(&tile, &data)?;
+        assert_eq!(
+            Key::read_tile(&tile, [1; 32]).unwrap().as_raw(),
+            &data[32..]
+        );
+        assert!(Key::read_tile(&tile, [2; 32]).is_none());
+        data.pop();
+        std::fs::write(&tile, &data)?;
+        assert!(Key::read_tile(&tile, [1; 32]).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn catalogue_and_comparison_reuse_character_layers_until_refresh() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mesh = tmp.path().join("head.ydd");
@@ -617,6 +653,43 @@ mod tests {
         assert_eq!(super::catalogue_variation(&item, 3), 3);
         item.textures.truncate(2);
         assert!(item.textures.get(super::catalogue_variation(&item, 1)).is_none());
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn accessible_variations_report_files_gaps_and_selection(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, view) = cx.add_window_view(|window, cx| {
+            let mut studio = super::Studio::blank(cx.focus_handle());
+            studio.focus.focus(window, cx);
+            studio.set_project(dir.path().join("variations.vcloth"), true).unwrap();
+            studio.p.items.push(pack::Item {
+                model: "coat.ydd".into(),
+                slot: "jbib".into(),
+                gender: "female".into(),
+                textures: vec!["folder/blue.ytd".into(), "gap.ytd".into(), "blank.ytd".into()],
+                texture_gaps: [1].into(),
+                reserved_textures: [1, 2].into(),
+                ..Default::default()
+            });
+            studio.tools.page = 3;
+            studio.tools.more_view = true;
+            studio.tools.wire = true;
+            studio
+        });
+        view.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(1000.)));
+        view.run_until_parked();
+        let controls = view.update(|window, _| window.accessible_controls());
+        for label in [
+            "Texture variation 1 of 3, blue.ytd, selected",
+            "Texture variation 2 of 3, Missing texture",
+            "Texture variation 3 of 3, Reserved texture",
+            "Previous texture variation",
+            "Next texture variation",
+        ] {
+            assert!(controls.iter().any(|c| c.name.as_str() == label && c.invokable), "{label}");
+        }
+        assert!(controls.iter().any(|c| c.name.as_str() == "Wireframe" && c.checked == Some(true)));
     }
 
     #[test]

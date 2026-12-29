@@ -114,9 +114,11 @@ impl Studio {
                 "Highlight intersections in the current pose".into(),
             ),
         };
+        let name = format!("{label}. {hint}");
         Some(
             ui::badge(label, tone)
                 .id("auto-clipping")
+                .accessible_name(name)
                 .absolute()
                 .top_2()
                 .right_2()

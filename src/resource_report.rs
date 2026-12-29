@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -61,7 +61,15 @@ struct Report {
     duplicates: Vec<Duplicate>,
 }
 
-type Claims = BTreeMap<(Kind, String, Option<String>), BTreeSet<usize>>;
+type Claims = BTreeMap<(Kind, String, Option<String>), Vec<usize>>;
+
+// Projects are visited in tab order. Repeated claims from a single project
+// are adjacent for each key, so we need no per-key tree to track owners.
+fn add_owner(owners: &mut Vec<usize>, tab: usize) {
+    if owners.last() != Some(&tab) {
+        owners.push(tab);
+    }
+}
 
 // One bit per exported letter. Replacement textures can have holes before Z.
 type Variations = BTreeMap<(String, &'static str), BTreeMap<usize, u32>>;
@@ -69,21 +77,25 @@ fn collect_claims(
     project: &Project,
     name: &str,
     tab: usize,
-    claims: &mut Claims,
-    variations: &mut Variations,
+    indexes: Option<(&mut Claims, &mut Variations)>,
 ) -> Result<()> {
     let (project, _) = project.fivem_build_plan()?;
-    let mut claim = |kind, name| {
-        claims.entry((kind, name, None)).or_default().insert(tab);
-    };
     if project.items.is_empty() && project.tattoos.is_empty() && project.makeup.is_empty() {
         return Ok(());
     }
+    let assets = crate::tattoo::asset_names(&project.tattoos)?;
+    let expanded = pack::export_items(&project.items, project.addon)?;
+    // Keep the validation above even when cross-project conflicts are impossible.
+    let Some((claims, variations)) = indexes else {
+        return Ok(());
+    };
+    let mut claim = |kind, name| {
+        add_owner(claims.entry((kind, name, None)).or_default(), tab);
+    };
     claim(Kind::ResourceName, name.to_owned());
     for slot in project.makeup.keys() {
         claim(Kind::MakeupSlot, slot.clone());
     }
-    let assets = crate::tattoo::asset_names(&project.tattoos)?;
     for (d, asset) in project.tattoos.iter().zip(assets) {
         let (collection, preset) = d.spec.identity();
         claim(Kind::OverlayPreset, format!("{collection}/{preset}"));
@@ -96,7 +108,6 @@ fn collect_claims(
         }
     }
     let mut genders = BTreeMap::new();
-    let expanded = pack::export_items(&project.items, project.addon)?;
     for item in expanded.iter().map(|row| row.as_ref()) {
         if project.addon
             && let Some(mask) = item
@@ -192,14 +203,14 @@ fn collect_claims(
     // streamed filenames above still share the runtime namespace.
     for item in expanded.iter().map(|row| row.as_ref()) {
         if let Some(file) = Path::new(&item.model).file_name() {
-            claims
+            let owners = claims
                 .entry((
                     Kind::SourceModelName,
                     file.to_string_lossy().to_ascii_lowercase(),
                     Some(item.gender.clone()),
                 ))
-                .or_default()
-                .insert(tab);
+                .or_default();
+            add_owner(owners, tab);
         }
     }
     Ok(())
@@ -208,16 +219,17 @@ fn collect_claims(
 fn collect_assets(input: &ProjectInput<'_>) -> Result<Vec<Asset>> {
     let root = input.path.parent().unwrap_or(Path::new("."));
     let mut paths = BTreeSet::new();
-    let mut project = input.project.clone();
-    project.map_assets(|path| {
+    input.project.validate_metadata()?;
+    for name in input.project.asset_paths() {
+        let path = Path::new(name);
         let resolved = if path.is_absolute() {
             path.to_owned()
         } else {
             root.join(path)
         };
-        paths.insert(resolved.clone());
-        Ok(resolved)
-    })?;
+        ensure!(resolved.to_str().is_some(), "Non-UTF-8 asset path");
+        paths.insert(resolved);
+    }
     let mut assets: Vec<_> = paths
         .into_iter()
         .map(|path| {
@@ -229,7 +241,8 @@ fn collect_assets(input: &ProjectInput<'_>) -> Result<Vec<Asset>> {
             Asset { path, bytes, error }
         })
         .collect();
-    assets.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    // Paths are unique, so the total ordering needs no stable-sort scratch space.
+    assets.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
     Ok(assets)
 }
 
@@ -250,7 +263,8 @@ fn build_named(projects: &[ProjectInput<'_>], names: &[Option<String>]) -> Resul
             .to_ascii_lowercase();
         let assets = collect_assets(input)
             .with_context(|| format!("Reading assets for {}", input.path.display()))?;
-        collect_claims(input.project, &name, tab, &mut claims, &mut variations)
+        let indexes = (projects.len() > 1).then_some((&mut claims, &mut variations));
+        collect_claims(input.project, &name, tab, indexes)
             .with_context(|| format!("Checking {}", input.path.display()))?;
         reports.push(ProjectReport {
             path: input.path.to_owned(),
@@ -273,14 +287,19 @@ fn build_named(projects: &[ProjectInput<'_>], names: &[Option<String>]) -> Resul
         if tabs.len() < 2 {
             continue;
         }
-        for n in 0..26 {
-            let owners: BTreeSet<_> = tabs
+        let mut used = 0u32;
+        let mut shared = 0u32;
+        for &letters in tabs.values() {
+            shared |= used & letters;
+            used |= letters;
+        }
+        while shared != 0 {
+            let n = shared.trailing_zeros();
+            shared &= shared - 1;
+            let owners: Vec<_> = tabs
                 .iter()
                 .filter_map(|(&tab, &letters)| (letters & (1 << n) != 0).then_some(tab))
                 .collect();
-            if owners.len() < 2 {
-                continue;
-            }
             let letter = (b'a' + n as u8) as char;
             claims.insert(
                 (
@@ -406,8 +425,12 @@ pub fn write(path: &Path, projects: &[ProjectInput<'_>]) -> Result<String> {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut output = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut output, &report)?;
-    output.write_all(b"\n")?;
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut output);
+        serde_json::to_writer_pretty(&mut writer, &report)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
     output.as_file().sync_all()?;
     output
         .persist(path)
@@ -642,6 +665,9 @@ mod tests {
                 project: &b,
             },
         ];
+        let single = build_named(&projects[..1], &[])?;
+        assert!(single.duplicates.is_empty());
+        assert_eq!(single.projects[0].assets.len(), 3);
         assert!(write(&model, &projects).is_err());
         assert_eq!(fs::read(&model)?, b"model");
         let summary = write(&report, &projects)?;

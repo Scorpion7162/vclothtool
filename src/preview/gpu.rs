@@ -69,7 +69,10 @@ fn replacement_textures<V: Clone>(
 ) -> Vec<CachedTexture<V>> {
     let mut retained: Vec<CachedTexture<V>> = Vec::new();
     for image in images {
-        if retained.iter().any(|entry| same_storage(&entry.image, image)) {
+        if retained
+            .iter()
+            .any(|entry| same_storage(&entry.image, image))
+        {
             continue;
         }
         let mut candidates = parked.iter().chain(evicted).filter(|entry| {
@@ -135,6 +138,7 @@ fn material_slots<T: Clone>(batch: &Batch, textures: &[T]) -> [Option<T>; 4] {
 
 #[derive(Default)]
 pub(super) struct StaticScene {
+    vertex_count: usize,
     textures: Vec<CachedTexture>,
     material_slots: Vec<[Option<ID3D11ShaderResourceView>; 4]>,
     index_buffer: Option<ID3D11Buffer>,
@@ -144,6 +148,8 @@ impl Renderer {
     // A replacement packet invalidates the spare scene. Keep only backing
     // resources already covered by the incoming frame's memory estimate.
     pub(super) fn prepare_replacement(&mut self, frame: &Frame, parked: &StaticScene) {
+        self.bound_skin = None;
+        self.vertex_count = 0;
         self.material_slots.clear();
         self.index_buffer = None;
         let bytes = std::mem::size_of_val(frame.vertices.as_slice());
@@ -159,6 +165,8 @@ impl Renderer {
 
     pub(super) fn swap_scene(&mut self, other: &mut StaticScene) {
         use std::mem::swap;
+        self.bound_skin = None;
+        swap(&mut self.vertex_count, &mut other.vertex_count);
         swap(&mut self.textures, &mut other.textures);
         swap(&mut self.material_slots, &mut other.material_slots);
         swap(&mut self.index_buffer, &mut other.index_buffer);
@@ -173,6 +181,12 @@ struct Surface {
     lines: Vec<[f32; 5]>,
 }
 pub struct Renderer {
+    // Original count before indexing. The worker drops the CPU vertex array
+    // after upload, so reuse and parked-scene swaps rely on this metadata.
+    vertex_count: usize,
+    // The immediate context is private. A resident camera draw can keep
+    // the scene pipeline bound until it changes or an overlay replaces it.
+    bound_skin: Option<bool>,
     defer_copy: bool,
     alternate: Option<([u32; 2], ID3D11Texture2D)>,
     surface: Option<Surface>,
@@ -449,6 +463,7 @@ impl Renderer {
             weights: None,
             camera: camera.context("Missing orbit camera buffer")?,
             name,
+            bound_skin: None,
             defer_copy: false,
             alternate: None,
             device,
@@ -460,6 +475,7 @@ impl Renderer {
             depth: depth.context("Missing depth stencil state")?,
             rasterizer: rasterizer.context("Missing rasterizer state")?,
             surface: None,
+            vertex_count: 0,
             imported: Vec::new(),
             line_vs: line_vs.context("Missing overlay vertex shader")?,
             line_ps: line_ps.context("Missing overlay pixel shader")?,
@@ -588,7 +604,7 @@ impl Renderer {
         self.draw(frame, None, false, false)
     }
 
-    // The worker retains the validated frame unchanged between camera messages.
+    // The worker retains the validated batches between camera messages.
     pub(super) fn render_orbit(
         &mut self,
         frame: &Frame,
@@ -625,7 +641,7 @@ impl Renderer {
             ensure!(
                 self.weights
                     .as_ref()
-                    .is_some_and(|(n, b, _)| *n == frame.vertices.len() && *b == bones.len()),
+                    .is_some_and(|(n, b, _)| *n == self.vertex_count && *b == bones.len()),
                 "Missing resident skin"
             );
         } else {
@@ -676,11 +692,19 @@ impl Renderer {
         reuse: bool,
         skin: bool,
     ) -> Result<Vec<u8>> {
+        // Invalidate eagerly so failed draws never leave a valid cache marker.
+        let bound = self.bound_skin.take() == Some(skin) && reuse;
         if !skin {
             self.weights = None;
         }
         if !reuse {
             validate(frame)?;
+            self.vertex_count = frame.vertices.len();
+        } else {
+            ensure!(
+                frame.vertices.is_empty() || frame.vertices.len() == self.vertex_count,
+                "Resident vertex count mismatch"
+            );
         }
         let size = [frame.width, frame.height];
         let samples = self.supported_samples(frame.samples);
@@ -692,7 +716,7 @@ impl Renderer {
             self.target = None;
             self.target = Some(Target::new(&self.device, size, samples)?);
         }
-        // The worker keeps the same immutable frame for camera and bone updates.
+        // The worker keeps the same GPU resources for camera and bone updates.
         // Multiple material slots may point to a single cached texture.
         if !reuse {
             // Resolve and retain COM handles once per scene, not on each orbit tick.
@@ -752,27 +776,27 @@ impl Renderer {
                 }
             }
         }
-        let vertices = if frame.vertices.is_empty() {
+        let vertices = if self.vertex_count == 0 {
             None
         } else {
-            let bytes =
-                bytemuck::cast_slice::<Vertex, u8>(compact.as_deref().unwrap_or(&frame.vertices));
+            let vertex_count = compact.as_ref().map_or(self.vertex_count, Vec::len);
+            let byte_count = vertex_count * size_of::<Vertex>();
             if reuse {
                 let (capacity, buffer) = self
                     .vertex_buffer
                     .as_ref()
                     .context("Missing resident geometry")?;
                 ensure!(
-                    self.index_buffer.is_some() || *capacity >= bytes.len(),
+                    self.index_buffer.is_some() || *capacity >= byte_count,
                     "Resident geometry too small"
                 );
-                Some(buffer.clone())
+                (!bound).then(|| buffer.clone())
             } else {
                 if self.vertex_buffer.as_ref().is_none_or(|(capacity, _)| {
-                    *capacity < bytes.len() || *capacity > bytes.len() * 2
+                    *capacity < byte_count || *capacity > byte_count * 2
                 }) {
                     let desc = D3D11_BUFFER_DESC {
-                        ByteWidth: bytes.len().try_into()?,
+                        ByteWidth: byte_count.try_into()?,
                         Usage: D3D11_USAGE_DYNAMIC,
                         BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
                         CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -782,7 +806,7 @@ impl Renderer {
                     unsafe { self.device.CreateBuffer(&desc, None, Some(&mut buffer)) }
                         .context("Creating viewport vertex buffer")?;
                     self.vertex_buffer =
-                        Some((bytes.len(), buffer.context("Missing vertex buffer")?));
+                        Some((byte_count, buffer.context("Missing vertex buffer")?));
                 }
                 let (_, buffer) = self
                     .vertex_buffer
@@ -794,11 +818,20 @@ impl Renderer {
                 unsafe {
                     self.context
                         .Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        mapped.pData.cast::<u8>(),
-                        bytes.len(),
-                    );
+                    if let Some(sources) = compact {
+                        // Write in order without reading write-combined memory.
+                        // There is one source per vertex in the mapped range.
+                        let dst = mapped.pData.cast::<Vertex>();
+                        for (i, source) in sources.into_iter().enumerate() {
+                            dst.add(i).write_unaligned(frame.vertices[source as usize]);
+                        }
+                    } else {
+                        std::ptr::copy_nonoverlapping(
+                            frame.vertices.as_ptr().cast::<u8>(),
+                            mapped.pData.cast::<u8>(),
+                            byte_count,
+                        );
+                    }
                     self.context.Unmap(buffer, 0);
                 }
                 Some(buffer.clone())
@@ -829,63 +862,70 @@ impl Renderer {
             context.ClearRenderTargetView(view, &[0.; 4]);
             context.ClearDepthStencilView(&target.depth, D3D11_CLEAR_DEPTH.0, 1., 0);
             context.OMSetRenderTargets(Some(&[Some(view.clone())]), &target.depth);
-            context.OMSetDepthStencilState(&self.depth, 0);
-            context.RSSetState(&self.rasterizer);
             context.RSSetViewports(Some(&[viewport]));
-            context.IASetInputLayout(if skin {
-                &self.skin_layout
-            } else {
-                &self.layout
-            });
-            let weights = self.weights.as_ref().map(|(_, _, buffer)| buffer.clone());
-            context.IASetVertexBuffers(
-                1,
-                1,
-                Some(&weights),
-                Some(&(size_of::<Weight>() as u32)),
-                Some(&offset),
-            );
-            context.IASetIndexBuffer(self.index_buffer.as_ref(), DXGI_FORMAT_R32_UINT, 0);
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.IASetVertexBuffers(0, 1, Some(&vertices), Some(&stride), Some(&offset));
-            // Unbound constants read as zero for pre-projected vertices.
-            let camera = transform.map(|mut rows| {
+            // The camera buffer changes every frame, its binding does not.
+            if let Some(mut rows) = transform {
                 if surface.is_some() {
                     rows[3][3] = ((rows[3][3] as u32) & !8) as f32;
                 }
                 context.UpdateSubresource(&self.camera, 0, None, rows.as_ptr().cast(), 0, 0);
-                self.camera.clone()
-            });
-            let constants = [camera];
-            context.VSSetConstantBuffers(0, Some(&constants));
-            context.PSSetConstantBuffers(0, Some(&constants));
-            context.VSSetConstantBuffers(1, Some(&[skin.then(|| self.palette.clone())]));
-            context.VSSetShader(
-                if skin {
-                    &self.skin_shader
+            }
+            if !bound {
+                context.OMSetDepthStencilState(&self.depth, 0);
+                context.RSSetState(&self.rasterizer);
+                context.IASetInputLayout(if skin {
+                    &self.skin_layout
                 } else {
-                    &self.vertex_shader
-                },
-                None,
-            );
-            context.PSSetShader(&self.pixel_shader, None);
-            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            if let Some(first) = self.material_slots.first() {
-                context.VSSetShaderResources(3, Some(&first[3..]));
+                    &self.layout
+                });
+                let weights = self.weights.as_ref().map(|(_, _, buffer)| buffer.clone());
+                context.IASetVertexBuffers(
+                    1,
+                    1,
+                    Some(&weights),
+                    Some(&(size_of::<Weight>() as u32)),
+                    Some(&offset),
+                );
+                context.IASetIndexBuffer(self.index_buffer.as_ref(), DXGI_FORMAT_R32_UINT, 0);
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.IASetVertexBuffers(0, 1, Some(&vertices), Some(&stride), Some(&offset));
+                // Unbound constants read as zero for pre-projected vertices.
+                let constants = [transform.map(|_| self.camera.clone())];
+                context.VSSetConstantBuffers(0, Some(&constants));
+                context.PSSetConstantBuffers(0, Some(&constants));
+                context.VSSetConstantBuffers(1, Some(&[skin.then(|| self.palette.clone())]));
+                context.VSSetShader(
+                    if skin {
+                        &self.skin_shader
+                    } else {
+                        &self.vertex_shader
+                    },
+                    None,
+                );
+                context.PSSetShader(&self.pixel_shader, None);
+                context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                if let Some(first) = self.material_slots.first() {
+                    context.VSSetShaderResources(3, Some(&first[3..]));
+                }
             }
             for (batch, slots) in frame.batches.iter().zip(&self.material_slots) {
-                context.PSSetShaderResources(0, Some(slots));
+                if !bound || frame.batches.len() > 1 {
+                    context.PSSetShaderResources(0, Some(slots));
+                }
                 if self.index_buffer.is_some() {
                     context.DrawIndexed(batch.count, batch.first, 0);
                 } else {
                     context.Draw(batch.count, batch.first);
                 }
             }
-            context.VSSetShaderResources(3, Some(&[None]));
-            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
-            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-            if let Some(s) = surface {
-                context.OMSetRenderTargets(Some(&[Some(s.view.clone())]), &target.depth);
+            // A plain orbit leaves the IA, shaders and material views intact.
+            // Scene replacement clears the context before loading new textures.
+            if transform.is_some() && surface.as_ref().is_none_or(|s| s.lines.is_empty()) {
+                self.bound_skin = Some(skin);
+            }
+            if let Some(s) = &surface
+                && !s.lines.is_empty()
+            {
                 context.IASetInputLayout(None::<&ID3D11InputLayout>);
                 context.IASetPrimitiveTopology(
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_POINTLIST,
@@ -918,7 +958,9 @@ impl Renderer {
                     context.UpdateSubresource(&self.camera, 0, None, rows.as_ptr().cast(), 0, 0);
                     context.Draw(steps as u32 + 1, 0);
                 }
-                context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            }
+            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            if let Some(s) = surface {
                 s.mutex.ReleaseSync(0)?;
                 self.imported.retain(|old| old.size == size);
                 if self.imported.len() >= 3 {
@@ -1245,20 +1287,24 @@ fn straighten_edges(pixels: &mut [u8]) {
     correct(tail);
 }
 
+// Store source offsets instead of duplicating 152-byte vertices before we
+// even know whether compaction pays off. The frame outlives the upload.
 // Bounded lookup. Collisions can reduce reuse but never merge unequal attributes.
-fn index_vertices(vertices: &[Vertex]) -> (Vec<Vertex>, Vec<u32>) {
+fn index_vertices(vertices: &[Vertex]) -> (Vec<u32>, Vec<u32>) {
     let mut slots = vec![u32::MAX; 4096];
-    let mut unique: Vec<Vertex> = Vec::new();
+    let mut unique = Vec::<u32>::with_capacity(vertices.len());
     let mut indices = Vec::with_capacity(vertices.len());
-    for v in vertices {
+    for (source, v) in vertices.iter().enumerate() {
         let hash = v.position.iter().fold(0u32, |h, x| {
             (h.rotate_left(11) ^ x.to_bits()).wrapping_mul(0x9e3779b1)
         });
         let slot = &mut slots[(hash >> 20) as usize];
-        if *slot == u32::MAX || bytemuck::bytes_of(&unique[*slot as usize]) != bytemuck::bytes_of(v)
+        if *slot == u32::MAX
+            || bytemuck::bytes_of(&vertices[unique[*slot as usize] as usize])
+                != bytemuck::bytes_of(v)
         {
             *slot = unique.len() as u32;
-            unique.push(*v);
+            unique.push(source as u32);
         }
         indices.push(*slot);
     }
@@ -1276,13 +1322,13 @@ fn indexed_attributes_round_trip() {
     assert_eq!(indices.len(), input.len());
     for (i, v) in indices.iter().zip(&input) {
         assert_eq!(
-            bytemuck::bytes_of(&unique[*i as usize]),
+            bytemuck::bytes_of(&input[unique[*i as usize] as usize]),
             bytemuck::bytes_of(v)
         );
     }
 }
 
-fn finite_vertices(vertices: &[Vertex]) -> bool {
+pub(super) fn finite_vertices(vertices: &[Vertex]) -> bool {
     let (blocks, tail) = bytemuck::cast_slice::<Vertex, u32>(vertices).as_chunks::<8>();
     let mut max = [0u32; 8];
     for block in blocks {
@@ -1739,7 +1785,7 @@ mod tests {
         assert!(baseline == renderer.render_orbit(&frame, camera, false)?);
         // Switch from a full-size buffer to a compact indexed scene with
         // roughly two thirds unique vertices, within the normal reuse range.
-        let indexed = Frame {
+        let mut indexed = Frame {
             width: 64,
             height: 64,
             samples: 1,
@@ -1754,9 +1800,20 @@ mod tests {
         renderer.render(&indexed)?;
         assert_eq!(renderer.vertex_buffer.as_ref().unwrap().0, raw);
         renderer.prepare_replacement(&indexed, &parked);
-        renderer.render_orbit(&indexed, camera, false)?;
+        let compact_pixels = renderer.render_orbit(&indexed, camera, false)?;
         assert!(renderer.index_buffer.is_some());
         assert!(renderer.vertex_buffer.as_ref().unwrap().0 + indexed.vertices.len() * 4 <= raw);
+        indexed.vertices = Vec::new();
+        indexed.textures = Vec::new();
+        assert!(compact_pixels == renderer.render_orbit(&indexed, camera, true)?);
+        assert_eq!(renderer.bound_skin, Some(false));
+        let mut indexed_scene = StaticScene::default();
+        renderer.swap_scene(&mut indexed_scene);
+        assert_eq!(renderer.bound_skin, None);
+        assert!(baseline == renderer.render_orbit(&frame, camera, false)?);
+        renderer.swap_scene(&mut indexed_scene);
+        assert_eq!(renderer.bound_skin, None);
+        assert!(compact_pixels == renderer.render_orbit(&indexed, camera, true)?);
         renderer.prepare_replacement(&frame, &parked);
         assert!(baseline == renderer.render_orbit(&frame, camera, false)?);
         camera[0][3] = 2.;
@@ -1786,6 +1843,8 @@ mod tests {
             frame.vertices.len()
         ];
         assert!(baseline == renderer.render_skinned(&frame, camera, false, &weights, &palette)?);
+        let vertices = std::mem::take(&mut frame.vertices);
+        assert!(baseline == renderer.render_skinned(&frame, camera, true, &[], &palette)?);
         palette[MAX_JOINTS - 1][0][3] = 2.;
         assert!(
             renderer
@@ -1793,6 +1852,7 @@ mod tests {
                 .iter()
                 .all(|v| *v == 0)
         );
+        frame.vertices = vertices;
         assert!(baseline == renderer.render(&frame)?);
         Ok(())
     }

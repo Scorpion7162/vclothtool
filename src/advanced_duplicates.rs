@@ -27,6 +27,7 @@ pub(crate) struct Detail {
     pub label: String,
     // In the same order as the marked rows. Empty for non-rendered scans.
     pub variations: Vec<usize>,
+    pub examples: Vec<artwork::Example>,
 }
 
 impl From<String> for Detail {
@@ -34,6 +35,7 @@ impl From<String> for Detail {
         Self {
             label,
             variations: Vec::new(),
+            examples: Vec::new(),
         }
     }
 }
@@ -41,23 +43,25 @@ impl From<String> for Detail {
 type Group = (Vec<usize>, Detail);
 
 #[derive(Default)]
-struct Review {
-    groups: Vec<Group>,
-    skipped: usize,
+pub(crate) struct Review {
+    pub(crate) groups: Vec<Group>,
+    pub(crate) skipped: usize,
+}
+
+pub(crate) fn scan(items: &[Item], kind: Kind) -> Result<Review> {
+    let mut review = match kind {
+        Kind::Rendered => rendered::scan(items)?,
+        Kind::Similar => similar::scan(items)?,
+        Kind::Entries | Kind::Visual => artwork::scan(items, kind)?,
+        _ => models(items, kind)?,
+    };
+    review.groups.sort_by_key(|(rows, _)| rows[0]);
+    Ok(review)
 }
 
 impl Studio {
     pub(crate) fn scan_advanced_duplicates(&mut self, kind: Kind) -> Result<()> {
-        let Review {
-            mut groups,
-            skipped,
-        } = match kind {
-            Kind::Rendered => rendered::scan(&self.p.items)?,
-            Kind::Similar => similar::scan(&self.p.items)?,
-            Kind::Entries | Kind::Visual => artwork::scan(&self.p.items, kind)?,
-            _ => models(&self.p.items, kind)?,
-        };
-        groups.sort_by_key(|(rows, _)| rows[0]);
+        let Review { groups, skipped } = scan(&self.p.items, kind)?;
         let warning = if skipped > 0 {
             format!(" · {skipped} unreadable or unsupported inputs skipped")
         } else {

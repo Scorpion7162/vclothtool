@@ -3,6 +3,19 @@ use anyhow::{Context, Result, ensure};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
 use std::path::{Path, PathBuf};
 
+impl FitAction {
+    pub(super) fn needs_worker(self, fit: &crate::fit::session::FitSession) -> bool {
+        use FitAction::*;
+        // Dialogs and synchronous preview reloads need a worker. Settings edits do not.
+        matches!(
+            self,
+            PickSourceBody | PickTargetBody | PickMap | AcknowledgeWarnings | ToggleBeforeAfter
+                | Reset | ExportYdd | ExportProjectCopy | BatchFitSelected
+        ) || (self == TogglePanel && fit.open)
+            || (fit.show_after && fit.scratch_ydd.is_some())
+    }
+}
+
 fn review_fit_file(
     item: usize,
     part: usize,
@@ -55,31 +68,46 @@ impl Studio {
             .p
             .items
             .get(self.index)
-            .map(|item| Path::new(&item.model));
+            .filter(|item| !item.reserved_drawable)
+            .and_then(|item| self.tools.selection_model(item));
         self.fit
             .sync_selection(self.path.as_deref(), self.index, garment);
     }
 
     pub(super) fn refresh_fit_preview(&mut self) {
         self.sync_fit_selection();
+        if let Some(err) = &self.fit.last_error {
+            self.message = format!("Fit to Body: {err}");
+            return;
+        }
+        // A solve may finish after the user starts editing. Installing a preview ends that edit.
+        if self.tools.editor.is_some()
+            || self.tools.size_draft.is_some()
+            || self.tools.embedded_draft.is_some()
+            || self.tools.equip_edit.is_some()
+        {
+            self.fit.show_after = false;
+            self.message = "Fit ready. Finish editing, then choose Show after in Fit to Body.".into();
+            return;
+        }
         let Some(item) = self.p.items.get(self.index) else {
             return;
         };
         let texture = item.textures.get(self.texture).map(std::path::Path::new);
-        let path = if self.fit.open && self.fit.show_after {
-            self.fit
-                .scratch_ydd
-                .as_deref()
-                .unwrap_or_else(|| std::path::Path::new(&item.model))
-        } else {
-            std::path::Path::new(&item.model)
-        };
-        if let Ok(view) = crate::preview::Preview::load_at(path, texture, self.tools.lod, 0) {
-            self.install_preview(false, Some(view));
+        let after = self.fit.open && self.fit.show_after;
+        match self.scene(item, texture) {
+            Ok(view) => {
+                self.install_preview(false, Some(view));
+                self.fit.show_after = after;
+            }
+            Err(error) => {
+                self.fit.show_after = false;
+                self.load();
+                self.message = format!("Fit preview unavailable. {error:#}");
+                return;
+            }
         }
-        if let Some(err) = &self.fit.last_error {
-            self.message = format!("Fit to Body: {err}");
-        } else if let Some(rep) = &self.fit.last_report {
+        if let Some(rep) = &self.fit.last_report {
             self.message = format!(
                 "Fit complete ({:?}, {} ms, {}).",
                 rep.verdict, rep.elapsed_ms, rep.correspondence_mode
@@ -92,19 +120,24 @@ impl Studio {
         let showing_fit = self.fit.show_after && self.fit.scratch_ydd.is_some();
         match action {
             FitAction::TogglePanel => {
-                self.fit.open = !self.fit.open;
-                if self.fit.open {
+                if !self.fit.open || self.tools.page != 3 || self.expanded || self.inspector_collapsed {
+                    ensure!(self.fit.garment_path.is_some(), "Select a Legacy YDD garment first.");
+                    self.fit.open = true;
+                    self.tools.page = 3;
+                    self.inspector_collapsed = false;
+                    self.expanded = false;
                     // Disable display clipping reduction while Fit to Body is open (§7).
                     if self.fit.saved_reduce_clipping.is_none() {
                         self.fit.saved_reduce_clipping = Some(self.tools.reduce_clipping);
                         self.tools.reduce_clipping = false;
                     }
                 } else {
+                    self.fit.open = false;
                     self.fit.cancel_job();
                     if let Some(prev) = self.fit.saved_reduce_clipping.take() {
                         self.tools.reduce_clipping = prev;
                     }
-                    self.refresh_fit_preview();
+                    self.load();
                 }
             }
             FitAction::PickSourceBody => {
@@ -128,14 +161,9 @@ impl Studio {
                 }
             }
             FitAction::UseVisibleSource | FitAction::UseVisibleTarget => {
-                let visible = self
-                    .tools
-                    .base
-                    .iter()
-                    .enumerate()
-                    .find(|(idx, _)| !self.tools.hidden_bodies.contains(idx))
-                    .map(|(_, p)| p.clone())
-                    .context("No visible base body mesh in the viewport")?;
+                let visible = self.tools.fit_body().context(
+                    "Show one custom YDD body in Outfit or choose a body file.",
+                )?.to_owned();
                 if matches!(action, FitAction::UseVisibleSource) {
                     self.fit.source_body = Some(visible);
                 } else {
@@ -204,10 +232,14 @@ impl Studio {
                     self.fit.invalidate_export();
                 }
             }
+            FitAction::ClearMap => {
+                self.fit.map_path = None;
+                self.fit.invalidate_export();
+            }
             FitAction::AcknowledgeWarnings => {
                 if let (Some(path), Some(rep)) = (&self.fit.garment_path, &self.fit.last_report)
                     && rep.verdict == crate::fit::quality::Verdict::Review
-                    && review_fit_file(self.index, 0, path, rep)
+                    && review_fit_file(self.index, self.tools.alt, path, rep)
                 {
                     self.fit.acknowledge_warnings()?;
                 }
@@ -234,8 +266,7 @@ impl Studio {
                     .p
                     .items
                     .get(self.index)
-                    .context("Select a garment first")?
-                    .clone();
+                    .context("Select a garment first")?;
                 ensure!(
                     !crate::project::enhanced_folder(source).try_exists()?,
                     "Fit project copy requires a Legacy-only project."
@@ -246,13 +277,14 @@ impl Studio {
                     return Ok(());
                 };
                 let scratch = tempfile::tempdir()?;
-                let mut snapshot = self.p.clone();
-                snapshot.link_assets = false;
-                snapshot.items[self.index] = self.fit.fit_item_for_project_copy(
-                    &item,
+                let fitted = self.fit.fit_item_for_project_copy(
+                    item,
                     &scratch.path().join("fit"),
                     |part, path, report| review_fit_file(self.index, part, path, report),
                 )?;
+                let mut snapshot = self.p.clone();
+                snapshot.link_assets = false;
+                snapshot.items[self.index] = fitted;
                 crate::project::save_copy(&dest, source, snapshot)?;
                 self.set_project(dest, false)?;
                 self.message = "Saved fitted project copy. Original left unchanged.".into();
@@ -270,14 +302,12 @@ impl Studio {
                 else {
                     return Ok(());
                 };
-                let indices: Vec<usize> = if self.tools.selected.is_empty() {
-                    vec![self.index]
-                } else {
-                    self.tools.selected.iter().copied().collect()
-                };
-                let batch_items: Vec<(usize, &crate::pack::Item)> = indices
+                let selected = &self.tools.selected;
+                let batch_items: Vec<(usize, &crate::pack::Item)> = selected
                     .iter()
-                    .map(|&idx| {
+                    .copied()
+                    .chain(selected.is_empty().then_some(self.index))
+                    .map(|idx| {
                         self.p
                             .items
                             .get(idx)
@@ -351,10 +381,8 @@ impl Studio {
             return Ok(());
         };
         let scratch = tempfile::tempdir()?;
-        let mut snapshot = self.p.clone();
-        snapshot.link_assets = false;
         let output = scratch.path().join("uv");
-        snapshot.items[self.index] = if optimize {
+        let repacked = if optimize {
             crate::uv_repack::repack_optimized(
                 item,
                 &output,
@@ -364,6 +392,9 @@ impl Studio {
         } else {
             crate::uv_repack::repack(item, &output)?
         };
+        let mut snapshot = self.p.clone();
+        snapshot.link_assets = false;
+        snapshot.items[self.index] = repacked;
         crate::project::save_copy(&dest, source, snapshot)?;
         self.set_project(dest, false)?;
         self.message = "UVs repacked in a new project. Original left unchanged.".into();
@@ -568,4 +599,109 @@ impl Studio {
         self.message = format!("Opened {name}.");
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "ui-tests", debug_assertions))]
+#[gpui::test]
+fn fit_reveals_controls_tracks_alternates_and_preserves_edits(cx: &mut gpui::TestAppContext) {
+    use gpui::{px, size};
+    let dir = tempfile::tempdir().unwrap();
+    let (editor, view) = cx.add_window_view(|_, cx| Studio::blank(cx.focus_handle()));
+    editor.update(view, |s, cx| {
+        s.set_project(dir.path().join("fit.vcloth"), true).unwrap();
+        s.p.items.push(crate::pack::Item {
+            model: "base.ydd".into(),
+            alternates: vec!["alternate.YDD".into()],
+            ..Default::default()
+        });
+        s.tools.alt = 1;
+        s.tools.reduce_clipping = true;
+        s.expanded = true;
+        s.inspector_collapsed = true;
+        s.inspector_width = 260.;
+        s.act(Action::Fit(FitAction::TogglePanel), cx);
+        assert!(s.fit.open && !s.tools.reduce_clipping && !s.busy);
+        assert_eq!(s.fit.garment_path.as_deref(), Some(Path::new("alternate.YDD")));
+    });
+    view.simulate_resize(size(px(1280.), px(720.)));
+    view.run_until_parked();
+    for label in ["Close Fit to Body", "Source YDD…", "Target YDD…"] {
+        let bounds = view.debug_bounds(label).unwrap_or_else(|| panic!("{label}"));
+        assert!(bounds.left() >= px(1020.) && bounds.right() <= px(1280.));
+        assert!(bounds.bottom() <= px(720.));
+    }
+    editor.update(view, |s, _| {
+        s.tools.base = vec!["first.ydd".into(), "second.ydd".into()];
+        assert!(s.fit_action(FitAction::UseVisibleSource).is_err());
+        s.tools.hidden_bodies.insert(0);
+        s.fit_action(FitAction::UseVisibleSource).unwrap();
+        assert_eq!(s.fit.source_body.as_deref(), Some(Path::new("second.ydd")));
+        s.fit.map_path = Some("obsolete.json".into());
+        s.fit_action(FitAction::ClearMap).unwrap();
+        assert!(s.fit.map_path.is_none());
+        s.fit.scratch_ydd = Some("result.ydd".into());
+        s.fit.show_after = true;
+        s.tools.embedded_draft = Some("unsaved".into());
+        s.refresh_fit_preview();
+        assert_eq!(s.tools.embedded_draft.as_deref(), Some("unsaved"));
+        assert!(!s.fit.show_after);
+        s.tools.embedded_draft = None;
+        s.tools.equip_edit = Some((0, true, std::array::from_fn(|_| "unsaved".into()), 0));
+        s.fit.show_after = true;
+        s.refresh_fit_preview();
+        assert_eq!(s.tools.equip_edit.as_ref().unwrap().2[0], "unsaved");
+        assert!(!s.fit.show_after);
+        s.tools.equip_edit = None;
+        s.tools.alt = 0;
+        s.sync_fit_selection();
+        assert_eq!(s.fit.garment_path.as_deref(), Some(Path::new("base.ydd")));
+        assert!(s.fit.scratch_ydd.is_none());
+        s.fit_action(FitAction::TogglePanel).unwrap();
+        assert!(!s.fit.open && s.tools.reduce_clipping);
+    });
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+#[gpui::test]
+fn fit_after_rebuilds_the_fitted_lod_and_preserves_view_settings(cx: &mut gpui::TestAppContext) {
+    use crate::preview::legacy_mesh::synth::{SynthOptions, build_synthetic_ydd};
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("fitted.ydd");
+    let lod = |level| {
+        (
+            level,
+            vec![[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]],
+            vec![[0., -1., 0.]; 3],
+            vec![[0, 1, 2]],
+            1,
+        )
+    };
+    std::fs::write(&scratch, build_synthetic_ydd(&[lod(0), lod(3)], SynthOptions::default())).unwrap();
+    cx.update(|cx| {
+        let mut s = Studio::blank(cx.focus_handle());
+        s.set_project(dir.path().join("fit-lod.vcloth"), true).unwrap();
+        s.p.items.push(crate::pack::Item {
+            model: "missing-original.ydd".into(),
+            ..Default::default()
+        });
+        s.fit_action(FitAction::TogglePanel).unwrap();
+        s.fit.scratch_ydd = Some(scratch);
+        s.fit.show_after = true;
+        s.tools.wire = true;
+        s.camera[2] = 0.1;
+        s.panel_render_size = [64; 2];
+        s.refresh_fit_preview();
+        let far = s.view.as_ref().unwrap();
+        assert!(far.wireframe && far.changes_detail(1.));
+        assert_eq!(far.auto_detail_label(), "Auto · 3");
+        s.run_action(Action::WheelZoom(1.), true).unwrap();
+        assert_eq!(s.camera[2], 1.);
+        let near = s.view.as_ref().unwrap();
+        assert!(s.fit.show_after && near.wireframe && s.diagnostic.is_empty());
+        assert_eq!(near.auto_detail_label(), "Auto · 0");
+        s.run_action(Action::WheelZoom(0.1), true).unwrap();
+        assert_eq!(s.camera[2], 0.1);
+        assert!(s.fit.show_after && s.diagnostic.is_empty());
+        assert_eq!(s.view.as_ref().unwrap().auto_detail_label(), "Auto · 3");
+    });
 }

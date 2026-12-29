@@ -161,7 +161,8 @@ struct Client {
     memory: SceneMemory,
     spare: Option<(u64, SceneMemory)>,
     child: Child,
-    queue: Option<mpsc::Sender<Job>>,
+    queue: Option<mpsc::SyncSender<Request>>,
+    response: mpsc::Receiver<Result<Output>>,
     io_thread: Option<JoinHandle<()>>,
 }
 
@@ -202,11 +203,6 @@ struct Request {
     frame: Option<Frame>,
     transform: Option<Transform>,
     expected: usize,
-}
-
-struct Job {
-    request: Request,
-    result: mpsc::SyncSender<Result<Output>>,
 }
 
 fn process_path() -> Result<PathBuf> {
@@ -278,12 +274,17 @@ impl Client {
         if shared.is_some() {
             command.env("VCLOTH_FRAME_MAP", name);
         }
+        // There is exactly one outstanding render. Reuse both one-slot queues
+        // across frames. Any failed exchange (including timeout) retires Client.
+        let (sender, receiver) = mpsc::sync_channel::<Request>(1);
+        let (result, response) = mpsc::sync_channel(1);
         let mut client = Self {
             memory: SceneMemory::default(),
             spare: None,
             resident: None,
             child: command.spawn().context("Starting GPU preview worker")?,
             queue: None,
+            response,
             io_thread: None,
         };
         let stdin = client
@@ -296,14 +297,13 @@ impl Client {
             .stdout
             .take()
             .context("GPU worker output pipe is missing")?;
-        let (sender, receiver) = mpsc::channel::<Job>();
         let io_thread = thread::Builder::new()
             .name("gpu-preview-ipc".into())
             .spawn(move || {
                 let mut writer = BufWriter::new(stdin);
                 let mut reader = BufReader::new(stdout);
                 let mut textures = Vec::new();
-                while let Ok(Job { request, result }) = receiver.recv() {
+                while let Ok(request) = receiver.recv() {
                     let output = exchange(
                         &mut writer,
                         &mut reader,
@@ -335,14 +335,13 @@ impl Client {
         // Drop reaps the child, forcibly stopping it if it ignored pipe EOF.
     }
 
-    fn render(&self, request: Request) -> Result<Output> {
-        let (result, response) = mpsc::sync_channel(1);
+    fn render(&mut self, request: Request) -> Result<Output> {
         self.queue
             .as_ref()
             .context("GPU preview worker is closed")?
-            .send(Job { request, result })
+            .send(request)
             .map_err(|_| anyhow::anyhow!("GPU preview worker disconnected"))?;
-        match response.recv_timeout(RENDER_TIMEOUT) {
+        match self.response.recv_timeout(RENDER_TIMEOUT) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => anyhow::bail!("GPU preview worker timed out"),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -464,7 +463,9 @@ fn resident_with(
     let count = bones.len();
     let mut resize = None;
     let mut cached = client.resident;
-    let mut cache = b'D';
+    // No spare means there is nothing for the worker to discard. Sending D
+    // on every camera tick would reset its empty StaticScene repeatedly.
+    let mut cache = if client.spare.is_some() { b'D' } else { b'H' };
     let mut spare = None;
     let mut memory = client.memory;
     if let Some([w, h, mut ms, budget]) = target {
@@ -675,6 +676,30 @@ pub fn shutdown() {
     }
 }
 
+// After upload the renderer owns the vertex buffer and material bindings.
+// Keep draw ranges, target settings and a fixed cost for future resize reports.
+struct ResidentFrame {
+    frame: Frame,
+    static_bytes: usize,
+}
+
+impl ResidentFrame {
+    fn uploaded(mut frame: Frame, skinned: bool, history: &mut Vec<Image>) -> Self {
+        let skin = if skinned { frame.skin_bytes() } else { 0 };
+        let bytes = frame.estimated_bytes(1) + skin;
+        frame.vertices = Vec::new();
+        *history = std::mem::take(&mut frame.textures);
+        Self {
+            static_bytes: bytes - frame.estimated_bytes(1),
+            frame,
+        }
+    }
+
+    fn estimated_bytes(&self, samples: u32) -> usize {
+        self.static_bytes + self.frame.estimated_bytes(samples)
+    }
+}
+
 pub fn serve() -> Result<()> {
     let mut shared = std::env::var("VCLOTH_FRAME_MAP")
         .ok()
@@ -685,10 +710,12 @@ pub fn serve() -> Result<()> {
     // failures for the first response so the editor can explain CPU fallback.
     let mut renderer = Renderer::new();
     let mut textures = Vec::new();
-    let mut resident: Option<Frame> = None;
+    let mut resident: Option<ResidentFrame> = None;
     let mut spare = None;
     let mut saved = super::gpu::StaticScene::default();
     let mut bone_count = 0;
+    let profiling = std::env::var_os("VCLOTH_PROFILE").is_some();
+    let mut previous_label = None;
     while !reader.fill_buf()?.is_empty() {
         let mut delivered = 0;
         let mut replacing = false;
@@ -697,7 +724,7 @@ pub fn serve() -> Result<()> {
             if pair {
                 reader.consume(1);
             }
-            let start = Instant::now();
+            let start = profiling.then(Instant::now);
             let mut handle = 0;
             let mut serial = 0;
             let mut lines = Vec::<[f32; 5]>::new();
@@ -760,12 +787,15 @@ pub fn serve() -> Result<()> {
             );
             // Resident updates use the immutable D3D buffer from the first upload.
             let mut weights = Vec::new();
+            let mut cached_bytes = 0;
             let frame = if matches!(camera, Some((_, true))) {
                 ensure!(
                     bone_count == bones.len(),
                     "Resident skinning palette mismatch"
                 );
-                let mut frame = resident.take().context("No resident GPU scene")?;
+                let cached = resident.take().context("No resident GPU scene")?;
+                cached_bytes = cached.static_bytes;
+                let mut frame = cached.frame;
                 if let Some((w, h, ms)) = target {
                     frame.width = w;
                     frame.height = h;
@@ -804,7 +834,7 @@ pub fn serve() -> Result<()> {
             if direct || pair {
                 renderer.defer_copy();
             }
-            let prepared = start.elapsed();
+            let prepared = start.map(|t| t.elapsed());
             let mut pixels = match camera {
                 Some((transform, reuse)) if !bones.is_empty() => {
                     renderer.render_skinned(&frame, transform, reuse, &weights, &bones)?
@@ -841,22 +871,34 @@ pub fn serve() -> Result<()> {
                 "Unexpected GPU output size"
             );
             let samples = renderer.samples();
-            let skin = if bone_count != 0 {
-                frame.skin_bytes()
+            let used = if let Some((_, reuse)) = camera {
+                let cached = if reuse {
+                    ResidentFrame {
+                        frame,
+                        static_bytes: cached_bytes,
+                    }
+                } else {
+                    ResidentFrame::uploaded(frame, bone_count != 0, &mut textures)
+                };
+                let used = cached.estimated_bytes(samples);
+                resident = Some(cached);
+                used
             } else {
-                0
-            };
-            let mib = (frame.estimated_bytes(samples) + skin).div_ceil(1 << 20);
-            if let Some((_, reuse)) = camera {
-                if !reuse {
-                    textures.clone_from(&frame.textures);
-                }
-                resident = Some(frame);
-            } else {
+                let used = frame.estimated_bytes(samples);
                 textures = frame.textures;
+                used
+            };
+            let mib = used.div_ceil(1 << 20);
+            // The adapter is fixed for this worker's lifetime.
+            let key = (samples, mib);
+            if !matches!(&previous_label, Some((old, _)) if *old == key) {
+                previous_label = Some((
+                    key,
+                    format!("{} · {samples}× · ~{mib} MiB", renderer.name()),
+                ));
             }
-            let mut label = format!("{} · {samples}× · ~{mib} MiB", renderer.name());
-            if std::env::var_os("VCLOTH_PROFILE").is_some() {
+            let mut label = previous_label.as_ref().unwrap().1.clone();
+            if let (Some(start), Some(prepared)) = (start, prepared) {
                 label.push_str(&format!(
                     " prepare_us={} draw_us={} reused={}",
                     prepared.as_micros(),
@@ -1112,12 +1154,12 @@ fn read_vertices(reader: &mut impl Read, count: usize) -> Result<Vec<Vertex>> {
     let mut vertices = Vec::with_capacity(count);
     let mut geometry = [Geometry::default(); BLOCK];
     while vertices.len() < count {
-        let n = (count - vertices.len()).min(BLOCK);
+        let start = vertices.len();
+        let n = (count - start).min(BLOCK);
         let mut mode = [0];
         reader.read_exact(&mut mode)?;
         match mode[0] {
             0 => {
-                let start = vertices.len();
                 vertices.resize(start + n, Vertex::default());
                 reader.read_exact(cast_slice_mut(&mut vertices[start..]))?;
             }
@@ -1144,6 +1186,11 @@ fn read_vertices(reader: &mut impl Read, count: usize) -> Result<Vec<Vertex>> {
             }
             _ => anyhow::bail!("Invalid GPU vertex block"),
         }
+        // Check the freshly decoded block while it is still in CPU cache.
+        ensure!(
+            super::gpu::finite_vertices(&vertices[start..]),
+            "Non-finite GPU vertex"
+        );
     }
     Ok(vertices)
 }
@@ -1213,12 +1260,6 @@ fn read_frame_delta(reader: &mut impl Read, previous: &mut Vec<Image>) -> Result
         "GPU frame exceeds preview limits"
     );
     let vertices = read_vertices(reader, vertex_count)?;
-    ensure!(
-        cast_slice::<Vertex, f32>(&vertices)
-            .iter()
-            .all(|value| value.is_finite()),
-        "Non-finite GPU vertex"
-    );
     let batches: Vec<Batch> = read_pod(reader, batch_count)?;
     validate_batches(vertex_count, texture_count, &batches)?;
     let mut textures = Vec::with_capacity(texture_count);
@@ -1326,7 +1367,8 @@ fn receive(
         1 => ensure!(size == 0, "GPU worker error response contains pixels"),
         _ => anyhow::bail!("Invalid GPU worker response type"),
     }
-    let message = String::from_utf8_lossy(&read_bytes(reader, length)?).into_owned();
+    let message = String::from_utf8(read_bytes(reader, length)?)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
     if kind == 2 {
         let view = shared
             .filter(|_| size <= SHARED_BYTES)
@@ -1393,6 +1435,28 @@ mod tests {
                 levels: Vec::new(),
                 rgba: vec![10, 20, 30, 255].into(),
             }],
+        }
+    }
+
+    #[test]
+    fn resident_drops_cpu_geometry_and_preserves_resize_cost() {
+        for skinned in [false, true] {
+            let mut reference = frame();
+            let mut history = Vec::new();
+            let mut cached = ResidentFrame::uploaded(frame(), skinned, &mut history);
+            assert_eq!(cached.frame.vertices.capacity(), 0);
+            assert_eq!(cached.frame.textures.capacity(), 0);
+            assert_eq!(history, reference.textures);
+            assert_eq!(cached.frame.batches.len(), reference.batches.len());
+            for samples in [1, 2, 4] {
+                reference.width += 128;
+                cached.frame.width = reference.width;
+                let skin = if skinned { reference.skin_bytes() } else { 0 };
+                assert_eq!(
+                    cached.estimated_bytes(samples),
+                    reference.estimated_bytes(samples) + skin
+                );
+            }
         }
     }
 
@@ -1469,6 +1533,12 @@ mod tests {
             let surface = gpui::NativeFrame::new(gpu.test_device(), w, h)?;
             let handle = surface.handle();
             let expected = render(w, h)?.0;
+            if fixture.is_some() {
+                ensure!(
+                    expected.chunks_exact(4).any(|pixel| pixel[3] != 0),
+                    "Benchmark fixture rendered no visible pixels at {w}x{h}"
+                );
+            }
             let fence = gpu.surface_fence(handle)?;
             let mut times = Vec::new();
             for i in 0..55 {
@@ -1720,6 +1790,16 @@ mod tests {
         );
         assert!(read_vertices(&mut &bytes[..bytes.len() - 1], input.len()).is_err());
         assert!(read_vertices(&mut bytes.as_slice(), 5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ipc_rejects_nonfinite_vertex_in_final_partial_block() -> Result<()> {
+        let mut input = vec![frame().vertices[0]; BLOCK + 1];
+        input[BLOCK].scale[2] = f32::NAN;
+        let mut encoded = Vec::new();
+        write_vertices(&mut encoded, &input)?;
+        assert!(read_vertices(&mut encoded.as_slice(), input.len()).is_err());
         Ok(())
     }
 

@@ -17,6 +17,38 @@ const CHOOSE: &str = "Assign shortcut > ";
 // Keys omitted here already have a Ctrl handler (some also accept Shift).
 const FREE: &str = "ceghjlmpqrtuvx";
 
+pub(super) struct Palette {
+    pub(super) prefix: String,
+    pub(super) input: crate::ui::TextInput,
+    pub(super) selected: usize,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self::prompt("")
+    }
+}
+
+impl Palette {
+    pub(super) fn prompt(prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            input: crate::ui::TextInput::default().with_max_len(60),
+            selected: 0,
+        }
+    }
+
+    pub(super) fn query(&self) -> String {
+        // Only an editor action may enter a case-sensitive prompt like "Position ".
+        format!("{}{}", self.prefix, self.input.text.to_ascii_lowercase())
+    }
+
+    pub(super) fn rows(height: gpui::Pixels) -> usize {
+        // Leave room for the top inset, input and page controls.
+        ((f32::from(height) - 200.) / 34.).clamp(1., 10.) as usize
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Menu,
@@ -224,8 +256,10 @@ fn choice(index: usize) -> Result<&'static str> {
 
 pub(super) fn run(studio: &mut Studio, cmd: Command) -> Result<()> {
     match cmd {
-        Command::Menu => studio.palette = Some((MENU.to_owned(), 0)),
-        Command::Choose(index) => studio.palette = Some((format!("{CHOOSE}{}", choice(index)?), 0)),
+        Command::Menu => studio.palette = Some(Palette::prompt(MENU)),
+        Command::Choose(index) => {
+            studio.palette = Some(Palette::prompt(format!("{CHOOSE}{}", choice(index)?)))
+        }
         Command::Assign(..) | Command::Reset => {
             let mut keys = KEYS.with_borrow(Clone::clone);
             if let Command::Assign(i, key) = cmd {
@@ -241,7 +275,7 @@ pub(super) fn run(studio: &mut Studio, cmd: Command) -> Result<()> {
             }
             save(&file().context("Cannot locate local settings")?, &keys)?;
             KEYS.set(keys);
-            studio.palette = Some((MENU.to_owned(), 0));
+            studio.palette = Some(Palette::prompt(MENU));
             studio.message = "Keyboard shortcuts saved.".into();
         }
         Command::Copy | Command::Paste => {
@@ -366,14 +400,18 @@ pub(super) fn menu(filter: &str) -> Option<Rows> {
                         .and_then(|k| CHORDS.iter().position(|c| &c.stored == k))
                         .map_or(0, |v| v + 1);
                     let label = LABELS[i][col].as_str();
-                    label
-                        .to_lowercase()
-                        .contains(&query)
+                    let search = label.to_lowercase();
+                    query
+                        .split_whitespace()
+                        .all(|word| search.contains(word))
                         .then_some((label, Action::Shortcut(Command::Choose(i))))
                 })
                 .collect::<Rows>()
         });
-        if "restore default shortcuts".contains(&query) {
+        if query
+            .split_whitespace()
+            .all(|word| "restore default shortcuts".contains(word))
+        {
             rows.push((
                 "Restore default shortcuts",
                 Action::Shortcut(Command::Reset),
@@ -400,10 +438,14 @@ pub(super) fn menu(filter: &str) -> Option<Rows> {
             return rows;
         }
         if keys.contains_key(name) {
-            rows.push((
-                "Remove shortcut",
-                Action::Shortcut(Command::Assign(i, None)),
-            ));
+            // Keep removal on the first page without making it the default action.
+            rows.insert(
+                1.min(rows.len()),
+                (
+                    "Remove shortcut",
+                    Action::Shortcut(Command::Assign(i, None)),
+                ),
+            );
         } else if rows.is_empty() {
             rows.push((
                 "All shortcuts assigned · Return to shortcuts",
@@ -435,6 +477,83 @@ pub(super) fn lookup(e: &gpui::KeyDownEvent, studio: &Studio) -> Option<Action> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn palette_keeps_prompts_out_of_search_text_and_reaches_remove() {
+        let mut p = Palette::default();
+        p.input.insert_str("Position 2");
+        assert_eq!(p.query(), "position 2");
+        let mut p = Palette::prompt("Position ");
+        p.input.insert_str("2");
+        assert_eq!(p.query(), "Position 2");
+        KEYS.set(defaults());
+        let rows = menu(&format!("{MENU}properties copy")).unwrap();
+        assert!(matches!(
+            rows.as_slice(),
+            [(_, Action::Shortcut(Command::Choose(0)))]
+        ));
+        let rows = menu(&format!("{CHOOSE}{}", ACTIONS[0].0)).unwrap();
+        assert!(matches!(
+            rows[1].1,
+            Action::Shortcut(Command::Assign(0, None))
+        ));
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn palette_pages_edits_and_requires_deliberate_enter(cx: &mut gpui::TestAppContext) {
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s
+        });
+        view.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(640.)));
+        view.run_until_parked();
+        editor.update(view, |_, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("Keyboard shortcuts".into()));
+        });
+        view.simulate_keystrokes("ctrl-k x ctrl-a ctrl-v enter");
+        view.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        });
+        view.simulate_keystrokes("pagedown");
+        editor.update(view, |s, _| {
+            let p = s.palette.as_ref().unwrap();
+            assert_eq!(p.query(), MENU);
+            assert_eq!(p.selected, 10);
+        });
+        view.simulate_keystrokes("end");
+        editor.update(view, |s, _| {
+            let p = s.palette.as_ref().unwrap();
+            assert_eq!(p.selected, s.commands(MENU).len() - 1);
+        });
+        view.simulate_keystrokes("home c p left o");
+        editor.update(view, |s, _| {
+            let p = s.palette.as_ref().unwrap();
+            assert_eq!(p.input.text, "cop");
+            assert_eq!(p.selected, 0);
+        });
+        view.simulate_keystrokes("ctrl-a backspace backspace");
+        editor.update(view, |s, _| {
+            let p = s.palette.as_ref().unwrap();
+            assert_eq!(p.query(), MENU);
+            let frame = std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(1, 1),
+            )]));
+            s.tools.comparison = Some(crate::tools::TextureComparison {
+                images: [("a".into(), frame.clone()), ("b".into(), frame)],
+                difference: None,
+                show_difference: false,
+            });
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| {
+            assert!(s.palette.is_none());
+            assert!(s.tools.comparison.is_some());
+        });
+    }
+
     #[cfg(all(feature = "ui-tests", debug_assertions))]
     #[gpui::test]
     fn garment_shortcuts_survive_library_filters(cx: &mut gpui::TestAppContext) {

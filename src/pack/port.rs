@@ -476,6 +476,18 @@ impl PortInventory {
     }
 }
 
+// Sorted stream assets commonly share one staging directory for thousands of
+// files. Keep only the last parent, avoiding a filesystem probe on every file.
+fn prepare_parent(path: &Path, last: &mut PathBuf) -> Result<()> {
+    let parent = path.parent().context("Missing asset parent")?;
+    if parent != last.as_path() {
+        fs::create_dir_all(parent)?;
+        last.clear();
+        last.push(parent);
+    }
+    Ok(())
+}
+
 // Hash exactly what is reviewed or written, including rewritten grzy manifests.
 // One reusable buffer keeps memory bounded for large streamed assets.
 fn inventory(plans: &[PortPlan], destination: Option<&Path>, name: &str) -> Result<PortInventory> {
@@ -485,6 +497,7 @@ fn inventory(plans: &[PortPlan], destination: Option<&Path>, name: &str) -> Resu
     let mut buffer = vec![0u8; 256 * 1024];
     for plan in plans {
         let root = destination.map(|dir| dir.join(&plan.prefix));
+        let mut parent = PathBuf::new();
         for relative in plan.paths() {
             crate::progress::checkpoint()?;
             let output = plan.output_path(relative)?;
@@ -497,7 +510,7 @@ fn inventory(plans: &[PortPlan], destination: Option<&Path>, name: &str) -> Resu
                             .get(relative)
                             .map_or(relative, PathBuf::as_path),
                     );
-                    fs::create_dir_all(path.parent().context("Missing asset parent")?)?;
+                    prepare_parent(&path, &mut parent)?;
                     Ok(fs::File::create_new(path)?)
                 })
                 .transpose()?;
@@ -802,6 +815,7 @@ fn copy_resource(plan: PortPlan, root: &Path) -> Result<()> {
         renames,
     } = plan;
     let destination_root = root.join(prefix);
+    let mut parent = PathBuf::new();
     let total = files.len();
     for (index, relative) in files.into_iter().enumerate() {
         crate::progress::report(format_args!(
@@ -810,7 +824,7 @@ fn copy_resource(plan: PortPlan, root: &Path) -> Result<()> {
             relative.display()
         ));
         let destination = destination_root.join(renames.get(&relative).unwrap_or(&relative));
-        fs::create_dir_all(destination.parent().context("Missing asset parent")?)?;
+        prepare_parent(&destination, &mut parent)?;
         fs::copy(source.join(&relative), destination)
             .with_context(|| format!("Copying {}", relative.display()))?;
     }

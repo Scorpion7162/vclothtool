@@ -31,9 +31,22 @@ impl<'a> Level<'a> {
     }
     pub(super) fn filtered(&self, uv: Vec2, cutout: bool) -> glam::Vec4 {
         let p = (uv - uv.floor()) * Vec2::new(self.w as f32, self.h as f32) - Vec2::splat(0.5);
-        let f = p - p.floor();
-        let x = (p.x.floor() as isize).rem_euclid(self.w as isize) as usize;
-        let y = (p.y.floor() as isize).rem_euclid(self.h as isize) as usize;
+        let base = p.floor();
+        let f = p - base;
+        // Wrapped UVs place the lower tap in [-1, size - 1]. Both taps
+        // can cross the seam by at most one texel, even for a 1x1 mip.
+        let taps = |coord: f32, size: usize| {
+            let first = if coord < 0. {
+                size - 1
+            } else {
+                // Very large images may round away the half-texel offset.
+                let i = coord as usize;
+                if i >= size { i % size } else { i }
+            };
+            (first, if first + 1 == size { 0 } else { first + 1 })
+        };
+        let (x, next_x) = taps(base.x, self.w);
+        let (y, next_y) = taps(base.y, self.h);
         let row = |y: usize| {
             let at = |x: usize| {
                 let i = (y * self.w + x) * 4;
@@ -50,9 +63,9 @@ impl<'a> Level<'a> {
                     if cutout { 1. } else { a as f32 },
                 )
             };
-            at(x).lerp(at((x + 1) % self.w), f.x)
+            at(x).lerp(at(next_x), f.x)
         };
-        row(y).lerp(row((y + 1) % self.h), f.y)
+        row(y).lerp(row(next_y), f.y)
     }
 }
 
@@ -241,6 +254,31 @@ mod tests {
     use super::*;
     use crate::preview::{Preview, RenderMode};
     use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn wrapped_sampling_preserves_texels_and_bilinear_seams() {
+        for (w, h) in [(1, 1), (2, 3), (7, 11)] {
+            let t = Preview::image_texture(RgbaImage::from_fn(w, h, |x, y| {
+                Rgba([x as u8, y as u8, 0, 255])
+            })).unwrap();
+            let coords = [-100.75, -1., -0.3, -1e-12, 0., 0.4, 0.99999994, 1., 7.5];
+            for u in coords {
+                for v in coords {
+                    let uv = Vec2::new(u, v);
+                    let exact = |x: f32, size: u32| (x.rem_euclid(1.) * size as f32) as u32 % size;
+                    assert_eq!(t.sample(uv), [exact(u, w) as u8, exact(v, h) as u8, 0, 255]);
+                    let axis = |x: f32, size: u32| {
+                        let p = (x - x.floor()) * size as f32 - 0.5;
+                        let i = (p.floor() as i32).rem_euclid(size as i32) as u32;
+                        let f = p - p.floor();
+                        i as f32 * (1. - f) + ((i + 1) % size) as f32 * f
+                    };
+                    let expected = Vec4::new(axis(u, w), axis(v, h), 0., 255.);
+                    assert!(t.filtered(uv, false).abs_diff_eq(expected, 0.0001));
+                }
+            }
+        }
+    }
     fn filter<'a>(cache: &'a mut Cache, t: &'a Texture, scale: f32, pick: bool) -> Filter<'a> {
         cache.filters(
             [Some(t), None, None],

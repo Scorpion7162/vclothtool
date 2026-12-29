@@ -27,9 +27,21 @@ pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 pub(crate) const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
+pub(super) const WM_GPUI_ACCESSIBLE: u32 = WM_USER + 9;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
+
+fn monitor_work_area(handle: HWND) -> Option<RECT> {
+    let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some(info.rcWork)
+}
 
 impl WindowsWindowInner {
     pub(crate) fn handle_msg(
@@ -49,7 +61,7 @@ impl WindowsWindowInner {
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
-            WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
+            WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(handle, lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
@@ -59,7 +71,16 @@ impl WindowsWindowInner {
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
-            WM_DESTROY => self.handle_destroy_msg(handle),
+            WM_GETOBJECT => self
+                .accessibility
+                .get()
+                .and_then(|a| a.respond(handle, wparam, lparam)),
+            WM_DESTROY => {
+                if let Some(a) = self.accessibility.get() {
+                    a.disconnect();
+                }
+                self.handle_destroy_msg(handle)
+            }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -100,10 +121,37 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
+            // Leave confirmation and candidate navigation to the IME. Returning
+            // one lets the message pump continue through TranslateMessage.
+            WM_GPUI_KEYDOWN if self.state.composing_field.get().is_some() => Some(1),
             WM_GPUI_KEYDOWN => self.handle_keydown_msg(wparam, lparam),
+            WM_GPUI_ACCESSIBLE => {
+                if let Some(request) = self
+                    .accessibility
+                    .get()
+                    .and_then(|a| a.take_request(wparam.0))
+                    && unsafe { IsWindowEnabled(handle) }.as_bool()
+                    && let Some(mut input) = self.state.callbacks.input.take()
+                {
+                    input(PlatformInput::Accessible(request));
+                    self.state.callbacks.input.set(Some(input));
+                }
+                Some(0)
+            }
             WM_CHAR => self.handle_char_msg(wparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
+            WM_IME_COMPOSITION if self.state.composing_field.get().is_some() => None,
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_CHAR if self.state.composing_field.get().is_some() => {
+                self.handle_ime_char(wparam);
+                Some(0)
+            }
+            WM_IME_ENDCOMPOSITION | WM_KILLFOCUS => {
+                if self.state.composing_field.take().is_some() {
+                    self.state.pending_surrogate.set(None);
+                }
+                None
+            }
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -154,7 +202,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
+    fn handle_get_min_max_info_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let min_size = self.state.min_size?;
         let scale_factor = self.state.scale_factor.get();
         let boarder_offset = &self.state.border_offset;
@@ -165,6 +213,12 @@ impl WindowsWindowInner {
                 min_size.width.scale(scale_factor).0 as i32 + boarder_offset.width_offset.get();
             minmax_info.ptMinTrackSize.y =
                 min_size.height.scale(scale_factor).0 as i32 + boarder_offset.height_offset.get();
+            // A logical minimum can exceed the destination monitor after a DPI change.
+            if let Some(work) = monitor_work_area(handle) {
+                let min = &mut minmax_info.ptMinTrackSize;
+                min.x = min.x.min(work.right - work.left);
+                min.y = min.y.min(work.bottom - work.top);
+            }
         }
         Some(0)
     }
@@ -586,10 +640,42 @@ impl WindowsWindowInner {
     }
 
     fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
+        if let Some((field, position)) = self.state.ime_field.get()
+            && self.with_input_handler(|_| ()).is_none()
+        {
+            self.state.composing_field.set(Some(field));
+            self.update_ime_position(handle, position);
+            // The default IME window renders the composition for custom editors.
+            return None;
+        }
         if let Some(caret_position) = self.retrieve_caret_position() {
             self.update_ime_position(handle, caret_position);
         }
         Some(0)
+    }
+
+    fn handle_ime_char(&self, wparam: WPARAM) {
+        if self.state.composing_field.get() != self.state.ime_field.get().map(|(id, _)| id)
+            || self.with_input_handler(|_| ()).is_some()
+        {
+            return;
+        }
+        // Keep committed characters separate from shortcut names. Ordinary
+        // WM_CHAR already goes through keydown and must not be replayed here.
+        if let Some(text) = self.parse_char_message(wparam)
+            && let Some(mut input) = self.state.callbacks.input.take()
+        {
+            input(PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    key: "ime-commit".into(),
+                    key_char: Some(text),
+                    modifiers: Modifiers::default(),
+                },
+                is_held: false,
+                prefer_character_input: true,
+            }));
+            self.state.callbacks.input.set(Some(input));
+        }
     }
 
     pub(crate) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
@@ -749,63 +835,59 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         let new_dpi = wparam.loword() as f32;
+        if new_dpi == 0. || lparam.0 == 0 {
+            return None;
+        }
 
         let is_maximized = self.state.is_maximized();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
         self.state.border_offset.update(handle).log_err();
 
-        if is_maximized {
-            // Get the monitor and its work area at the new DPI
-            let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
-            let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
-            monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
-                let work_area = monitor_info.rcWork;
-                let width = work_area.right - work_area.left;
-                let height = work_area.bottom - work_area.top;
-
-                // Update the window size to match the new monitor work area
-                // This will trigger WM_SIZE which will handle the size change
-                unsafe {
-                    SetWindowPos(
-                        handle,
-                        None,
-                        work_area.left,
-                        work_area.top,
-                        width,
-                        height,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    )
-                    .context("unable to set maximized window position after dpi has changed")
-                    .log_err();
+        // Keep the system's suggested position unless the scaled window no longer fits.
+        let mut rect = unsafe { *(lparam.0 as *const RECT) };
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        if !self.state.is_fullscreen()
+            && let Some(work) = monitor_work_area(handle)
+        {
+            if is_maximized {
+                rect = work;
+                flags |= SWP_FRAMECHANGED;
+            } else {
+                if rect.right - rect.left > work.right - work.left {
+                    rect.left = work.left;
+                    rect.right = work.right;
                 }
-
-                // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
-                // so we manually update the size to ensure proper rendering
-                let device_size = size(DevicePixels(width), DevicePixels(height));
-                self.handle_size_change(device_size, new_scale_factor, true);
+                if rect.bottom - rect.top > work.bottom - work.top {
+                    rect.top = work.top;
+                    rect.bottom = work.bottom;
+                }
             }
-        } else {
-            // For non-maximized windows, use the suggested RECT from the system
-            let rect = unsafe { &*(lparam.0 as *const RECT) };
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
-            // this will emit `WM_SIZE` and `WM_MOVE` right here
-            // even before this function returns
-            // the new size is handled in `WM_SIZE`
-            unsafe {
-                SetWindowPos(
-                    handle,
-                    None,
-                    rect.left,
-                    rect.top,
-                    width,
-                    height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-                .context("unable to set window position after dpi has changed")
-                .log_err();
+        }
+        unsafe {
+            SetWindowPos(
+                handle,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                flags,
+            )
+            .context("unable to set window position after dpi has changed")
+            .log_err();
+        }
+
+        // SetWindowPos may skip WM_SIZE. The window rectangle includes non-client
+        // chrome, so only use the actual drawable area for this fallback.
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(handle, &mut client) }.is_ok() {
+            let device_size = size(DevicePixels(client.right), DevicePixels(client.bottom));
+            if client.right > 0
+                && client.bottom > 0
+                && self.state.logical_size.get() != device_size.to_pixels(new_scale_factor)
+            {
+                self.handle_size_change(device_size, new_scale_factor, true);
             }
         }
 
@@ -1099,6 +1181,11 @@ impl WindowsWindowInner {
         } else {
             self.handle_system_theme_changed(handle, lparam)?;
         };
+        // Text size and contrast can change without changing light/dark mode.
+        if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
+            callback();
+            self.state.callbacks.appearance_changed.set(Some(callback));
+        }
         // Force to trigger WM_NCCALCSIZE event to ensure that we handle auto hide
         // taskbar correctly.
         notify_frame_changed(handle);
@@ -1121,10 +1208,6 @@ impl WindowsWindowInner {
 
                 if new_appearance != self.state.appearance.get() {
                     self.state.appearance.set(new_appearance);
-                    let mut callback = self.state.callbacks.appearance_changed.take()?;
-
-                    callback();
-                    self.state.callbacks.appearance_changed.set(Some(callback));
                     configure_dwm_dark_mode(handle, new_appearance);
                 }
             }

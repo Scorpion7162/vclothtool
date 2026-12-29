@@ -3,7 +3,7 @@
 use super::bvh::{BvhHit, RegionWeights, Surface, TriBvh};
 use glam::DVec3;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 /// Logical equality groups for UV/hard-normal seam copies (§6.1).
 #[derive(Debug, Clone)]
@@ -49,6 +49,9 @@ pub(crate) fn build_seam_groups(surface: &Surface, eps: f64) -> SeamGroups {
     let cell_size = (eps * 4.0).max(1e-6);
     let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
     for (i, &p) in surface.positions.iter().enumerate() {
+        if !surface.boundary_vertices[i] {
+            continue;
+        }
         let key = (
             (p.x / cell_size).floor() as i64,
             (p.y / cell_size).floor() as i64,
@@ -119,18 +122,17 @@ pub(crate) fn build_seam_groups(surface: &Surface, eps: f64) -> SeamGroups {
         }
     }
 
-    let mut root_to_group: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut root_to_group = vec![usize::MAX; n];
     let mut group_of = vec![0usize; n];
     let mut members: Vec<Vec<usize>> = Vec::new();
     for (i, group) in group_of.iter_mut().enumerate() {
         let root = uf.find(i);
-        let gid = *root_to_group.entry(root).or_insert_with(|| {
-            let id = members.len();
+        if root_to_group[root] == usize::MAX {
+            root_to_group[root] = members.len();
             members.push(Vec::new());
-            id
-        });
-        *group = gid;
-        members[gid].push(i);
+        }
+        *group = root_to_group[root];
+        members[*group].push(i);
     }
 
     // Build logical adjacency over groups.
@@ -201,16 +203,6 @@ pub(crate) fn bind_garment(
     let ambig_radius_margin = 0.002; // 2 mm
     let ambig_disp_diff_sq = 0.005 * 0.005; // (5 mm)^2
 
-    // Precompute source face adjacency (by shared vertex) for nonadjacent ambiguity check.
-    let mut vert_faces: Vec<Vec<u32>> = vec![Vec::new(); source_body.positions.len()];
-    for (fi, &tri) in source_body.triangles.iter().enumerate() {
-        if source_body.valid_face[fi] {
-            for &v in &tri {
-                vert_faces[v as usize].push(fi as u32);
-            }
-        }
-    }
-
     // Parallelize in deterministic 1024-group chunks (§9), collecting in exact group order.
     let group_results: Vec<(GroupBinding, bool, bool, bool)> = seams
         .members
@@ -277,15 +269,13 @@ pub(crate) fn bind_garment(
                 let win_disp = proxy_body.eval_point(winner.face, winner.bary) - winner.point;
 
                 let win_tri = source_body.triangles[winner.face as usize];
-                let mut adj_faces: HashSet<u32> = HashSet::new();
-                for &v in &win_tri {
-                    for &f in &vert_faces[v as usize] {
-                        adj_faces.insert(f);
-                    }
-                }
                 let mut ambiguous = false;
                 for cand in &candidates {
-                    if adj_faces.contains(&cand.face) {
+                    // Two triangles are adjacent exactly when they share a vertex.
+                    if source_body.triangles[cand.face as usize]
+                        .iter()
+                        .any(|v| win_tri.contains(v))
+                    {
                         continue;
                     }
                     if cand.dist_sq.sqrt() <= best_dist + ambig_radius_margin {

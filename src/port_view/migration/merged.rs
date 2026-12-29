@@ -87,12 +87,19 @@ pub(super) fn resolve_collections(
 }
 
 pub(super) fn compare(
-    old: &Inventory,
+    old: Inventory,
     new: &Inventory,
     groups: Vec<MergeGroup>,
     reports: &[Links],
 ) -> Result<Vec<Mapping>> {
-    let mut remaining = old.clone();
+    // Groups may share a slot. Resolve its static names once per inventory,
+    // before removing any of the selected source rows.
+    let mut unique = BTreeSet::new();
+    for id in old.keys() {
+        unique.insert((id.gender, id.slot));
+    }
+    let slots: Vec<_> = unique.into_iter().collect();
+    let mut remaining = old;
     let mut available = new.clone();
     let mut result = Vec::new();
     let mut old_claims = BTreeSet::new();
@@ -100,11 +107,12 @@ pub(super) fn compare(
     let drawable = |id: &Id| (id.gender, id.slot, id.collection.clone(), id.drawable);
     for report in groups {
         ensure!(report.version == 1, "Unsupported merge mapping version");
-        let (gender, slot) = old
-            .keys()
-            .find(|id| id.gender == report.gender && id.slot == report.slot)
-            .map(|id| (id.gender, id.slot))
+        let key = (report.gender.as_str(), report.slot.as_str());
+        let index = slots
+            .binary_search_by(|pair| pair.cmp(&key))
+            .ok()
             .context("Merge gender or category missing from the old resource")?;
+        let (gender, slot) = slots[index];
         let mut sources = BTreeSet::new();
         let mut targets = BTreeMap::new();
         let mut rows = BTreeSet::new();

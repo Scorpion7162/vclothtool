@@ -36,6 +36,21 @@ pub(crate) fn inspector_width(w: f32) -> f32 {
     w.clamp(260., 580.)
 }
 
+impl Studio {
+    // Leave 340 logical pixels for the canvas and 6 for each divider.
+    // Shrink only the displayed widths so restoring a window restores its layout.
+    pub(crate) fn sidebar_widths(&self, width: f32) -> (f32, f32) {
+        let (left, right) = (self.library_width, self.inspector_width);
+        if self.library_collapsed || self.inspector_collapsed || left + right <= width - 352. {
+            return (left, right);
+        }
+        let spare = (width - 352. - 220. - 260.).max(0.);
+        let scale = spare / (left + right - 220. - 260.).max(1.);
+        let library = ((left - 220.) * scale).round();
+        (220. + library, 260. + spare - library)
+    }
+}
+
 impl Slot {
     fn name(self) -> &'static str {
         match self {

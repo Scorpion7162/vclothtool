@@ -125,6 +125,10 @@ impl Edit {
     }
 }
 
+pub(super) fn validate(args: &Value) -> Result<()> {
+    serde_json::from_value::<Edit>(args.clone())?.validate()
+}
+
 pub(super) fn run(args: &Value) -> Result<Value> {
     let edit: Edit = serde_json::from_value(args.clone())?;
     edit.validate()?;

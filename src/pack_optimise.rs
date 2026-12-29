@@ -3,6 +3,8 @@
 mod choices;
 mod merges;
 mod review;
+mod saved;
+pub(crate) use saved::SavedReview;
 use crate::{
     Studio, audit,
     pack::Item,
@@ -23,52 +25,52 @@ use std::{
 pub(super) const REPORT_FILE: &str = "optimisation.json";
 
 #[derive(Default, Serialize)]
-struct Report {
-    role_limits: [u32; 3],
-    before_disk: u64,
-    after_disk: u64,
-    before_vram: u64,
-    after_vram: u64,
+pub(crate) struct Report {
+    pub(crate) role_limits: [u32; 3],
+    pub(crate) before_disk: u64,
+    pub(crate) after_disk: u64,
+    pub(crate) before_vram: u64,
+    pub(crate) after_vram: u64,
     disk_bytes_saved: i128,
     vram_bytes_saved: i128,
     oversized: usize,
     oversized_after: usize,
     incomplete_mips: usize,
     incomplete_mips_after: usize,
-    duplicate_maps: usize,
+    pub(crate) duplicate_maps: usize,
     duplicate_rows_before: Option<Vec<[usize; 2]>>,
     duplicate_rows_after: Option<Vec<[usize; 2]>>,
-    duplicate_check_error: Option<String>,
+    pub(crate) duplicate_check_error: Option<String>,
     unreferenced_candidates: usize,
     transparent_diffuse_maps: usize,
-    model_warnings: usize,
-    changed: usize,
+    pub(crate) model_warnings: usize,
+    pub(crate) changed: usize,
     kept_originals: Vec<String>,
     merged_rows: Vec<[usize; 2]>,
     merge_layout: [crate::pack::impact::MergeLayout; 2],
     merge_groups: Vec<crate::pack::impact::MergeGroup>,
-    linked_disk_after: u64,
-    linked_vram_after: u64,
+    pub(crate) linked_disk_after: u64,
+    pub(crate) linked_vram_after: u64,
     linked_oversized_after: usize,
     linked_incomplete_mips_after: usize,
     linked_disk_bytes_saved: i128,
     linked_vram_bytes_saved: i128,
-    skipped_merges: usize,
+    pub(crate) skipped_merges: usize,
     skipped_pairs: Vec<merges::Skipped>,
     variation_links: BTreeSet<[String; 2]>,
-    unavailable: Vec<(String, String)>,
-    files: Vec<ResourceReport>,
+    pub(crate) unavailable: Vec<(String, String)>,
+    pub(crate) files: Vec<ResourceReport>,
 }
 
 #[derive(Serialize)]
-struct ResourceReport {
-    source: String,
-    copy: Option<String>,
-    before_disk: u64,
-    after_disk: u64,
-    maps: Vec<Map>,
+pub(crate) struct ResourceReport {
+    pub(crate) source: String,
+    pub(crate) copy: Option<String>,
+    pub(crate) before_disk: u64,
+    pub(crate) after_disk: u64,
+    pub(crate) maps: Vec<Map>,
     lods: Vec<LodStats>,
-    warnings: Vec<String>,
+    pub(crate) warnings: Vec<String>,
     #[serde(skip)]
     original_digest: [u8; 32],
     #[serde(skip)]
@@ -377,17 +379,79 @@ impl Report {
         Ok(report)
     }
 
-    fn publish(self, stage: &Path, dest: &Path) -> Result<HashMap<String, String>> {
+    fn finalise(
+        &mut self,
+        items: &[Item],
+        stage: &Path,
+        plan: &mut merges::Plan,
+        candidates: &[[usize; 2]],
+        merge: bool,
+        choices: choices::Choices,
+    ) -> Result<()> {
+        let merged = merge && !plan.rows.is_empty();
+        choices.apply(self, stage)?;
+        if merged {
+            self.merge_layout = std::mem::take(&mut plan.merge_layout);
+            self.merge_groups = std::mem::take(&mut plan.merge_groups);
+            self.merged_rows = plan
+                .rows
+                .iter()
+                .map(|[keep, remove]| [keep + 1, remove + 1])
+                .collect();
+        } else {
+            self.linked_disk_after = self.after_disk;
+            self.linked_vram_after = self.after_vram;
+            self.linked_oversized_after = self.oversized_after;
+            self.linked_incomplete_mips_after = self.incomplete_mips_after;
+        }
+        self.linked_disk_bytes_saved =
+            i128::from(self.before_disk) - i128::from(self.linked_disk_after);
+        self.linked_vram_bytes_saved =
+            i128::from(self.before_vram) - i128::from(self.linked_vram_after);
+        if (merged || !self.kept_originals.is_empty()) && self.duplicate_rows_after.is_some() {
+            self.duplicate_rows_after = Some(audit::projected_duplicates(
+                if merged { &plan.items } else { items },
+                self.files.iter().map(|file| {
+                    (
+                        file.source.as_str(),
+                        file.staged_digest.unwrap_or(file.original_digest),
+                    )
+                }),
+            )?);
+        }
+        for &pair in candidates {
+            if !merge || plan.rows.binary_search_by_key(&pair[1], |p| p[1]).is_err() {
+                plan.skipped.push(merges::Skipped {
+                    pair,
+                    reason: "Kept by user",
+                });
+            }
+        }
+        self.skipped_merges = plan.skipped.len();
+        self.skipped_pairs = plan
+            .skipped
+            .iter()
+            .map(|entry| merges::Skipped {
+                pair: entry.pair.map(|i| i + 1),
+                reason: entry.reason,
+            })
+            .collect();
+        self.variation_links = variation_links(items, &self.files)?;
+        Ok(())
+    }
+
+    fn write_report(&self, stage: &Path) -> Result<()> {
+        let mut writer = BufWriter::new(fs::File::create_new(stage.join(REPORT_FILE))?);
+        serde_json::to_writer_pretty(&mut writer, self)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn checked_copies(&self, stage: &Path, dest: &Path) -> Result<HashMap<String, String>> {
         ensure!(!self.files.is_empty(), "No readable resources to optimise");
         let mut copies = HashMap::new();
-        // Create the report from the reviewed values only after confirmation.
-        {
-            let mut writer = BufWriter::new(fs::File::create_new(stage.join(REPORT_FILE))?);
-            serde_json::to_writer_pretty(&mut writer, &self)?;
-            writer.flush()?;
-        }
         let total = self.files.len();
-        for (index, file) in self.files.into_iter().enumerate() {
+        for (index, file) in self.files.iter().enumerate() {
             progress::checkpoint()?;
             progress::report(format_args!("Checking resource {} of {total}", index + 1));
             ensure!(
@@ -395,8 +459,8 @@ impl Report {
                 "{} changed during review. Run optimisation again.",
                 file.source
             );
-            if let Some(copy) = file.copy {
-                let output = stage.join(&copy);
+            if let Some(copy) = &file.copy {
+                let output = stage.join(copy);
                 ensure!(
                     file.staged_digest
                         == Some(audit::digest(
@@ -406,7 +470,7 @@ impl Report {
                     file.source
                 );
                 copies.insert(
-                    file.source,
+                    file.source.clone(),
                     dest.join(copy)
                         .into_os_string()
                         .into_string()
@@ -415,6 +479,12 @@ impl Report {
                 );
             }
         }
+        Ok(copies)
+    }
+
+    fn publish(self, stage: &Path, dest: &Path) -> Result<HashMap<String, String>> {
+        let copies = self.checked_copies(stage, dest)?;
+        self.write_report(stage)?;
         publish_stage(stage, dest)?;
         Ok(copies)
     }
@@ -482,12 +552,12 @@ pub(crate) fn batch_destination(
 impl Studio {
     /// Prepare all changed rows before recording one undo step. A shared source
     /// path alone must never make an unmarked garment part of the edit.
-    pub(crate) fn apply_optimised_rows(
-        &mut self,
+    pub(crate) fn prepare_optimised_rows(
+        items: &[Item],
         rows: impl IntoIterator<Item = usize>,
         protected: &BTreeSet<usize>,
         mut assign: impl FnMut(&mut Item) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(usize, Item)>> {
         let mut digests = HashMap::<String, String>::new();
         let mut digest = |path: &str| -> Result<String> {
             if let Some(value) = digests.get(path) {
@@ -498,9 +568,9 @@ impl Studio {
             Ok(value)
         };
         let mut updates = Vec::new();
-        let mut links = Vec::new();
         for index in rows {
-            let before = self.p.items.get(index).context("Garment no longer available")?;
+            progress::checkpoint()?;
+            let before = items.get(index).context("Garment no longer available")?;
             let mut after = before.clone();
             assign(&mut after)?;
             // A previously saved look may now live outside the project library.
@@ -516,13 +586,22 @@ impl Studio {
                 }
                 record_bindings(&mut after.outfit_replacements, changes);
             }
-            if before.model != after.model {
-                links.push([index, index]);
-            }
             updates.push((index, after));
         }
+        Ok(updates)
+    }
+
+    pub(crate) fn apply_optimised_rows(
+        &mut self,
+        rows: impl IntoIterator<Item = usize>,
+        protected: &BTreeSet<usize>,
+        assign: impl FnMut(&mut Item) -> Result<()>,
+    ) -> Result<()> {
+        let updates = Self::prepare_optimised_rows(&self.p.items, rows, protected, assign)?;
         let mut snapshot = crate::project::history::Snapshot::capture(&self.p, self.previous_snapshot());
-        snapshot.model_links = links;
+        snapshot.model_links = updates.iter().filter_map(|&(index, ref item)| {
+            (self.p.items[index].model != item.model).then_some([index, index])
+        }).collect();
         self.record_project_edit(snapshot);
         self.wardrobe.rebind_rows(
             updates.iter().map(|(index, item)| (&self.p.items[*index], &item.model))
@@ -553,6 +632,7 @@ impl Studio {
     pub(crate) fn finish_pack_review(&mut self, apply: bool) -> Result<()> {
         ensure!(!apply || !self.pack_review.as_ref().is_some_and(|r| r.pending()), "Updating merge impact");
         if apply && let Some(review) = &self.pack_review {
+            ensure!(review.merge_error.is_none(), "Review the merge choices again before applying.");
             ensure!(!review.report.files.is_empty() || review.report.unavailable.is_empty(),
                 "No readable resources to optimise");
         }
@@ -575,62 +655,21 @@ impl Studio {
             ..
         } = *review;
         let merged = if merge { plan.rows.len() } else { 0 };
-        plan.verify(self, merged > 0)?;
-        // Only an explicit Save report click may publish a report-only directory.
+        plan.verify(&self.p, self.path.as_deref(), merged > 0)?;
+        // Only an explicit Save report action may publish a report-only directory.
         if merged == 0 && report.changed == 0 && !save_report {
             self.message = "No changes selected. Project unchanged.".into();
             return Ok(());
         }
         ensure!(!save_report || (merged == 0 && report.changed == 0), "Review the selected changes again.");
-        choices.apply(&mut report, stage.path())?;
-        if merged > 0 {
-            report.merge_layout = std::mem::take(&mut plan.merge_layout);
-            report.merge_groups = std::mem::take(&mut plan.merge_groups);
-            report.merged_rows = plan
-                .rows
-                .iter()
-                .map(|[keep, remove]| [keep + 1, remove + 1])
-                .collect();
-        } else {
-            report.linked_disk_after = report.after_disk;
-            report.linked_vram_after = report.after_vram;
-            report.linked_oversized_after = report.oversized_after;
-            report.linked_incomplete_mips_after = report.incomplete_mips_after;
-        }
-        report.linked_disk_bytes_saved = i128::from(report.before_disk) - i128::from(report.linked_disk_after);
-        report.linked_vram_bytes_saved = i128::from(report.before_vram) - i128::from(report.linked_vram_after);
-        if (merged > 0 || !report.kept_originals.is_empty())
-            && report.duplicate_rows_after.is_some()
-        {
-            report.duplicate_rows_after = Some(audit::projected_duplicates(
-                if merged > 0 {
-                    &plan.items
-                } else {
-                    &self.p.items
-                },
-                report.files.iter().map(|file| {
-                    (
-                        file.source.as_str(),
-                        file.staged_digest.unwrap_or(file.original_digest),
-                    )
-                }),
-            )?);
-        }
-        for pair in candidates {
-            if !merge || plan.rows.binary_search_by_key(&pair[1], |p| p[1]).is_err() {
-                plan.skipped.push(merges::Skipped { pair, reason: "Kept by user" });
-            }
-        }
-        report.skipped_merges = plan.skipped.len();
-        report.skipped_pairs = plan
-            .skipped
-            .iter()
-            .map(|entry| merges::Skipped {
-                pair: entry.pair.map(|i| i + 1),
-                reason: entry.reason,
-            })
-            .collect();
-        report.variation_links = variation_links(&self.p.items, &report.files)?;
+        report.finalise(
+            &self.p.items,
+            stage.path(),
+            &mut plan,
+            &candidates,
+            merge,
+            choices,
+        )?;
         let bindings = plan.outfit_bindings(&self.p.items, &report, merged > 0);
         let skipped = report.unavailable.len();
         let copies = report.publish(stage.path(), &dest)?;

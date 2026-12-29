@@ -753,7 +753,28 @@ impl ImageDrawCounter {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum AccessiblePaint {
+    Scope(u64),
+    Control(AccessibleElement),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct AccessibleElement {
+    pub(crate) local_id: u64,
+    pub(crate) control: crate::AccessibleControl,
+    pub(crate) clicks: SmallVec<[crate::ClickListener; 1]>,
+    pub(crate) set_value: Option<Rc<dyn Fn(&SharedString, &mut Window, &mut App)>>,
+    pub(crate) set_selection: Option<Rc<dyn Fn(&(usize, usize), &mut Window, &mut App)>>,
+    pub(crate) text_run: Option<(crate::TextLayout, std::ops::Range<usize>, bool)>,
+    pub(crate) text_scroll: Option<crate::ScrollHandle>,
+    pub(crate) wrapped_layout: Option<crate::TextLayout>,
+}
+
 pub(crate) struct Frame {
+    // A scope marker hides earlier paint entries without invalidating cached paint ranges.
+    pub(crate) accessible_elements: Vec<AccessiblePaint>,
+    pub(crate) accessible_editor: Option<usize>,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -790,6 +811,7 @@ pub(crate) struct PrepaintStateIndex {
 
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
+    accessible_index: usize,
     scene_index: usize,
     mouse_listeners_index: usize,
     input_handlers_index: usize,
@@ -802,6 +824,8 @@ pub(crate) struct PaintIndex {
 impl Frame {
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
+            accessible_elements: Vec::new(),
+            accessible_editor: None,
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -831,6 +855,8 @@ impl Frame {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.accessible_elements.clear();
+        self.accessible_editor = None;
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
@@ -867,6 +893,34 @@ impl Frame {
                 ),
             })
             .into_inner()
+    }
+
+    fn accessible_start(&self) -> (usize, u64) {
+        self.accessible_elements
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, entry)| match entry {
+                AccessiblePaint::Scope(id) => Some((i + 1, *id)),
+                AccessiblePaint::Control(_) => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn accessible_scope(&self) -> impl DoubleEndedIterator<Item = &AccessibleElement> {
+        let (start, _) = self.accessible_start();
+        self.accessible_elements[start..]
+            .iter()
+            .filter_map(|entry| match entry {
+                AccessiblePaint::Scope(_) => None,
+                AccessiblePaint::Control(entry) => Some(entry),
+            })
+    }
+
+    fn accessible_actions(&self) -> impl DoubleEndedIterator<Item = &crate::AccessibleControl> {
+        self.accessible_scope()
+            .map(|entry| &entry.control)
+            .filter(|control| control.invokable && !control.disabled)
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
@@ -945,6 +999,9 @@ pub struct Window {
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
+    accessible_navigation: bool,
+    accessible_focus: Option<u64>,
+    accessible_keys: SmallVec<[String; 2]>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
@@ -960,6 +1017,7 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    content_zoom: f32,
     pub(crate) bounds_observers: SubscriberSet<(), AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SubscriberSet<(), AnyObserver>,
@@ -1432,6 +1490,9 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
+            accessible_navigation: false,
+            accessible_focus: None,
+            accessible_keys: SmallVec::new(),
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
@@ -1447,6 +1508,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            content_zoom: 1.,
             bounds_observers: SubscriberSet::new(),
             appearance,
             appearance_observers: SubscriberSet::new(),
@@ -1568,6 +1630,20 @@ impl Window {
     /// Obtain a handle to the window that belongs to this context.
     pub fn window_handle(&self) -> AnyWindowHandle {
         self.handle
+    }
+
+    /// Publish current keyboard context to UI Automation. Help is fixed for the window.
+    #[cfg(target_os = "windows")]
+    pub fn set_accessible_status(&self, text: String, help: &'static str) {
+        self.platform_window.set_accessible_status(text, help);
+    }
+
+    /// Enable F7 navigation of visible, named controls outside shortcut capture.
+    pub fn set_accessible_navigation_enabled(&mut self, enabled: bool) {
+        self.accessible_navigation = enabled;
+        if !enabled {
+            self.accessible_focus = None;
+        }
     }
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
@@ -1914,8 +1990,7 @@ impl Window {
     }
 
     fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        self.update_content_size();
         self.display_id = self.platform_window.display().map(|display| display.id());
 
         self.refresh();
@@ -2060,9 +2135,29 @@ impl Window {
         self.platform_window.show_character_palette();
     }
 
-    /// The scale factor of the display associated with the window. For example, it could
-    /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
-    /// be rendered as two pixels on screen.
+    fn update_content_size(&mut self) {
+        self.scale_factor = self.platform_window.scale_factor() * self.content_zoom;
+        self.viewport_size = self.platform_window.content_size().map(|p| p / self.content_zoom);
+    }
+
+    /// Current zoom of the client content, independent of the display DPI.
+    pub fn content_zoom(&self) -> f32 {
+        self.content_zoom
+    }
+
+    /// Enlarge the contents without changing the window's native bounds.
+    /// Apply before layout, e.g. in a bounds or settings observer.
+    pub fn set_content_zoom(&mut self, zoom: f32) {
+        if !zoom.is_finite() || zoom < 1. || zoom == self.content_zoom {
+            return;
+        }
+        self.mouse_position *= self.content_zoom / zoom;
+        self.content_zoom = zoom;
+        self.update_content_size();
+        self.refresh();
+    }
+
+    /// Number of device pixels per logical pixel, including content zoom.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
     }
@@ -2228,6 +2323,8 @@ impl Window {
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.next_frame.clear();
+        self.platform_window
+            .set_accessible_controls(self.accessible_controls(), self.scale_factor);
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
 
@@ -2367,6 +2464,7 @@ impl Window {
         self.paint_deferred_draws(&sorted_deferred_draws, cx);
 
         if let Some(mut prompt_element) = prompt_element {
+            self.next_frame.accessible_elements.push(AccessiblePaint::Scope(u64::MAX));
             prompt_element.paint(self, cx);
         } else if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
@@ -2376,6 +2474,35 @@ impl Window {
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
+
+        let (start, scope) = self.next_frame.accessible_start();
+        let mut seen = FxHashSet::default();
+        let mut focus = None;
+        for painted in &mut self.next_frame.accessible_elements[start..] {
+            let AccessiblePaint::Control(entry) = painted else {
+                continue;
+            };
+            let control = &mut entry.control;
+            // Derive from the original ID on every replay, even when the scope changes.
+            control.id = entry.local_id ^ scope;
+            // Identical labels without unique element IDs still need distinct actions.
+            while !seen.insert(control.id) {
+                control.id = control.id.wrapping_add(1);
+            }
+            if self.accessible_focus == Some(control.id) && !control.disabled && control.invokable {
+                focus = Some(control.bounds);
+            }
+        }
+        if let Some(bounds) = focus {
+            self.paint_quad(
+                outline(bounds, crate::rgb(0x101010), BorderStyle::default()).border_widths(px(3.)),
+            );
+            self.paint_quad(
+                outline(bounds, crate::rgb(0xffffff), BorderStyle::default()).border_widths(px(2.)),
+            );
+        } else {
+            self.accessible_focus = None;
+        }
     }
 
     fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
@@ -2581,6 +2708,7 @@ impl Window {
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
+            accessible_index: self.next_frame.accessible_elements.len(),
             scene_index: self.next_frame.scene.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
@@ -2592,6 +2720,10 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        self.next_frame.accessible_elements.extend_from_slice(
+            &self.rendered_frame.accessible_elements
+                [range.start.accessible_index..range.end.accessible_index],
+        );
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
@@ -3938,9 +4070,31 @@ impl Window {
     /// Dispatch a mouse or keyboard event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        // Platform coordinates already account for display DPI. Apply only
+        // content zoom, once, before hit tests or file-drop translation.
+        let mut event = event;
+        if self.content_zoom != 1. {
+            let position = match &mut event {
+                PlatformInput::MouseMove(e) => Some(&mut e.position),
+                PlatformInput::MouseDown(e) => Some(&mut e.position),
+                PlatformInput::MouseUp(e) => Some(&mut e.position),
+                PlatformInput::MousePressure(e) => Some(&mut e.position),
+                PlatformInput::MouseExited(e) => Some(&mut e.position),
+                PlatformInput::ScrollWheel(e) => Some(&mut e.position),
+                PlatformInput::FileDrop(
+                    FileDropEvent::Entered { position, .. }
+                    | FileDropEvent::Pending { position }
+                    | FileDropEvent::Submit { position },
+                ) => Some(position),
+                _ => None,
+            };
+            if let Some(position) = position {
+                *position = *position / self.content_zoom;
+            }
+        }
         // Track whether this input was keyboard-based for focus-visible styling
         self.last_input_modality = match &event {
-            PlatformInput::KeyDown(_) | PlatformInput::ModifiersChanged(_) => {
+            PlatformInput::Accessible(_) | PlatformInput::KeyDown(_) | PlatformInput::ModifiersChanged(_) => {
                 InputModality::Keyboard
             }
             PlatformInput::MouseDown(e) if e.is_focusing() => InputModality::Mouse,
@@ -3953,6 +4107,13 @@ impl Window {
         self.default_prevented = false;
 
         let event = match event {
+            PlatformInput::Accessible(ref request) => {
+                if self.invalidator.is_dirty() {
+                    self.draw(cx).clear();
+                }
+                self.dispatch_accessible(request, crate::KeyboardButton::Enter, cx);
+                event
+            }
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
             PlatformInput::MouseMove(mouse_move) => {
@@ -3961,6 +4122,9 @@ impl Window {
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
+                if self.accessible_focus.take().is_some() {
+                    self.refresh();
+                }
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
@@ -4101,9 +4265,188 @@ impl Window {
         }
     }
 
+    /// A snapshot of the controls exposed to assistive technology in the current frame.
+    pub fn accessible_controls(&self) -> Vec<crate::AccessibleControl> {
+        self.rendered_frame
+            .accessible_scope()
+            .map(|entry| {
+                let mut control = entry.control.clone();
+                control.typing = control.writable && (control.focused || control.typing)
+                    && self.accessible_focus.is_none();
+                if let Some(id) = self.accessible_focus {
+                    control.focused = control.id == id;
+                }
+                control
+            })
+            .collect()
+    }
+
+    fn dispatch_accessible(
+        &mut self,
+        request: &crate::AccessibleRequest,
+        button: crate::KeyboardButton,
+        cx: &mut App,
+    ) {
+        // Only the current frame may dispatch. Never retain a view in a platform provider.
+        let target = self
+            .rendered_frame
+            .accessible_scope()
+            .find(|entry| entry.control.id == request.id && !entry.control.disabled)
+            .cloned();
+        let Some(entry) = target else { return };
+        if let Some(selection) = &request.selection {
+            let (anchor, caret) = (selection.anchor, selection.caret);
+            let Some(set_selection) = entry.set_selection else {
+                return;
+            };
+            let Some(value) = entry.control.value.as_ref() else {
+                return;
+            };
+            if request.value.is_some()
+                || request.focus
+                || entry.control.selection.is_none()
+                || value != &selection.text
+                || !value.is_char_boundary(anchor)
+                || !value.is_char_boundary(caret)
+            {
+                return;
+            }
+            if let Some(top) = selection.scroll_to_top {
+                if let (Some(scroll), Some(layout)) = (entry.text_scroll, entry.wrapped_layout) {
+                    // An exclusive end at a soft wrap belongs to the previous row.
+                    let byte = if top || anchor == caret { anchor } else { caret - 1 };
+                    let row = entry.control.text_rows.partition_point(|r| r.start <= byte);
+                    let y = layout.bounds().top() + layout.line_height() * row.saturating_sub(1) as f32;
+                    let mut offset = scroll.offset();
+                    offset.y += if top {
+                        scroll.bounds().top() - y
+                    } else {
+                        scroll.bounds().bottom() - (y + layout.line_height())
+                    };
+                    scroll.set_offset(offset);
+                    self.refresh();
+                }
+                return;
+            }
+            self.accessible_focus = None;
+            set_selection(&(anchor, caret), self, cx);
+        } else if let Some(value) = &request.value {
+            let Some(set_value) = entry.set_value else {
+                return;
+            };
+            self.accessible_focus = None;
+            set_value(value, self, cx);
+        } else if request.focus
+            && entry.control.writable
+            && (entry.control.focused || !entry.control.invokable)
+        {
+            // Re-entering a live editor can reset a draft previously supplied by SetValue.
+            self.accessible_focus = None;
+        } else if !entry.control.invokable {
+            return;
+        } else if request.focus && !entry.control.writable {
+            self.accessible_focus = Some(request.id);
+        } else {
+            // Editable fields with a click handler need to enter their normal editing mode.
+            self.accessible_focus = None;
+            let click = crate::ClickEvent::Keyboard(crate::KeyboardClickEvent {
+                button,
+                bounds: entry.control.bounds,
+            });
+            for listener in entry.clicks {
+                listener(&click, self, cx);
+            }
+        }
+        self.refresh();
+    }
+
+    fn accessible_key(&mut self, event: &KeyDownEvent, cx: &mut App) -> bool {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        if event.is_held && key != "tab" && self.accessible_keys.iter().any(|k| k == key) {
+            return true;
+        }
+        if self.accessible_navigation && !mods.modified() && key == "f7" {
+            if !event.is_held {
+                self.accessible_focus = if self.accessible_focus.is_some() {
+                    None
+                } else {
+                    self.rendered_frame
+                        .accessible_actions()
+                        .next()
+                        .map(|c| c.id)
+                };
+                self.refresh();
+            }
+            return true;
+        }
+        let Some(id) = self.accessible_focus else {
+            return false;
+        };
+        if key == "tab" && (!mods.modified() || mods == Modifiers::shift()) {
+            let mut actions = self.rendered_frame.accessible_actions();
+            let next = if mods.shift {
+                actions.rfind(|c| c.id == id);
+                actions
+                    .next_back()
+                    .or_else(|| self.rendered_frame.accessible_actions().next_back())
+            } else {
+                actions.find(|c| c.id == id);
+                actions
+                    .next()
+                    .or_else(|| self.rendered_frame.accessible_actions().next())
+            };
+            self.accessible_focus = next.map(|c| c.id);
+            drop(actions);
+            self.refresh();
+            return true;
+        }
+        if !mods.modified() && matches!(key, "enter" | "space") {
+            if !event.is_held {
+                let button = if key == "space" {
+                    crate::KeyboardButton::Space
+                } else {
+                    crate::KeyboardButton::Enter
+                };
+                self.dispatch_accessible(
+                    &crate::AccessibleRequest {
+                        id,
+                        focus: false,
+                        value: None,
+                        selection: None,
+                    },
+                    button,
+                    cx,
+                );
+            }
+            return true;
+        }
+        self.accessible_focus = None;
+        self.refresh();
+        key == "escape" && !mods.modified()
+    }
+
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
         if self.invalidator.is_dirty() {
             self.draw(cx).clear();
+        }
+        if let Some(key) = event.downcast_ref::<KeyDownEvent>()
+            && self.accessible_key(key, cx)
+        {
+            if !self.accessible_keys.contains(&key.keystroke.key) {
+                self.accessible_keys.push(key.keystroke.key.clone());
+            }
+            cx.stop_propagation();
+            self.prevent_default();
+            return;
+        }
+        if let Some(key) = event.downcast_ref::<crate::KeyUpEvent>()
+            && let Some(i) = self.accessible_keys.iter().position(|k| k == &key.keystroke.key)
+        {
+            self.accessible_keys.swap_remove(i);
+            cx.stop_propagation();
+            self.prevent_default();
+            return;
         }
 
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
@@ -4541,7 +4884,7 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
-                    window.platform_window.update_ime_position(bounds);
+                    window.platform_window.update_ime_position(bounds.map(|p| p * window.content_zoom));
                 }
                 window.platform_window.set_input_handler(input_handler);
             }

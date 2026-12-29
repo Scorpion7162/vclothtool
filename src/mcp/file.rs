@@ -216,7 +216,10 @@ pub(super) fn create_staged_preview(
     })
 }
 
-pub(super) fn open_staged_preview(preview_id: &str) -> Result<Option<StagedExport>> {
+pub(super) fn open_staged_preview(
+    preview_id: &str,
+    revision: &str,
+) -> Result<Option<StagedExport>> {
     if !crate::audit::valid_report_id(preview_id) {
         return Ok(None);
     }
@@ -229,6 +232,9 @@ pub(super) fn open_staged_preview(preview_id: &str) -> Result<Option<StagedExpor
         Ok(m) => m,
         Err(_) => return Ok(None),
     };
+    if meta.revision != revision {
+        return Ok(None);
+    }
     let resource_dir = session_dir.join("out").join(&meta.resource_rel);
     if !resource_dir.is_dir() {
         return Ok(None);
@@ -246,13 +252,7 @@ pub(super) fn open_latest_preview(revision: &str) -> Result<Option<StagedExport>
     let Ok(id) = fs::read_to_string(&latest_path) else {
         return Ok(None);
     };
-    let Some(staged) = open_staged_preview(id.trim())? else {
-        return Ok(None);
-    };
-    if staged.meta.revision != revision {
-        return Ok(None);
-    }
-    Ok(Some(staged))
+    open_staged_preview(id.trim(), revision)
 }
 
 fn cached_file_sha256(

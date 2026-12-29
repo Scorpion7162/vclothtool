@@ -1,6 +1,7 @@
 use super::*;
 use crate::preview::Preview;
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::io::Write;
 
 const MAPPING_LIMIT: u64 = 1024 * 1024;
@@ -104,13 +105,14 @@ impl FacialRetarget {
             self.for_clip(clip, view)?;
             return Ok(vec![self]);
         }
+        let bones = view.bone_tags().map(|(tag, _)| tag).collect();
         let mut choices = Vec::new();
         for expression in self.expressions {
             let candidate = Self {
                 expressions: vec![expression],
                 ..Default::default()
             };
-            let Ok((mapped, score)) = candidate.bind_expression(clip, view) else {
+            let Ok((mapped, score)) = candidate.bind_expression(clip, &bones) else {
                 continue;
             };
             choices.push((score, (mapped.channels, mapped.extra_euler), candidate));
@@ -129,11 +131,7 @@ impl FacialRetarget {
             .collect())
     }
 
-    fn bind_expression(&self, clip: &AnimationClip, view: &Preview) -> Result<(Self, usize)> {
-        let bones = view
-            .bone_tags()
-            .map(|(tag, _)| tag)
-            .collect::<std::collections::BTreeSet<_>>();
+    fn bind_expression(&self, clip: &AnimationClip, bones: &BTreeSet<u16>) -> Result<(Self, usize)> {
         let mut best = BTreeMap::new();
         let mut ambiguous = false;
         for expression in &self.expressions {
@@ -234,6 +232,7 @@ impl FacialRetarget {
         let mut output = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(&mut output, &document)?;
         writeln!(output)?;
+        crate::progress::begin_commit()?;
         output.persist_noclobber(path)?;
         Ok(())
     }
@@ -278,7 +277,8 @@ impl FacialRetarget {
         view: &Preview,
     ) -> Result<Self> {
         if !self.expressions.is_empty() {
-            return self.bind_expression(clip, view).map(|(map, _)| map);
+            let bones = view.bone_tags().map(|(tag, _)| tag).collect();
+            return self.bind_expression(clip, &bones).map(|(map, _)| map);
         }
         let sources = clip.facial_source_tags();
         self.resolve(&sources, view.bone_tags())

@@ -88,7 +88,7 @@ impl TimecycleModifier<'_> {
         Ok(())
     }
 
-    fn tag(&self, variation: usize) -> String {
+    pub(crate) fn tag(&self, variation: usize) -> String {
         format!("{PREFIX}{variation}:{}:{}", self.name, self.intensity)
     }
 }
@@ -110,7 +110,7 @@ impl Item {
         anchor(&self.slot).is_some()
     }
 
-    pub(super) fn first_person_timecycles(&self) -> Result<BTreeMap<usize, TimecycleModifier<'_>>> {
+    pub(crate) fn first_person_timecycles(&self) -> Result<BTreeMap<usize, TimecycleModifier<'_>>> {
         let mut modifiers = BTreeMap::new();
         for tag in &self.tags {
             let Some(tag) = tag.strip_prefix(PREFIX) else {
@@ -164,7 +164,7 @@ impl Item {
             self.supports_first_person_timecycle() && !self.reserved_drawable,
             "Select a hat or glasses"
         );
-        let targets: Vec<_> = if let Some(i) = texture {
+        let mut targets: Vec<_> = if let Some(i) = texture {
             ensure!(
                 i < self.textures.len() && !self.reserved_textures.contains(&i),
                 "Choose an available variation"
@@ -176,20 +176,47 @@ impl Item {
                 .collect()
         };
         ensure!(!targets.is_empty(), "No available variations");
-        let mut next = self.clone();
-        let mut changed = 0;
-        for i in targets {
-            if self
-                .first_person_timecycle(i)?
-                .map(|m| (m.name, m.intensity))
-                != value
-            {
-                next.set_first_person_timecycle(i, value)?;
-                changed += 1;
-            }
+        // Validate before mutating and preserve unrelated and unchanged tags in place.
+        let current = self.first_person_timecycles()?;
+        targets.retain(|i| current.get(i).map(|m| (m.name, m.intensity)) != value);
+        if targets.is_empty() {
+            return Ok(0);
         }
-        *self = next;
+        let replacement = value.map(|(name, intensity)| TimecycleModifier { name, intensity });
+        if let Some(modifier) = replacement {
+            modifier.validate()?;
+        }
+        self.tags.retain(|tag| {
+            tag.strip_prefix(PREFIX)
+                .and_then(|tag| tag.split_once(':'))
+                .and_then(|(variation, _)| variation.parse::<usize>().ok())
+                .is_none_or(|i| targets.binary_search(&i).is_err())
+        });
+        let changed = targets.len();
+        if let Some(modifier) = replacement {
+            self.tags
+                .extend(targets.into_iter().map(|i| modifier.tag(i)));
+        }
         Ok(changed)
+    }
+
+    pub(super) fn timecycle_tag(
+        &self,
+        variation: usize,
+        name: &str,
+        intensity: f32,
+    ) -> Result<String> {
+        ensure!(
+            self.supports_first_person_timecycle(),
+            "First-person timecycles require a head or eye prop"
+        );
+        ensure!(
+            variation < self.textures.len(),
+            "Select a texture variation"
+        );
+        let modifier = TimecycleModifier { name, intensity };
+        modifier.validate()?;
+        Ok(modifier.tag(variation))
     }
 
     pub fn set_first_person_timecycle(
@@ -197,21 +224,9 @@ impl Item {
         variation: usize,
         value: Option<(&str, f32)>,
     ) -> Result<()> {
-        let replacement = if let Some((name, intensity)) = value {
-            ensure!(
-                self.supports_first_person_timecycle(),
-                "First-person timecycles require a head or eye prop"
-            );
-            ensure!(
-                variation < self.textures.len(),
-                "Select a texture variation"
-            );
-            let modifier = TimecycleModifier { name, intensity };
-            modifier.validate()?;
-            Some(modifier.tag(variation))
-        } else {
-            None
-        };
+        let replacement = value
+            .map(|(name, intensity)| self.timecycle_tag(variation, name, intensity))
+            .transpose()?;
         self.tags.retain(|tag| {
             tag.strip_prefix(PREFIX)
                 .and_then(|tag| tag.split_once(':'))
@@ -638,6 +653,28 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn batch_changes_keep_matching_tags_and_order() -> Result<()> {
+    let mut item = Item {
+        slot: "p_head".into(),
+        textures: vec!["a.ytd".into(); 4],
+        ..Default::default()
+    };
+    item.set_first_person_timecycle(3, Some(("old", 0.3)))?;
+    item.set_first_person_timecycle(2, Some(("blue", 0.4)))?;
+    item.tags.push("other".into());
+    item.set_first_person_timecycle(1, Some(("reserved", 0.5)))?;
+    item.reserved_textures.insert(1);
+    let mut expected = item.clone();
+    for i in [0, 3] {
+        expected.set_first_person_timecycle(i, Some(("blue", 0.4)))?;
+    }
+    assert_eq!(item.apply_lens(None, Some(("blue", 0.4)))?, 2);
+    assert_eq!(item.apply_lens(None, Some(("blue", 0.4)))?, 0);
+    assert_eq!(item.tags, expected.tags);
+    Ok(())
 }
 
 #[test]

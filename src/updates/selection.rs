@@ -46,7 +46,7 @@ fn read_choice(root: &Path) -> Result<Option<Choice>> {
     Ok(Some(choice))
 }
 
-fn stage(root: &Path) -> Result<(Manifest, PathBuf)> {
+fn stage(root: &Path, current: &Path) -> Result<(Manifest, PathBuf, String)> {
     let channel = channel(root)?.context("Configure private updates first")?;
     let release = manifest(&channel.folder, &channel.manifest_sha256)?;
     ensure!(
@@ -54,12 +54,12 @@ fn stage(root: &Path) -> Result<(Manifest, PathBuf)> {
         "No newer release"
     );
     let directory = root.join(format!("v{}", release.version));
-    verify_pair(&directory, &release.sha256, &running()?)?;
-    Ok((release, directory.join("vClothTool.exe")))
+    let rollback_digest = verify_pair(&directory, &release.sha256, current)?;
+    Ok((release, directory.join("vClothTool.exe"), rollback_digest))
 }
 
 pub(crate) fn verified_stage(root: &Path) -> Result<PathBuf> {
-    Ok(stage(root)?.1)
+    Ok(stage(root, &running()?)?.1)
 }
 
 fn remove(root: &Path, name: &str) -> Result<()> {
@@ -125,9 +125,8 @@ impl Choice {
 }
 
 pub(crate) fn activate(root: &Path) -> Result<Option<String>> {
-    let (release, path) = stage(root)?;
     let current = running()?;
-    let rollback_digest = transfer(&current, None, None)?;
+    let (release, path, rollback_digest) = stage(root, &current)?;
     ensure!(
         !rollback_digest.eq_ignore_ascii_case(&release.sha256),
         "The staged file is already running"

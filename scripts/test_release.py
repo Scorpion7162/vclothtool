@@ -208,6 +208,7 @@ def mcp_checks(exe):
     env = os.environ.copy()
     env.pop("PYTHONOPTIMIZE", None)
     for script, flags in (
+        ("test_mcp_agent.py", []),
         ("test_mcp.py", ["--distinct-variations"]),
         ("test_mcp.py", ["--manifest-calls"]),
         ("test_mcp.py", ["--manifest-glob"]),

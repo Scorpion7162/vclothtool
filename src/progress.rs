@@ -1,12 +1,13 @@
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::RefCell,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 pub type Progress = Arc<Mutex<String>>;
 
-// Each native worker lives for one operation. MCP and tests have no observer.
-thread_local! {static STATUS: OnceCell<Progress>=const {OnceCell::new()};}
+// Native workers attach once. Reused MCP workers reset their message for each observed request.
+thread_local! {static STATUS: RefCell<Option<Progress>> = const {RefCell::new(None)};}
 
 pub(crate) fn pool(max_workers: usize) -> anyhow::Result<rayon::ThreadPool> {
     let cancel = Cancellation::current();
@@ -26,19 +27,32 @@ pub(crate) fn pool(max_workers: usize) -> anyhow::Result<rayon::ThreadPool> {
 }
 
 pub fn current() -> Option<Progress> {
-    STATUS.with(|slot| slot.get().cloned())
+    STATUS.with_borrow(Clone::clone)
 }
 
 pub fn attach(status: Progress) {
-    STATUS.with(|slot| {
-        let _ = slot.set(status);
-    });
+    STATUS.set(Some(status));
+}
+
+pub(crate) fn with_progress<T>(status: Progress, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Progress>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STATUS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(STATUS.replace(Some(status)));
+    run()
 }
 
 pub fn report(message: std::fmt::Arguments<'_>) {
-    STATUS.with(|slot| {
-        if let Some(status) = slot.get() {
-            *status.lock().unwrap_or_else(|e| e.into_inner()) = message.to_string();
+    STATUS.with_borrow(|slot| {
+        if let Some(status) = slot {
+            use std::fmt::Write;
+            // Reuse capacity across per-asset reports, including the changing counters.
+            let mut text = status.lock().unwrap_or_else(|e| e.into_inner());
+            text.clear();
+            text.write_fmt(message).expect("formatting progress failed");
         }
     })
 }
@@ -50,8 +64,10 @@ fn progress_is_local_to_each_worker() {
         scope
             .spawn(|| {
                 attach(status.clone());
-                report(format_args!("Saving {}", 1));
+                report(format_args!("Saving project {}", 1));
+                let capacity = status.lock().unwrap().capacity();
                 report(format_args!("Saving {}", 2));
+                assert_eq!(status.lock().unwrap().capacity(), capacity);
             })
             .join()
             .unwrap(); // Wait for the worker's thread-local destructor.
@@ -68,6 +84,7 @@ pub struct Cancellation(Arc<AtomicU8>);
 const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
 const COMMITTING: u8 = 2;
+const STOP_AFTER_COMMIT: u8 = COMMITTING | CANCELLED;
 thread_local! { static CANCELLATION: RefCell<Option<Cancellation>> = const {RefCell::new(None)}; }
 
 impl Cancellation {
@@ -78,9 +95,8 @@ impl Cancellation {
         assert!(CANCELLATION.replace(Some(self)).is_none());
     }
     pub fn cancel(&self) {
-        let _ = self
-            .0
-            .compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+        // Finish an active publication, but remember cancellation for the next batch step.
+        self.0.fetch_or(CANCELLED, Ordering::AcqRel);
     }
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire) == CANCELLED
@@ -88,10 +104,19 @@ impl Cancellation {
     pub fn status(&self) -> Option<&'static str> {
         match self.0.load(Ordering::Acquire) {
             CANCELLED => Some("Cancelling…"),
-            COMMITTING => Some("Finishing…"),
+            COMMITTING | STOP_AFTER_COMMIT => Some("Finishing…"),
             _ => None,
         }
     }
+}
+
+pub(crate) fn next_batch_step() -> anyhow::Result<()> {
+    CANCELLATION.with_borrow(|slot| {
+        if let Some(token) = slot {
+            token.0.fetch_and(!COMMITTING, Ordering::AcqRel);
+        }
+    });
+    checkpoint()
 }
 
 pub(crate) fn copy(
@@ -138,22 +163,26 @@ pub fn checkpoint() -> anyhow::Result<()> {
 
 // Nested importers rename their results into a private temporary directory.
 // That rename must still respect cancellation without committing the outer job.
-thread_local! { static STAGING: Cell<bool> = const { Cell::new(false) }; }
+thread_local! { static STAGING: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; }
 
-pub(crate) fn private_stage<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
+pub(crate) fn staging_destination() -> Option<PathBuf> {
+    STAGING.with_borrow(Clone::clone)
+}
+
+pub(crate) fn private_stage<T>(destination: &Path, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            STAGING.set(self.0);
+            STAGING.set(self.0.take());
         }
     }
-    let _restore = Restore(STAGING.replace(true));
+    let _restore = Restore(STAGING.replace(Some(destination.to_owned())));
     run()
 }
 
 // Only one of cancellation and publication can win.
 pub fn begin_commit() -> anyhow::Result<()> {
-    if STAGING.get() {
+    if STAGING.with_borrow(Option::is_some) {
         return checkpoint();
     }
     CANCELLATION.with_borrow(|slot| {
@@ -162,7 +191,7 @@ pub fn begin_commit() -> anyhow::Result<()> {
                 // Import may already have published the project before opening it.
                 matches!(
                     c.0.compare_exchange(RUNNING, COMMITTING, Ordering::AcqRel, Ordering::Acquire),
-                    Ok(_) | Err(COMMITTING)
+                    Ok(_) | Err(COMMITTING | STOP_AFTER_COMMIT)
                 ),
                 "Cancelled. Project unchanged."
             );
@@ -176,8 +205,9 @@ fn nested_private_publication_preserves_cancellation_until_outer_commit() {
     for cancel in [true, false] {
         let token = Cancellation::default();
         with_cancellation(Some(token.clone()), || {
-            private_stage(|| {
-                private_stage(begin_commit).unwrap();
+            private_stage(Path::new("outer"), || {
+                private_stage(Path::new("inner"), begin_commit).unwrap();
+                assert_eq!(staging_destination().as_deref(), Some(Path::new("outer")));
                 begin_commit().unwrap();
                 assert!(token.status().is_none());
                 if cancel {
@@ -228,4 +258,20 @@ fn reused_worker_restores_cancellation_after_each_batch() {
         });
     });
     pool.install(|| assert!(Cancellation::current().is_none()));
+}
+
+#[test]
+fn cancellation_during_publication_blocks_the_next_batch_step() {
+    let token = Cancellation::default();
+    with_cancellation(Some(token.clone()), || {
+        begin_commit().unwrap();
+        next_batch_step().unwrap();
+        assert_eq!(token.status(), None);
+        begin_commit().unwrap();
+        token.cancel();
+        begin_commit().unwrap();
+        checkpoint().unwrap();
+        assert!(next_batch_step().is_err());
+        assert!(begin_commit().is_err());
+    });
 }

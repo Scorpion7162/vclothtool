@@ -11,7 +11,7 @@ pub(super) struct Scan {
     full: Option<Box<Scan>>,
 }
 
-fn refine_phases(i: usize, intervals: usize) -> Vec<Option<f32>> {
+pub(crate) fn refine_phases(i: usize, intervals: usize) -> Vec<Option<f32>> {
     let first = i.saturating_sub(1);
     let last = (i + 1).min(intervals);
     (0..=24)
@@ -87,9 +87,15 @@ fn sample_label(
 
 impl Studio {
     pub(crate) fn apply_camera_focus(&mut self) {
+        let focus = self.tools.garment_focus;
+        self.edit_display(|view| view.focus_garment(focus));
+    }
+
+    // Selecting a mesh and changing the focus preserve the sampled geometry.
+    pub(crate) fn edit_display(&mut self, update: impl FnOnce(&mut preview::Preview)) {
         let keep_scan = self.current_scan().is_some();
         if let Some(view) = &mut self.view {
-            view.focus_garment(self.tools.garment_focus);
+            update(view);
             if keep_scan && let Some(scan) = &mut self.tools.scan {
                 scan.scene = Arc::downgrade(&view.0);
             }
@@ -445,6 +451,7 @@ impl Studio {
                             strip = strip.child(
                                 div()
                                     .id(("clipping-sample", i))
+                                    .accessible_name(hint.clone())
                                     .h_full()
                                     .w(relative(1. / columns as f32))
                                     .px(px(1.))

@@ -32,10 +32,9 @@ pub(super) enum Change {
     Recent,
     Collection,
 }
-fn comparison_choices(item: &pack::Item) -> Vec<usize> {
+fn comparison_choices(item: &pack::Item) -> impl Iterator<Item = usize> + '_ {
     (0..item.textures.len())
-        .filter(|&i| usable(item, i))
-        .collect()
+        .filter(move |&i| usable(item, i))
 }
 
 struct FilterCache {
@@ -308,6 +307,11 @@ impl Wardrobe {
         base: Option<Arc<Vec<usize>>>,
         marked: &BTreeSet<usize>,
     ) -> Option<Arc<Vec<usize>>> {
+        // Undo and structural edits can clear marks without a browser action.
+        if self.mode == Mode::Compare && marked.is_empty() {
+            self.mode = self.previous;
+            self.cache = None;
+        }
         let comparing = self.mode == Mode::Compare;
         if !comparing && self.recent_view.is_none() && !self.only_stars && self.collection.is_none()
         {
@@ -351,11 +355,13 @@ impl Wardrobe {
             return base;
         }
         let intersect = compare && base.is_some();
-        let stars = self.only_stars.then(|| self.stars.iter().map(Bookmark::key).collect::<BTreeSet<_>>());
+        // Bookmark's derived order matches key(), so the borrowed keys
+        // already form a sorted index without a second tree.
+        let stars = self.only_stars.then(|| self.stars.iter().map(Bookmark::key).collect::<Vec<_>>());
         let allow = |j: usize| {
             let i = &items[j];
             (!intersect || marked.contains(&j))
-                && stars.as_ref().is_none_or(|set| set.contains(&identity(i)))
+                && stars.as_ref().is_none_or(|keys| keys.binary_search(&identity(i)).is_ok())
                 && self.collection.as_ref().is_none_or(|c| *c == i.collection)
         };
         // Visits are limited to 50 garments. Group once by visit position
@@ -392,6 +398,15 @@ impl Wardrobe {
         }
         Some(Arc::new(rows))
     }
+    // Query, marked and issue filters preserve ascending project indices.
+    // Recent visits are the only filter that reorders them.
+    pub(super) fn row_position(&self, rows: &[usize], index: usize) -> Option<usize> {
+        if self.recent_view.is_some() {
+            rows.iter().position(|&row| row == index)
+        } else {
+            rows.binary_search(&index).ok()
+        }
+    }
     pub fn columns(&self, w: f32) -> usize {
         let width = match self.size {
             1 => 86.,
@@ -402,7 +417,7 @@ impl Wardrobe {
     }
 }
 impl Studio {
-    pub(super) fn library_page(&mut self, height: f32, forward: bool) -> Option<usize> {
+    pub(super) fn library_page(&mut self, height: f32, width: f32, forward: bool) -> Option<usize> {
         let visible = self.filtered_rows();
         let mode = self.wardrobe.mode;
         if mode == Mode::List && self.group_by_category {
@@ -417,15 +432,15 @@ impl Studio {
         }
         let len = visible.as_ref().map_or(self.p.items.len(), |rows| rows.len());
         let pos = match &visible {
-            Some(rows) => rows.iter().position(|&i| i == self.index),
+            Some(rows) => self.wardrobe.row_position(rows, self.index),
             None => (self.index < len).then_some(self.index),
         };
         let step = match mode {
             Mode::List => (height / 54.) as usize,
             Mode::Compare => if self.wardrobe.four { 4 } else { 2 },
             Mode::Grid | Mode::Catalogue => {
-                let columns = self.wardrobe.columns(self.library_width);
-                let row = ((self.library_width - 26.) / columns as f32).floor() + 24.;
+                let columns = self.wardrobe.columns(width);
+                let row = ((width - 26.) / columns as f32).floor() + 24.;
                 columns * ((height / row) as usize).max(1)
             }
         };
@@ -548,6 +563,10 @@ impl Studio {
         match c {
             Change::Layout(mode) => {
                 if mode == Mode::Compare && w.mode != Mode::Compare {
+                    if self.tools.selected.is_empty() {
+                        self.message = "Mark garments with Ctrl+click before comparing.".into();
+                        return;
+                    }
                     w.previous = w.mode;
                     w.character = w.mode == Mode::Catalogue;
                     w.angle = 0;
@@ -563,7 +582,7 @@ impl Studio {
                 {
                     return;
                 }
-                let choices = comparison_choices(&self.p.items[j]);
+                let choices: Vec<_> = comparison_choices(&self.p.items[j]).collect();
                 if choices.len() < 2 {
                     return;
                 }
@@ -600,15 +619,110 @@ impl Studio {
         }
         self.save_workspace();
     }
+    pub(super) fn library_disabled(&self) -> bool {
+        self.busy
+            || self.tools.label.is_some()
+            || self.tools.editor.as_ref().is_some_and(|ed| !ed.layers().is_empty())
+    }
+
+    pub(super) fn library_keyboard_active(&self) -> bool {
+        self.keyboard_region.is_none() && self.library_accepts_input()
+    }
+
+    pub(super) fn library_accepts_input(&self) -> bool {
+        let t = &self.tools;
+        self.palette.is_none()
+            && self.file_menu.is_none()
+            && self.context_menu.is_none()
+            && !self.busy
+            && !self.build_wizard
+            && !t.tattoo_open
+            && t.editor.is_none()
+            && t.label.is_none()
+            && t.size_draft.is_none()
+            && t.hex.is_none()
+            && t.tag.is_none()
+            && t.rename.is_none()
+            && t.mask_name.is_none()
+            && t.collection_draft.is_none()
+            && t.embedded_draft.is_none()
+            && t.order_draft.is_none()
+            && t.equip_edit.is_none()
+            && t.cycle_name.is_none()
+    }
+
+    pub(super) fn library_item_focused(&self, j: usize) -> bool {
+        j == self.index
+            && self.library_keyboard_active()
+            && !self.slot_picker_open
+            && self.subfolder_draft.is_none()
+            && !self.query.as_ref().is_some_and(|q| q.editing)
+    }
+
+    pub(super) fn library_item_name(&self, j: usize, title: &str) -> String {
+        let item = &self.p.items[j];
+        let health = match self.item_health(j) {
+            Some(ui::Tone::Danger) => ", error",
+            Some(ui::Tone::Warning) => ", warning",
+            _ => "",
+        };
+        format!(
+            "{title}, {} {}, ID {}, row {}, {} textures{}{}",
+            item.gender,
+            slot_name(&item.slot),
+            item.index,
+            j + 1,
+            item.textures.len(),
+            if j == self.index { ", selected" } else { "" },
+            health
+        )
+    }
+
+    pub(super) fn garment_mark(&self, j: usize, title: &str, cx: &Context<Self>) -> Stateful<Div> {
+        let checked = self.tools.selected.contains(&j);
+        div()
+            .id(("check-item", j))
+            .accessible_name(format!("Mark {title}, row {}", j + 1))
+            .accessible_checked(checked)
+            .accessible_disabled(self.busy || self.tools.editor.is_some() || self.tools.label.is_some())
+            .flex_none()
+            .p(px(4.))
+            .child(ui::checkbox(checked))
+            .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                let action = if e.modifiers().shift {
+                    Action::SelectRowRange(j)
+                } else {
+                    Action::ToggleRowCheck(j)
+                };
+                s.act(action, cx);
+            }))
+    }
+
     pub(super) fn wardrobe_controls(&self, cx: &Context<Self>) -> Div {
         let w = &self.wardrobe;
-        let button =
-            |title, action, selected| Self::button(title, Action::Browser(action), selected, cx);
         let favourite = self
             .p
             .items
             .get(self.index)
             .is_some_and(|i| !w.stars.is_empty() && w.stars.contains(&Bookmark::new(i)));
+        let button = |title, action, selected| {
+            let button = Self::button(title, Action::Browser(action), selected, cx)
+                .accessible_disabled(self.library_disabled());
+            match action {
+                Change::Layout(_) if selected => button.accessible_name(format!("{title}, selected")),
+                Change::Favourite => button
+                    .accessible_name("Favourite current garment")
+                    .accessible_checked(favourite),
+                Change::Stars | Change::Recent | Change::Collection => button.accessible_checked(selected),
+                Change::Size => button.accessible_name(match w.size {
+                    1 => "Cycle thumbnail size, currently small",
+                    2 => "Cycle thumbnail size, currently large",
+                    _ => "Cycle thumbnail size, currently medium",
+                }),
+                _ => button,
+            }
+        };
         col()
             .gap_1()
             .child(
@@ -679,8 +793,9 @@ impl Studio {
     ) -> Div {
         let w = &self.wardrobe;
         let per_page = if w.four { 4 } else { 2 };
-        let start = rows.iter().position(|&j| j == self.index).unwrap_or(0) / per_page * per_page;
+        let start = w.row_position(rows, self.index).unwrap_or(0) / per_page * per_page;
         let end = (start + per_page).min(rows.len());
+        let hidden = self.tools.selected.len().saturating_sub(rows.len());
         let button = |label, change, on| Self::button(label, Action::Browser(change), on, cx);
         let header = row()
             .id("garment-comparison-controls")
@@ -691,17 +806,23 @@ impl Studio {
                 ["Front", "Side", "Back"]
                     .into_iter()
                     .enumerate()
-                    .map(|(n, label)| button(label, Change::Angle(n as u8), w.angle == n as u8)),
+                    .map(|(n, label)| {
+                        let selected = w.angle == n as u8;
+                        button(label, Change::Angle(n as u8), selected)
+                            .when(selected, |b| b.accessible_name(format!("{label}, selected")))
+                    }),
             )
-            .child(button("On character", Change::Character, w.character))
-            .child(button("2 × 2", Change::Four, w.four))
+            .child(button("On character", Change::Character, w.character).accessible_checked(w.character))
+            .child(button("2 × 2", Change::Four, w.four)
+                .accessible_name("Compare four garments per page")
+                .accessible_checked(w.four))
             .when(start > 0, |d| {
                 d.child(Self::button(
                     "Previous",
                     Action::Select(rows[start - per_page]),
                     false,
                     cx,
-                ))
+                ).accessible_name("Previous comparison page"))
             })
             .when(end > 0, |d| {
                 d.child(
@@ -711,9 +832,13 @@ impl Studio {
                 )
             })
             .when(end < rows.len(), |d| {
-                d.child(Self::button("Next", Action::Select(rows[end]), false, cx))
+                d.child(Self::button("Next", Action::Select(rows[end]), false, cx)
+                    .accessible_name("Next comparison page"))
             })
-            .child(button("Close", Change::CloseComparison, false));
+            .when(hidden > 0, |d| {
+                d.child(note(format!("{hidden} marked outside filters")).text_xs().text_color(rgb(ui::WARNING_TEXT)))
+            })
+            .child(button("Close", Change::CloseComparison, false).accessible_name("Close garment comparison"));
         let mut panel = col()
             .flex_1()
             .min_w_0()
@@ -725,7 +850,7 @@ impl Studio {
             return panel.child(
                 div()
                     .text_sm()
-                    .child("No marked garments match the current filters."),
+                    .child("Close comparison and clear the library filters to see all marked garments."),
             );
         }
         for pair in rows[start..end].chunks(2) {
@@ -733,9 +858,28 @@ impl Studio {
             for &j in pair {
                 let item = &self.p.items[j];
                 let variation = self.browser_variation(j);
-                let choices = comparison_choices(item);
+                let mut pos = 0;
+                let mut count = 0;
+                for choice in comparison_choices(item) {
+                    if choice == variation {
+                        pos = count;
+                    }
+                    count += 1;
+                }
                 let texture = item.textures.get(variation);
-                let caption = format!("#{} · {}", j + 1, asset_leaf(&item.model));
+                let caption = format!("#{} · {}", j + 1, garment_title(item));
+                let texture_label = item.texture_label(variation)
+                    .map(str::to_owned)
+                    .or_else(|| texture.map(|t| asset_leaf(t)))
+                    .unwrap_or_else(|| "No external texture".to_string());
+                let comparison_name = format!(
+                    "Compare {caption}, {texture_label}{}",
+                    if j == self.index { ", selected" } else { "" }
+                );
+                let details = match texture {
+                    Some(file) => format!("{} · {}", filename(&item.model), filename(file)),
+                    None => filename(&item.model),
+                };
                 let tile = library_images::comparison(
                     cache,
                     item,
@@ -758,21 +902,18 @@ impl Studio {
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .truncate()
-                            .child(
-                                texture
-                                    .map(|t| asset_leaf(t))
-                                    .unwrap_or_else(|| "No external texture".to_string()),
-                            ),
+                            .child(texture_label),
                     )
-                    .when(choices.len() > 1, |d| {
-                        let pos = choices.iter().position(|&v| v == variation).unwrap_or(0);
-                        d.child(button("‹", Change::Variation(j, true), false))
+                    .when(count > 1, |d| {
+                        d.child(button("‹", Change::Variation(j, true), false)
+                            .accessible_name(format!("Previous texture for {caption}")))
                             .child(
                                 div()
                                     .text_xs()
-                                    .child(format!("{}/{}", pos + 1, choices.len())),
+                                    .child(format!("{}/{}", pos + 1, count)),
                             )
-                            .child(button("›", Change::Variation(j, false), false))
+                            .child(button("›", Change::Variation(j, false), false)
+                                .accessible_name(format!("Next texture for {caption}")))
                     });
                 line = line.child(
                     col()
@@ -796,6 +937,8 @@ impl Studio {
                         .child(
                             col()
                                 .id("select")
+                                .accessible_name(comparison_name)
+                                .tooltip(move |_, cx| cx.new(|_| AssetHint(details.clone())).into())
                                 .flex_1()
                                 .min_h_0()
                                 .cursor_pointer()
@@ -827,13 +970,17 @@ impl Studio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let edge = ((self.library_width - 26.) / columns as f32).floor() - 4.;
+        let (width, _) = self.sidebar_widths(window.viewport_size().width.into());
+        let edge = ((width - 26.) / columns as f32).floor() - 4.;
         let body = self.wardrobe.mode == Mode::Catalogue;
         row()
             .h(px(edge + 28.))
             .gap_1()
             .children(indices.iter().map(|&j| {
                 let i = &self.p.items[j];
+                let full = filename(&i.model);
+                let title = garment_title(i);
+                let selected = self.tools.selected.contains(&j);
                 let tile = library_images::tile(
                     body,
                     self.browser_texture(j),
@@ -846,6 +993,10 @@ impl Studio {
                 .size(px(edge - 4.));
                 col()
                     .id(("wardrobe", j))
+                    .accessible_name(self.library_item_name(j, &title))
+                    .accessible_disabled(self.library_disabled())
+                    .accessible_focused(self.library_item_focused(j))
+                    .tooltip(move |_, cx| cx.new(|_| AssetHint(full.clone())).into())
                     .w(px(edge))
                     .overflow_hidden()
                     .border_1()
@@ -854,7 +1005,7 @@ impl Studio {
                     } else {
                         ui::BORDER_SUBTLE
                     }))
-                    .bg(rgb(if self.tools.selected.contains(&j) {
+                    .bg(rgb(if selected {
                         ui::ACCENT_SOFT
                     } else {
                         PANEL
@@ -862,20 +1013,19 @@ impl Studio {
                     .hover(|s| s.bg(rgb(ui::BG_CONTROL_HOVER)))
                     .cursor_pointer()
                     .child(tile)
-                    .child(div().text_xs().truncate().child(format!(
-                        "{}{}{}",
-                        if self.tools.selected.contains(&j) {
-                            "✓ "
-                        } else {
-                            ""
-                        },
-                        if !self.wardrobe.stars.is_empty() && self.wardrobe.stars.contains(&Bookmark::new(i)) {
-                            "★ "
-                        } else {
-                            ""
-                        },
-                        asset_leaf(&i.model)
-                    )))
+                    .child(
+                        row().w_full().min_w_0()
+                            .child(self.garment_mark(j, &title, cx))
+                            .child(div().flex_1().min_w_0().text_xs().truncate().child(format!(
+                                "{}{}",
+                                if !self.wardrobe.stars.is_empty() && self.wardrobe.stars.contains(&Bookmark::new(i)) {
+                                    "★ "
+                                } else {
+                                    ""
+                                },
+                                title
+                            ))),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |s, e: &MouseDownEvent, _, cx| {
@@ -935,6 +1085,31 @@ fn page_target(len: usize, pos: Option<usize>, step: usize, forward: bool,
 #[cfg(test)]
 mod tests {
     use super::{Arc, BTreeSet, Bookmark, Mode, Selection, Wardrobe, pack, page_target};
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn accessible_library_distinguishes_duplicate_names_and_focus(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut studio = super::Studio::blank(cx.focus_handle());
+            studio.p.items = vec![pack::Item::default(); 2];
+            studio.index = 1;
+            studio.tools.selected.insert(0);
+            let marked = studio.library_item_name(0, "Jacket");
+            let current = studio.library_item_name(1, "Jacket");
+            assert!(marked.contains("row 1") && !marked.contains("selected"));
+            assert!(current.contains("row 2") && current.contains("selected"));
+            assert!(!studio.library_item_focused(0));
+            assert!(studio.library_item_focused(1));
+            studio.slot_picker_open = true;
+            assert!(!studio.library_item_focused(1));
+            studio.slot_picker_open = false;
+            studio.query.get_or_insert_with(Default::default).editing = true;
+            assert!(!studio.library_item_focused(1));
+            studio.query = None;
+            studio.keyboard_region = Some((0, 0));
+            assert!(!studio.library_item_focused(1));
+        });
+    }
 
     fn key(name: &str) -> Bookmark {
         Bookmark::new(&pack::Item { model: name.into(), ..Default::default() })
@@ -1181,6 +1356,21 @@ mod tests {
         let loaded: Wardrobe = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
         assert_eq!(loaded.stars, w.stars);
         assert!(!loaded.only_stars && loaded.recent_view.is_none() && loaded.collection.is_none());
+    }
+
+    #[test]
+    fn comparison_restores_previous_browser_only_when_marks_are_cleared() {
+        let items = [pack::Item::default()];
+        let mut w = Wardrobe {
+            mode: Mode::Compare,
+            previous: Mode::Catalogue,
+            ..Default::default()
+        };
+        let no_matches = Some(Arc::new(Vec::new()));
+        assert!(w.cached_rows(&items, 0, no_matches, &[0].into()).unwrap().is_empty());
+        assert!(w.mode == Mode::Compare);
+        assert!(w.cached_rows(&items, 1, None, &BTreeSet::new()).is_none());
+        assert!(w.mode == Mode::Catalogue);
     }
 
     #[test]

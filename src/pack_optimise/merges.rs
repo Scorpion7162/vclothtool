@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Clone, serde::Serialize)]
-pub(super) struct Skipped {
+pub(crate) struct Skipped {
     pub(super) pair: [usize; 2],
     pub(super) reason: &'static str,
 }
@@ -35,59 +35,94 @@ fn baseline(items: &[Item]) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
-fn outfits(studio: &Studio, layers: &mut Vec<[String; 5]>, merge: Option<&Plan>) -> Result<BTreeSet<usize>> {
-    let Some(path) = studio.path.as_deref() else {
+fn outfits(
+    project: &Project,
+    path: Option<&Path>,
+    layers: &mut Vec<[String; 5]>,
+    merge: Option<&Plan>,
+) -> Result<BTreeSet<usize>> {
+    let Some(path) = path else {
         return Ok(BTreeSet::new());
     };
-    let removed: Vec<_> = merge.into_iter().flat_map(|p| p.rows.iter().map(|pair| pair[1])).collect();
+    let removed: Vec<_> = merge
+        .into_iter()
+        .flat_map(|p| p.rows.iter().map(|pair| pair[1]))
+        .collect();
     let candidate = merge.map(|p| (p.items.as_slice(), removed.as_slice()));
-    crate::outfit::library::check_layers(path, &studio.p.items, false, candidate, |name, model, resolved| {
-        let mut layer = [
-            name.to_string(),
-            crate::asset_leaf(model),
-            String::new(),
-            String::new(),
-            "Unresolved".into(),
-        ];
-        if let Some((row, texture)) = resolved {
-            let item = &studio.p.items[row];
-            layer[2] = format!(
-                "{} · {} · Row {} · V{}",
-                item.gender,
-                item.slot,
-                row + 1,
-                texture + 1
-            );
-            layer[3] = "Same layer".into();
-            layer[4] = "Protected".into();
-        }
-        layers.push(layer);
-    })
+    crate::outfit::library::check_layers(
+        path,
+        &project.items,
+        false,
+        candidate,
+        |name, model, resolved| {
+            let mut layer = [
+                name.to_string(),
+                crate::asset_leaf(model),
+                String::new(),
+                String::new(),
+                "Unresolved".into(),
+            ];
+            if let Some((row, texture)) = resolved {
+                let item = &project.items[row];
+                layer[2] = format!(
+                    "{} · {} · Row {} · V{}",
+                    item.gender,
+                    item.slot,
+                    row + 1,
+                    texture + 1
+                );
+                layer[3] = "Same layer".into();
+                layer[4] = "Protected".into();
+            }
+            layers.push(layer);
+        },
+    )
 }
 
 pub(super) fn prepare(studio: &Studio, report: &Report) -> Result<Plan> {
-    let mut looks = Vec::new();
-    let mut result = plan(
+    prepare_project(
         &studio.p,
+        studio.path.as_deref(),
         report,
-        outfits(studio, &mut looks, None)?,
         studio.index,
         studio.texture,
+    )
+}
+
+pub(super) fn prepare_project(
+    project: &Project,
+    path: Option<&Path>,
+    report: &Report,
+    index: usize,
+    texture: usize,
+) -> Result<Plan> {
+    let mut looks = Vec::new();
+    let mut result = plan(
+        project,
+        report,
+        outfits(project, path, &mut looks, None)?,
+        index,
+        texture,
     )?;
     result.looks = looks;
     Ok(result)
 }
 
 impl Plan {
-    pub(super) fn verify(&self, studio: &Studio, merging: bool) -> Result<()> {
+    pub(super) fn verify(
+        &self,
+        project: &Project,
+        path: Option<&Path>,
+        merging: bool,
+    ) -> Result<()> {
         ensure!(
-            (!merging || !studio.p.keep_ids_on_remove)
-                && baseline(&studio.p.items)? == self.baseline,
+            (!merging || !project.keep_ids_on_remove) && baseline(&project.items)? == self.baseline,
             "Garments changed during review. Run optimisation again."
         );
         let mut looks = Vec::new();
         ensure!(
-            outfits(studio, &mut looks, merging.then_some(self))? == self.protected && looks == self.looks,
+            outfits(project, path, &mut looks, merging.then_some(self))? == self.protected
+                && looks == self.looks,
             "Saved outfit references changed during review. Run optimisation again."
         );
         Ok(())
@@ -150,9 +185,14 @@ impl Plan {
         studio.p.items = std::sync::Arc::unwrap_or_clone(self.items);
         studio.index = self.index;
         studio.texture = self.texture;
+        if studio.wardrobe.mode == crate::wardrobe::Mode::Compare {
+            studio.change_browser(crate::wardrobe::Change::CloseComparison);
+        }
         studio.tools.reset_selection();
         studio.tools.page = 0;
         studio.query = None;
+        studio.search_input.clear();
+        studio.issues_only = false;
         studio.wardrobe.reset();
     }
 }
@@ -435,7 +475,9 @@ fn calculate(
         let row = &project.items[i];
         last.insert((&row.gender, &row.slot), i);
     }
-    let mut items = project.items.clone();
+    // Clone the candidate project only when testing the first merge. Its
+    // items are also the plan's final rows, so no second row copy is needed.
+    let mut candidate = None;
     let mut seen = HashMap::new();
     let mut groups = HashMap::<_, usize>::new();
     let mut rows = Vec::new();
@@ -490,6 +532,12 @@ fn calculate(
             skip(first, reason);
             continue;
         }
+        // Unselected rows still participate in protection and ID checks,
+        // but never need a serialized assignment key.
+        let target = targets.contains(&i);
+        if !target && pairs.is_some_and(|pairs| pairs.binary_search_by_key(&i, |p| p[1]).is_err()) {
+            continue;
+        }
         // Each replacement ID overrides an independent base-game drawable.
         let key = (
             identity,
@@ -497,14 +545,9 @@ fn calculate(
             assignment(row)?,
             row.textures.is_empty(),
         );
-        if let Some(pairs) = pairs {
-            if targets.contains(&i) {
-                groups.insert(key, i);
-                continue;
-            }
-            if pairs.binary_search_by_key(&i, |p| p[1]).is_err() {
-                continue;
-            }
+        if target {
+            groups.insert(key, i);
+            continue;
         }
         // A saved garment may absorb later variations but must never be
         // removed. Existing slots are preserved verbatim by combine().
@@ -538,6 +581,7 @@ fn calculate(
             skip(*keep, "Removal could shift a protected ID");
             continue;
         }
+        let items = &candidate.as_ref().unwrap_or(project).items;
         let Some((merged, mapping)) = combine(&items[*keep], row, &digests)? else {
             skip(
                 *keep,
@@ -550,7 +594,7 @@ fn calculate(
             *keep = i;
             continue;
         };
-        items[*keep] = merged;
+        candidate.get_or_insert_with(|| project.clone()).items[*keep] = merged;
         rows.push([*keep, i]);
         if index == i {
             index = *keep;
@@ -560,19 +604,17 @@ fn calculate(
     }
     // Removal indices are already sorted by the forward scan.
     index -= rows.partition_point(|&[_, i]| i < index);
-    let mut removed = rows.iter().map(|pair| pair[1]).peekable();
-    let mut position = 0;
-    items.retain(|_| {
-        let retain = removed.next_if_eq(&position).is_none();
-        position += 1;
-        retain
-    });
     let mut changes = Vec::new();
     let mut merge_layout = Default::default();
     let mut groups = std::collections::BTreeMap::new();
-    if !rows.is_empty() {
-        let mut after = project.clone();
-        after.items = items;
+    let items = if let Some(mut after) = candidate {
+        let mut removed = rows.iter().map(|pair| pair[1]).peekable();
+        let mut position = 0;
+        after.items.retain(|_| {
+            let retain = removed.next_if_eq(&position).is_none();
+            position += 1;
+            retain
+        });
         blocked.extend(&protected);
         if let Some(impact) = export_changes(project, &after, &rows, &remaps, &blocked, &mut groups, &mut merge_layout)? {
             changes = impact;
@@ -587,8 +629,10 @@ fn calculate(
             (index, texture) = original_selection;
             after.items = project.items.clone();
         }
-        items = after.items;
-    }
+        after.items
+    } else {
+        project.items.clone()
+    };
     Ok(Plan {
         merge_layout,
         merge_groups: groups.into_values().collect(),
@@ -641,6 +685,27 @@ pub(super) mod tests {
             });
         }
         (project, report)
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn applying_merges_leaves_the_survivor_visible_after_comparison(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            use crate::wardrobe::{Change, Mode};
+            let (project, report) = fixture();
+            let mut studio = Studio::blank(cx.focus_handle());
+            studio.p = project;
+            studio.index = 1;
+            studio.tools.selected = [0, 1].into();
+            studio.wardrobe.mode = Mode::Grid;
+            studio.change_browser(Change::Layout(Mode::Compare));
+            studio.issues_only = true;
+            let plan = prepare(&studio, &report).unwrap();
+            plan.apply(&mut studio);
+            assert_eq!((studio.p.items.len(), studio.index, studio.texture), (1, 0, 1));
+            assert!(studio.wardrobe.mode == Mode::Grid);
+            assert!(studio.tools.selected.is_empty() && studio.filtered_rows().is_none());
+        });
     }
 
     #[test]

@@ -63,26 +63,23 @@ pub(super) struct ComparisonPng {
 }
 
 impl ComparisonPng {
-    fn rgba(frame: &RenderImage) -> Result<image::RgbaImage> {
+    fn bgra(frame: &RenderImage) -> Result<image::ImageBuffer<image::Rgba<u8>, &[u8]>> {
         use anyhow::Context as _;
         let size = frame.size(0);
-        let mut bytes = frame
+        let bytes = frame
             .as_bytes(0)
-            .context("Pause playback and pin the reference again.")?
-            .to_vec();
-        for pixel in bytes.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
+            .context("Pause playback and pin the reference again.")?;
+        image::ImageBuffer::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
             .context("Invalid comparison image.")
     }
 
     pub(super) fn save(self, path: &Path) -> Result<()> {
         use anyhow::Context as _;
         use image::{Rgba, RgbaImage, imageops};
-        let live = Self::rgba(&self.live)?;
+        // Blend in GPUI's BGRA order so both full-size inputs can stay borrowed.
+        let live = Self::bgra(&self.live)?;
         let (w, h) = live.dimensions();
-        let reference = Self::rgba(&self.reference)?;
+        let reference = Self::bgra(&self.reference)?;
         let (rw, rh) = reference.dimensions();
         anyhow::ensure!(
             w > 0 && h > 0 && rw > 0 && rh > 0,
@@ -90,29 +87,32 @@ impl ComparisonPng {
         );
         let scale = (w as f64 / rw as f64).min(h as f64 / rh as f64);
         let fit = |n: u32, max| ((n as f64 * scale).round() as u32).clamp(1, max);
-        let reference = imageops::resize(
-            &reference,
-            fit(rw, w),
-            fit(rh, h),
-            imageops::FilterType::Triangle,
-        );
+        let (fw, fh) = (fit(rw, w), fit(rh, h));
         let [_, r, g, b] = self.backdrop.to_be_bytes();
-        let background = Rgba([r, g, b, 255]);
-        let mut left = RgbaImage::from_pixel(w, h, background);
-        imageops::overlay(
-            &mut left,
-            &reference,
-            i64::from((w - reference.width()) / 2),
-            i64::from((h - reference.height()) / 2),
-        );
+        let background = Rgba([b, g, r, 255]);
         let offset = if self.wipe.is_some() { 0 } else { w };
+        let cut = self
+            .wipe
+            .map_or(w, |x| (x.clamp(0., 1.) * w as f32).round() as u32);
         let mut output = RgbaImage::from_pixel(w + offset, h, background);
+        // Clip after fitting. Each side blends only onto its own background.
+        let (x, y) = ((w - fw) / 2, (h - fh) / 2);
+        if x < cut {
+            let mut left = imageops::crop(&mut output, 0, 0, cut, h);
+            if (fw, fh) == (rw, rh) {
+                imageops::overlay(&mut *left, &reference, x.into(), y.into());
+            } else {
+                let fitted = imageops::resize(&reference, fw, fh, imageops::FilterType::Triangle);
+                imageops::overlay(&mut *left, &fitted, x.into(), y.into());
+            }
+        }
+        let start = cut - offset;
         if let Some(shadow) = self.shadow {
             for [x, y, rx, ry, opacity] in shadow.patches.into_iter().flatten() {
                 let (x, y) = (x * w as f32, y * h as f32);
                 let (rx, ry) = (rx * w as f32, ry * h as f32);
                 for j in (y - ry) as u32..((y + ry).ceil() as u32).min(h) {
-                    for i in (x - rx) as u32..((x + rx).ceil() as u32).min(w) {
+                    for i in ((x - rx) as u32).max(start)..((x + rx).ceil() as u32).min(w) {
                         let dx = (i as f32 + 0.5 - x) / rx;
                         let dy = (j as f32 + 0.5 - y) / ry;
                         let gain = 1. - opacity * (1. - dx * dx - dy * dy).max(0.).powi(2);
@@ -123,13 +123,13 @@ impl ComparisonPng {
                 }
             }
         }
-        imageops::overlay(&mut output, &live, i64::from(offset), 0);
-        // Clip the full-size reference after fitting it. Transparent pixels
-        // and letterboxing on the left must hide the live image underneath.
-        let cut = self
-            .wipe
-            .map_or(w, |x| (x.clamp(0., 1.) * w as f32).round() as u32);
-        imageops::replace(&mut output, &*imageops::crop_imm(&left, 0, 0, cut, h), 0, 0);
+        if start < w {
+            let visible = imageops::crop_imm(&live, start, 0, w - start, h);
+            imageops::overlay(&mut output, &*visible, cut.into(), 0);
+        }
+        for pixel in output.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
         let mut file =
             tempfile::NamedTempFile::new_in(path.parent().context("Missing destination folder")?)?;
         output.write_to(file.as_file_mut(), image::ImageFormat::Png)?;
@@ -149,7 +149,248 @@ impl LinkedPin {
     }
 }
 
+pub(super) fn mesh_target([x, y]: [f32; 2]) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .absolute()
+                .left(relative(x))
+                .top(relative(y))
+                .ml(px(-8.))
+                .mt(px(-8.))
+                .size(px(16.))
+                .rounded_full()
+                .border_2()
+                .border_color(gpui::rgb(0))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(gpui::rgb(0xffffff)),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_2()
+                .left_2()
+                .bg(rgb(ui::BG_PANEL))
+                .px_2()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(ui::TEXT_PRIMARY))
+                .child("Arrows move · Shift moves faster · Enter inspects · Esc closes"),
+        )
+}
+
+fn arrow(key: &str) -> Option<[f32; 2]> {
+    match key {
+        "left" => Some([-1., 0.]),
+        "right" => Some([1., 0.]),
+        "up" => Some([0., -1.]),
+        "down" => Some([0., 1.]),
+        _ => None,
+    }
+}
+
 impl Studio {
+    pub(super) fn tattoo_view_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let plain = mods == Modifiers::default() || mods == Modifiers::shift();
+        let placement = &mut self.tools.placement;
+        if matches!(key, "q" | "e") && plain {
+            let step = if mods.shift { 1. } else { 15. };
+            let delta = if key == "q" { -step } else { step };
+            self.act(Action::Tool(tools::Tool::TattooAdjust(4, delta)), cx);
+            return true;
+        }
+        if let Some([x, y]) = arrow(key) {
+            if plain || mods == Modifiers::control() {
+                let axis = usize::from(y != 0.);
+                let (field, delta) = if mods.control {
+                    (2 + axis, (x - y) * 0.01)
+                } else {
+                    (axis, (x + y) * if mods.shift { 0.001 } else { 0.01 })
+                };
+                self.act(Action::Tool(tools::Tool::TattooAdjust(field, delta)), cx);
+                return true;
+            }
+            if mods != Modifiers::control_shift() || !placement.is_3d() {
+                return false;
+            }
+            placement.camera[0] += x * 0.02;
+            placement.camera[1] = (placement.camera[1] - y * 0.02).clamp(-1.57, 1.57);
+        } else if matches!(key, "+" | "=" | "-") && placement.is_3d() && plain {
+            let scale = if key == "-" { 1. / 1.2 } else { 1.2 };
+            placement.camera[2] = (placement.camera[2] * scale).clamp(0.3, 6.);
+        } else {
+            return false;
+        }
+        placement.orbit_changed();
+        cx.notify();
+        true
+    }
+
+    pub(super) fn inspect_surface(&mut self, pos: Point<Pixels>) {
+        if self.busy {
+            return;
+        }
+        let hit = if let Some(q) = &mut self.quick {
+            if !q.view.has_geometry() {
+                return;
+            }
+            let size = q.frame.size(0);
+            let size = [size.width.0 as usize, size.height.0 as usize];
+            let bounds = *q.bounds.lock().unwrap();
+            contained_point(bounds, pos, size).and_then(|uv| q.inspect(uv, size))
+        } else {
+            if self.tools.comparing || self.awaiting_selection_frame {
+                return;
+            }
+            let size = self.displayed_size();
+            let point = self.live_point(pos, size);
+            if point.is_none() && self.tools.mesh_cursor.is_none() {
+                return;
+            }
+            let hit = point.and_then(|uv| {
+                self.view
+                    .as_ref()?
+                    .pick_viewport_mesh(self.frame_camera, size, uv)
+            });
+            if let Some(hit) = hit {
+                self.edit_display(|view| view.select_section(&hit));
+                if self.tools.editor.is_none() {
+                    self.tools.page = 1;
+                }
+            }
+            hit
+        };
+        if let Some(hit) = hit {
+            let uv = hit
+                .uv
+                .map_or_else(|| "No UV".to_owned(), |[u, v]| format!("UV {u:.3}, {v:.3}"));
+            self.message = format!(
+                "Last pick · Layer {} · triangle {} · {uv}",
+                hit.layer + 1,
+                hit.triangle + 1
+            );
+        } else {
+            self.message = "No mesh here. Choose a visible surface.".into();
+        }
+    }
+
+    pub(super) fn viewport_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let direction = arrow(key);
+        if key == "m" && mods == Modifiers::default() && self.tools.editor.is_none() {
+            if !event.is_held {
+                self.act(Action::Tool(tools::Tool::MeshPick), cx);
+            }
+            return true;
+        }
+        if let Some([x, y]) = self.tools.mesh_cursor
+            && (direction.is_some() || matches!(key, "home" | "enter" | "space" | "escape"))
+            && (mods == Modifiers::default() || mods == Modifiers::shift())
+        {
+            let bounds = *self
+                .quick
+                .as_ref()
+                .map_or(&self.tools.bounds, |q| &q.bounds)
+                .lock()
+                .unwrap();
+            let (w, h) = (
+                f32::from(bounds.size.width).max(1.),
+                f32::from(bounds.size.height).max(1.),
+            );
+            if direction.is_some() || key == "home" {
+                self.message.clear();
+            }
+            match (key, direction) {
+                (_, Some([dx, dy])) => {
+                    let step = if mods.shift { 16. } else { 1. };
+                    self.tools.mesh_cursor = Some([
+                        (x + dx * step / w).clamp(0., 1.),
+                        (y + dy * step / h).clamp(0., 1.),
+                    ]);
+                }
+                ("home", _) => self.tools.mesh_cursor = Some([0.5, 0.5]),
+                ("enter" | "space", _) if !event.is_held => {
+                    self.inspect_surface(bounds.origin + point(px(x * w), px(y * h)));
+                }
+                ("escape", _) => {
+                    self.tools.mesh_cursor = None;
+                    self.message = "Mesh inspection closed.".into();
+                }
+                ("enter" | "space", _) => return true,
+                _ => return false,
+            }
+            cx.notify();
+            return true;
+        }
+        if self.quick.is_some() || (self.view.is_some() && !self.tools.comparing) {
+            if let Some([x, y]) = direction
+                && (mods == Modifiers::control() || mods == Modifiers::control_shift())
+            {
+                self.turntable = None;
+                let (camera, pan) = if let Some(q) = &mut self.quick {
+                    if mods.shift && !q.view.has_geometry() {
+                        return true;
+                    }
+                    (&mut q.camera, &mut q.pan)
+                } else {
+                    (&mut self.camera, &mut self.pan)
+                };
+                if mods.shift {
+                    camera[0] += x * 0.02;
+                    camera[1] = (camera[1] - y * 0.02).clamp(-1.57, 1.57);
+                } else {
+                    pan[0] = (pan[0] + x * 0.02).clamp(-4., 4.);
+                    pan[1] = (pan[1] + y * 0.02).clamp(-4., 4.);
+                }
+                self.request_camera_frame(cx);
+                return true;
+            }
+            if matches!(key, "+" | "=" | "-") && (mods == Modifiers::default() || mods == Modifiers::shift()) {
+                if let Some(q) = &mut self.quick {
+                    let scale = if key == "-" { 1. / 1.2 } else { 1.2 };
+                    q.camera[2] = (q.camera[2] * scale).clamp(0.1, 10.);
+                    self.request_camera_frame(cx);
+                } else {
+                    self.act(if key == "-" { Action::ZoomOut } else { Action::ZoomIn }, cx);
+                }
+                return true;
+            }
+        }
+        if let Some(q) = &mut self.quick
+            && key == "tab" && (mods == Modifiers::default() || mods == Modifiers::shift())
+        {
+            self.tools.mesh_cursor = None;
+            q.step_mesh(mods.shift);
+            cx.notify();
+            return true;
+        }
+        self.tools.editor.is_some() && self.texture_key(event, direction, cx)
+    }
+
+    pub(super) fn live_point(&self, pos: Point<Pixels>, size: [usize; 2]) -> Option<[f32; 2]> {
+        let bounds = *self.tools.bounds.lock().unwrap();
+        // Wipe clips the panel, not the letterboxed frame inside it.
+        if self.tools.comparing
+            || self
+                .tools
+                .wipe
+                .is_some_and(|x| pos.x - bounds.origin.x < bounds.size.width * x)
+        {
+            return None;
+        }
+        contained_point(bounds, pos, size).filter(|uv| uv.iter().all(|v| (0.0..=1.0).contains(v)))
+    }
+
     pub(super) fn comparison_png(&self) -> Result<ComparisonPng> {
         use anyhow::{Context as _, ensure};
         let t = &self.tools;
@@ -347,7 +588,7 @@ impl Studio {
                     .h_full()
                     .w(relative(x))
                     .overflow_hidden()
-                    .bg(rgb(self.renderer.backdrop.rgb()))
+                    .bg(gpui::rgb(self.renderer.backdrop.rgb()))
                     .child(
                         img(pinned)
                             .absolute()
@@ -422,7 +663,7 @@ mod tests {
         let original = std::fs::read(&dest)?;
         assert!(capture(Some(0.75), left.clone()).save(&dest).is_err());
         assert_eq!(std::fs::read(&dest)?, original);
-        for (cut, x) in [(2, 0.25), (6, 0.75)] {
+        for (cut, x) in [(0, 0.), (2, 0.25), (4, 0.5), (6, 0.75), (8, 1.)] {
             let path = dir.path().join(format!("wipe-{cut}.png"));
             capture(Some(x), left.clone()).save(&path)?;
             let wipe = image::open(path)?.to_rgba8();
@@ -431,7 +672,234 @@ mod tests {
                 assert_eq!(pixel, &result[(if i < cut { i } else { 8 + i }, j)]);
             }
         }
+        let transparent = frame(RgbaImage::new(8, 4));
+        let path = dir.path().join("transparent.png");
+        capture(Some(0.5), transparent).save(&path)?;
+        let wipe = image::open(path)?.to_rgba8();
+        assert_eq!(wipe[(3, 0)].0, [17, 34, 51, 255]);
+        assert_eq!(wipe[(4, 0)].0, [41, 15, 7, 255]);
         Ok(())
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn comparison_keeps_paint_on_live_pixels_and_escape_keeps_edits(cx: &mut gpui::TestAppContext) {
+        use crate::{Studio, pack, preview, texture, tools::Tool};
+        use gpui::{Bounds, point, px, size};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("texture.ytd");
+        texture::dictionary_fixture(&path, false, *b"DXT1", 4, 96).unwrap();
+        let (studio, window) = cx.add_window_view(|window, cx| {
+            let s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s
+        });
+        studio.update(window, |s, cx| {
+            s.path = Some(dir.path().join("test.vcloth"));
+            s.p.items.push(pack::Item {
+                model: "jbib_001_u.ydd".into(),
+                textures: vec![path.display().to_string()],
+                ..Default::default()
+            });
+            s.panel_render_size = [120, 120];
+            s.renderer.cpu_only = true;
+            s.view = Some(preview::viewport_triangle().into());
+            s.draw();
+            s.tool(Tool::Pin).unwrap();
+            s.tools.view_panel = true;
+            s.tool(Tool::ShowPinned).unwrap();
+            assert!(s.tools.comparing && !s.tools.view_panel);
+            cx.notify();
+        });
+        window.simulate_keystrokes("escape");
+        studio.update(window, |s, cx| {
+            assert!(!s.tools.comparing && s.tools.pinned.is_some());
+            s.tools.editor = Some(texture::TextureEditor::open(&path).unwrap());
+            s.tools.painting = true;
+            s.tool(Tool::Wipe).unwrap();
+            let panel = Bounds::new(point(px(25.), px(50.)), size(px(400.), px(200.)));
+            *s.tools.bounds.lock().unwrap() = panel;
+            s.tools.wipe = Some(0.75);
+            s.paint(panel.center(), false, cx);
+            assert!(s.tools.editor.as_ref().unwrap().layers().is_empty());
+            s.tools.wipe = Some(0.25);
+            s.paint(panel.center(), false, cx);
+            assert_eq!(s.tools.editor.as_ref().unwrap().layers().len(), 1);
+        });
+        window.simulate_keystrokes("shift-right");
+        studio.update(window, |s, _| {
+            assert_eq!(s.tools.wipe, Some(0.30));
+            assert_eq!(s.camera[0], 0.);
+        });
+        window.simulate_keystrokes("shift-left");
+        studio.update(window, |s, _| assert_eq!(s.tools.wipe, Some(0.25)));
+        window.simulate_keystrokes("escape");
+        studio.update(window, |s, _| {
+            assert!(s.tools.wipe.is_none() && s.tools.painting);
+            assert_eq!(s.tools.editor.as_ref().unwrap().layers().len(), 1);
+        });
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn mesh_target_picks_live_pixels_and_escape_keeps_the_view(cx: &mut gpui::TestAppContext) {
+        use crate::{Studio, pack, preview};
+        let (studio, window) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.path = Some("mesh.vcloth".into());
+            s.p.items.push(pack::Item {
+                model: "jbib_001_u.ydd".into(),
+                ..Default::default()
+            });
+            s.renderer.cpu_only = true;
+            s.panel_render_size = [120, 120];
+            s.view = Some(preview::viewport_triangle().into());
+            s.draw();
+            s
+        });
+        window.simulate_keystrokes("m shift-right up");
+        studio.update(window, |s, _| {
+            let [x, y] = s.tools.mesh_cursor.unwrap();
+            assert!(x > 0.5 && y < 0.5);
+            assert_eq!(s.camera, [0., 0., 1.]);
+            s.tools.wipe = Some(0.75);
+        });
+        window.simulate_keystrokes("home enter");
+        studio.update(window, |s, _| {
+            assert!(s.message.contains("No mesh"), "{}", s.message);
+            s.tools.wipe = None;
+        });
+        window.simulate_keystrokes("enter");
+        studio.update(window, |s, _| {
+            assert!(
+                s.message.contains("triangle 1") && s.message.contains("UV"),
+                "{}",
+                s.message
+            );
+            assert_eq!(s.tools.page, 1);
+            s.expanded = true;
+        });
+        window.simulate_keystrokes("escape");
+        studio.update(window, |s, _| {
+            assert!(s.expanded && s.tools.mesh_cursor.is_none());
+            assert!(s.undo.is_empty());
+        });
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn tattoo_camera_keys_keep_artwork_in_place(cx: &mut gpui::TestAppContext) {
+        use crate::{Studio, placement::ZoneMesh};
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = dir.path().join("male_torso.obj");
+        std::fs::write(
+            &mesh,
+            "v -1 0 -1\nv 1 0 -1\nv 0 0 1\nvt 0 0\nvt 1 0\nvt 0.5 1\nf 1/1 2/2 3/3\n",
+        )
+        .unwrap();
+        let (studio, window) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.path = Some(dir.path().join("tattoo.vcloth"));
+            s.renderer.cpu_only = true;
+            s.tools.tattoo_open = true;
+            s.tools.tattoo.female = false;
+            s.tools.tattoo.position = [0.5, 0.5];
+            s.tools
+                .placement
+                .load_set(&[ZoneMesh {
+                    path: mesh.display().to_string(),
+                    zone: s.tools.tattoo.zone,
+                    female: false,
+                }])
+                .unwrap();
+            s
+        });
+        window.simulate_keystrokes("ctrl-shift-right ctrl-shift-up =");
+        studio.update(window, |s, _| {
+            assert_eq!(s.tools.tattoo.position, [0.5, 0.5]);
+            assert_eq!(s.tools.placement.camera, [0.02, 0.02, 1.2]);
+            s.tools.placement.flat = true;
+            s.tools.tattoo.scale = [0.5, 0.5];
+            s.tools.tattoo.rotation = 0.;
+        });
+        window.simulate_keystrokes("ctrl-shift-left - shift-left down ctrl-left ctrl-up q shift-e");
+        studio.update(window, |s, _| {
+            assert_eq!(s.tools.tattoo.scale, [0.49, 0.51]);
+            assert_eq!(s.tools.tattoo.rotation, 346.);
+            assert_eq!(s.tools.tattoo.position, [0.499, 0.51]);
+            assert_eq!(s.tools.placement.camera, [0.02, 0.02, 1.2]);
+        });
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn keyboard_brush_uses_live_pixels_and_camera_keys_keep_the_editor(cx: &mut gpui::TestAppContext) {
+        use crate::{Studio, pack, preview, texture, tools::Tool};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.ytd");
+        texture::dictionary_fixture(&path, false, *b"DXT1", 4, 96).unwrap();
+        let (studio, window) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.path = Some(dir.path().join("brush.vcloth"));
+            s.p.items.push(pack::Item {
+                model: "jbib_001_u.ydd".into(),
+                textures: vec![path.display().to_string()],
+                ..Default::default()
+            });
+            s.panel_render_size = [120, 120];
+            s.renderer.cpu_only = true;
+            s.view = Some(preview::viewport_triangle().into());
+            s.draw();
+            s.tools.editor = Some(texture::TextureEditor::open(&path).unwrap());
+            s
+        });
+        window.simulate_keystrokes("b right left");
+        studio.update(window, |s, _| {
+            assert!(s.tools.painting);
+            assert!((s.tools.brush_cursor.unwrap()[0] - 0.5).abs() < 0.001);
+            assert!(s.tools.editor.as_ref().unwrap().layers().is_empty());
+            assert_eq!(s.camera[0], 0.);
+            s.tool(Tool::Wipe).unwrap();
+            s.tools.wipe = Some(0.75);
+        });
+        window.simulate_keystrokes("space");
+        studio.update(window, |s, _| assert!(s.tools.editor.as_ref().unwrap().layers().is_empty()));
+        window.simulate_keystrokes("escape space shift-right");
+        studio.update(window, |s, _| assert_eq!(s.tools.editor.as_ref().unwrap().layers().len(), 2));
+        window.simulate_keystrokes("pageup f2 b l u e enter");
+        studio.update(window, |s, _| {
+            assert!(s.tools.rename.is_none());
+            assert_eq!(s.tools.editor.as_ref().unwrap().layers()[0].name, "blue");
+        });
+        window.simulate_keystrokes("ctrl-z");
+        window.simulate_keystrokes("ctrl-z ctrl-right ctrl-shift-down");
+        studio.update(window, |s, _| {
+            assert_eq!(s.tools.editor.as_ref().unwrap().layers().len(), 1);
+            assert_eq!(s.pan, [0.02, 0.]);
+            assert_eq!(s.camera[1], -0.02);
+            s.tools.end_texture_edit();
+            assert!(s.tools.brush_cursor.is_none());
+        });
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn tilt_commands_stop_at_the_drag_limits(cx: &mut gpui::TestAppContext) {
+        use crate::{Action, Studio, pack};
+        cx.update(|cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.path = Some("tilt.vcloth".into());
+            s.p.items.push(pack::Item::default());
+            for (action, limit) in [(Action::Up, 1.57), (Action::Down, -1.57)] {
+                for _ in 0..20 {
+                    s.run(action).unwrap();
+                }
+                assert_eq!(s.camera[1], limit);
+            }
+        });
     }
 
     #[cfg(feature = "ui-tests")]

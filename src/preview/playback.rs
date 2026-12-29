@@ -69,7 +69,9 @@ impl Binding {
         // Only exact matches can share pose matrices, including inverse bind transforms.
         let mut unique: Vec<&Rig> = Vec::new();
         let mut rigs = Vec::new();
-        let mut slots = BTreeMap::new();
+        // Bone indices are dense within a rig. Resolve each nonzero influence
+        // by direct lookup, preserving first-use order in the GPU palette.
+        let mut slots = Vec::new();
         let mut joints = Vec::new();
         let mut layers = Vec::new();
         for (layer, part) in scene.visible_layers().enumerate() {
@@ -83,6 +85,7 @@ impl Binding {
                         .position(|other| *other == rig)
                         .unwrap_or_else(|| {
                             unique.push(rig);
+                            slots.push(vec![u16::MAX; rig.bones.len()]);
                             rigs.push((layer, index));
                             rigs.len() - 1
                         })
@@ -98,15 +101,17 @@ impl Binding {
                     if weight == 0 {
                         continue;
                     }
-                    let key = (ids[skin.rig?], skin.bones[i] as usize);
-                    let index = slots.entry(key).or_insert_with(|| {
-                        joints.push(key);
-                        joints.len() - 1
-                    });
-                    if *index >= MAX_JOINTS {
-                        return None;
+                    let rig = ids[skin.rig?];
+                    let bone = skin.bones[i] as usize;
+                    let index = &mut slots[rig][bone];
+                    if *index == u16::MAX {
+                        if joints.len() >= MAX_JOINTS {
+                            return None;
+                        }
+                        *index = joints.len() as u16;
+                        joints.push((rig, bone));
                     }
-                    indices[i] = *index as u16;
+                    indices[i] = *index;
                 }
                 *out = Weight {
                     indices,
@@ -207,7 +212,7 @@ impl PlaybackCache {
                 rig.skin_matrices(&globals)
             })
             .collect();
-        let mut palette = Vec::with_capacity(binding.joints.len());
+        let mut palette = Vec::with_capacity(binding.joints.len() + binding.uv_targets.len());
         let mut positions = Vec::with_capacity(binding.joints.len());
         for &(rig, joint) in &binding.joints {
             let (m, n) = matrices[rig][joint];
@@ -271,6 +276,7 @@ impl PlaybackCache {
                 shadow: shadow.map(|out| (out, contacts)),
                 bounds: binding.static_bounds.as_ref(),
                 points: &points,
+                posed_framing: !points.is_empty(),
                 depth_bounds: depth,
                 bones: &lines,
             },

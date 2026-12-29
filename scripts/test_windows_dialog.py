@@ -4690,8 +4690,21 @@ try:
     assert all(f.read_bytes()==data for f,data in originals.items()),"Preview modified project or assets"
     print("Texture menu Escape cancelled, Preview rendered variation 2 and project closed unchanged.")
    elif "--ux-browser-keys" in sys.argv:
+    from itertools import groupby
     originals={f:f.read_bytes() for f in test_root.iterdir() if f.suffix in (".vcloth",".ydd",".ytd")}
     references={}
+    # The filters can wrap. Anchor to the category header, independently of
+    # the selected garment, so the assertion still detects a wrong row.
+    initial=capture(h)
+    headers=[]
+    for colour,run in groupby(range(170,350),lambda y:initial.getpixel((152,y))[:3]):
+     ys=list(run)
+     if colour==(35,35,35) and len(ys)==40:
+      headers.append(ys[0]+len(ys)//2)
+    assert len(headers)==1,("Missing or ambiguous category header",headers)
+    first_row=headers[0]
+    def row_y(index):
+     return first_row+54*index
     def changed(a,b):
      return sum(ImageChops.difference(a,b).convert("L").histogram()[10:])
     def expect_garment(label,index,row=None):
@@ -4705,7 +4718,7 @@ try:
       title=frame.crop((285,36,460,63))
       mesh=frame.crop((333,122,843,684))
       if row is not None:
-       r,_,b=frame.getpixel((220,227+54*row))[:3]
+       r,_,b=frame.getpixel((220,row_y(row)))[:3]
        if b-r<15:continue
       if index in references:
        expected_title,expected_mesh=references[index]
@@ -4727,24 +4740,24 @@ try:
     down,up=0x28,0x26
     # Category, folder, variant (1), shirt (0), second mesh (2).
     expect_garment("shirt",0,3)
-    tap(115,443)
+    tap(115,row_y(4))
     expect_garment("second",2,4)
-    tap(115,335)
+    tap(115,row_y(2))
     expect_garment("variant",1,2)
-    tap(55,281)
+    tap(55,row_y(1))
     step(down,"hidden-anchor",0,2)
     step(down,"skip-folder",2,3)
     step(up,"skip-folder-back",0,2)
-    tap(28,227)
+    tap(28,row_y(0))
     step(down,"all-folded",0)
     # Flat list, then visit 1 and 2. Recent must freeze [2,1,0] while
     # navigation records new visits. This order differs from project order.
     tap(108,51)
-    tap(115,281)
+    tap(115,row_y(1))
     expect_garment("visit-variant",1,1)
-    tap(115,335)
+    tap(115,row_y(2))
     expect_garment("visit-second",2,2)
-    tap(130,182)
+    tap(130,first_row-45)
     expect_garment("recent",2,0)
     step(down,"recent-middle",1,1)
     step(down,"recent-last",0,2)
@@ -7212,12 +7225,20 @@ try:
     print("Compared the autosave and refreshed backup history without saving",flush=True)
    else:
     artwork_command("Restore autosaved draft")
-   time.sleep(.9)
+   # Restoring a backup reloads the preview on a worker. F1 can be ignored
+   # until the editor takes the document back, so wait before sending text.
+   key(0x70)
+   await_command_palette("Save project",single=False)
    assert project_file.read_bytes()==b"corrupt current save"
-   artwork_command("Save project")
+   for ch in "SAVE PROJECT":
+    unmodified_input("palette text",True)
+    key(ord(ch))
+    time.sleep(.055)
+   key(0x0d)
    for _ in range(80):
     if project_file.read_bytes()!=b"corrupt current save":break
     time.sleep(.1)
+   else:raise AssertionError(("Explicit save did not replace the damaged manifest",windows()))
    assert len(json.loads(project_file.read_bytes())["items"])==1
    print("Recovered third backup past corrupt and missing assets, preserved original until explicit draft save")
    close_and_wait(p,h)
@@ -7929,23 +7950,48 @@ try:
    sys.exit(0)
   if "--image-links" in sys.argv:
    from PIL import Image
+   import struct,zlib
+   source=(test_root/"shirt.ytd").read_bytes()
+   dictionary=zlib.decompress(source[16:],-15)
+   def pointer(offset):return struct.unpack_from("<I",dictionary,offset)[0]&0xfffffff
+   width,height=struct.unpack_from("<HH",dictionary,pointer(pointer(48))+80)
+   title=f"Link image · New layers require {width}×{height} pixels"
    def tap(x,y):
     for m,k in [(512,0),(513,1),(514,0)]:
      post(h,m,k,x|(y<<16))
      time.sleep(.08)
     time.sleep(.6)
    def swatch():
-    return capture(h).crop((550,510,685,620)).resize((1,1)).convert("RGB").getpixel((0,0))
-   assert capture(h).size==(1260,820)
-   tap(1010,181)
-   tap(1020,403)
+    # Centre of the shirt with the default character visible.
+    return capture(h).crop((565,277,617,348)).resize((1,1)).convert("RGB").getpixel((0,0))
+   def await_swatch(expected):
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline:
+     actual=swatch()
+     if actual==expected:return
+     time.sleep(.1)
+    raise AssertionError((actual,expected))
+   assert capture(h).size==(1260,820),"Use 100% DPI for this mouse test"
+   tap(1025,50) # Textures
+   tap(965,345) # Edit / paint
+   # The metadata and format hint can shift the Link image row. Find the
+   # gap beside Export PNG and the full-width DDS button just underneath.
+   deadline=time.monotonic()+5
+   while time.monotonic()<deadline:
+    frame=capture(h).convert("RGB")
+    def button(x,y):return frame.getpixel((x,y))==(48,48,48)
+    link_y=next((y+10 for y in range(140,325) if button(908,y) and not button(982,y)
+                 and button(990,y) and not button(1070,y) and button(1150,y+38)),None)
+    if link_y is not None:break
+    time.sleep(.1)
+   else:raise AssertionError("Link image button did not appear in the texture editor")
    original=swatch()
    for ext,color,channel in [("jpg",(12,35,240),2),("dds",(20,240,30),1)]:
     path=test_root/("linked."+ext)
-    Image.new("RGB" if ext=="jpg" else "RGBA",(1024,1024),color).save(path)
+    Image.new("RGB" if ext=="jpg" else "RGBA",(width,height),color).save(path)
     before=path.read_bytes()
-    tap(1110,340)
-    filename(waitfor(lambda t,k:k=="#32770" and t.startswith("Link texture image")),path)
+    tap(1024,link_y)
+    filename(waitfor(lambda t,k:k=="#32770" and t==title),path)
     for _ in range(60):
      time.sleep(.2)
      rgb=swatch()
@@ -7955,12 +8001,19 @@ try:
      raise AssertionError((ext,original,rgb))
     assert path.read_bytes()==before
     print(ext,rgb)
-   tap(1050,292)
-   assert swatch()==original,(swatch(),original)
-   tap(1050,292)
-   assert swatch()==rgb
-   post(h,0x10,0)
-   print("Linked JPEG and DDS on a real YTD and compared original/edited pixels")
+   tap(948,link_y-38) # Show original
+   await_swatch(original)
+   tap(948,link_y-38) # Return to edits
+   await_swatch(rgb)
+   tap(1064,80)
+   plan_dialog("Discard texture layers?",False)
+   await_swatch(rgb)
+   tap(1064,80)
+   plan_dialog("Discard texture layers?",True)
+   await_swatch(original)
+   assert (test_root/"shirt.ytd").read_bytes()==source
+   close_and_wait(p,h)
+   print("Linked JPEG and DDS, compared original/edited pixels, cancelled then confirmed discard and preserved the YTD")
    sys.exit(0)
   require_gpu="--require-gpu" in sys.argv
   def check_renderer(screen,label):
@@ -8287,30 +8340,40 @@ try:
    close_and_wait(p,h)
    assert quick_model.read_bytes()==quick_source
    sys.exit(0)
+  previous=None
   for _ in range(40):
    time.sleep(.25)
    original=viewport()
+   # The initial 800 px square render is replaced after GPUI measures the panel.
+   settled=previous is not None and changed(previous,original)<500
+   previous=original
    # A decal dictionary can be almost entirely transparent.
-   if sum(original.convert("L").histogram()[70:])>(1000 if texture_only else original.width*original.height//20):break
+   if settled and sum(original.convert("L").histogram()[70:])>(1000 if texture_only else original.width*original.height//20):break
   else:
    capture(h).save("target/quick-failure.png")
-   raise AssertionError("No textured mesh in Quick Look")
-  def check_fit():
-   image=capture(h)
+   raise AssertionError("No stable textured preview in Quick Look")
+  def check_fit(image):
    width,height=image.size
-   area=image.crop((width//6,height//5,width-width//6,height*94//100))
-   box=area.convert("L").point(lambda x:255 if x>75 else 0).getbbox()
-   assert box and box[1]>1 and box[3]<area.height-1,(box,area.size)
-   assert abs(box[0]+box[2]-area.width)<area.width*.12,(box,area.size)
-   assert abs(box[1]+box[3]-area.height)<area.height*.17,(box,area.size)
+   # Follow the Studio backdrop at the panel edges. A fixed crop cuts off the hem.
+   def backdrop(x,y):return image.getpixel((x,y))[:3]==(24,24,24)
+   left=next(x for x in range(width//6) if backdrop(x,height//2))
+   right=next(x for x in range(width-1,width*5//6,-1) if backdrop(x,height//2))+1
+   top=next(y for y in range(height//2,-1,-1) if not backdrop(left,y))+1
+   bottom=next(y for y in range(height//2,height) if not backdrop(left,y))
+   area=image.crop((left,top,right,bottom))
+   box=area.convert("L").point(lambda x:255 if abs(x-24)>3 else 0).getbbox()
+   assert box and min(box[0],box[1],area.width-box[2],area.height-box[3])>1,(box,area.size)
+   assert abs(box[0]+box[2]-area.width)<20,(box,area.size)
+   assert abs(box[1]+box[3]-area.height)<20,(box,area.size)
+   fill=max((box[2]-box[0])/area.width,(box[3]-box[1])/area.height)
+   assert .87<fill<.96,(box,area.size,fill)
+   print("Quick Look fit",area.size,box,round(fill,3))
    return width,height
-  width,height=capture(h).size if texture_only else check_fit()
+  width,height=capture(h).size if texture_only else check_fit(capture(h))
   if "--resize-quick" in sys.argv:
    rect=w.RECT()
    assert u.GetWindowRect(h,c.byref(rect))
    outer=(rect.right-rect.left,rect.bottom-rect.top)
-   time.sleep(.6)
-   original=viewport()
    for label,dw,dh in [("wide",180,-65),("tall",-200,720),("restored",0,0)]:
     assert u.SetWindowPos(h,0,0,0,outer[0]+dw,outer[1]+dh,0x16)
     time.sleep(.9)
@@ -8321,14 +8384,7 @@ try:
      assert screen.size==(width,height)
      assert changed(original,viewport())<500
     elif not texture_only:
-     area=screen.crop((16,160,screen.width-16,screen.height-64))
-     box=area.convert("L").point(lambda v:255 if v>75 else 0).getbbox()
-     print(label,area.size,box)
-     assert box and min(box[0],box[1],area.width-box[2],area.height-box[3])>1
-     assert abs(box[0]+box[2]-area.width)<20
-     assert abs(box[1]+box[3]-area.height)<60
-     fill=max((box[2]-box[0])/area.width,(box[3]-box[1])/area.height)
-     assert .87<fill<.96,(label,fill)
+     check_fit(screen)
     else:
      assert sum(viewport().convert("L").histogram()[70:])>1000
   def wait_change(reference, predicate):
@@ -8374,7 +8430,7 @@ try:
    else:check_angle_fit(h,x,y,viewport)
   key(ord("R"))
   wait_change(original,lambda n:n<500)
-  if not texture_only:check_fit()
+  if not texture_only:check_fit(capture(h))
   if "--mesh-controls" in sys.argv:
    from PIL import ImageFilter
    key(ord("B"))
@@ -11404,6 +11460,28 @@ try:
   filename(waitfor(lambda t,k:k=="#32770" and t=="Choose makeup PNG, DDS or YTD"),makeup)
   after=makeup_frame("painted")
   assert sum(channel>30 for channel in ImageChops.difference(before,after).tobytes())>600
+  if "--makeup-close" in sys.argv:
+   from zipfile import ZipFile
+   def close_makeup(choice):
+    post(h,0x10,0)
+    prompt=waitfor(lambda t,k:k=="#32770" and t=="Save makeup changes?")
+    post(prompt,0x111,choice)
+   close_makeup(2) # Cancel close.
+   assert ImageChops.difference(after,makeup_frame("after-cancel")).getbbox() is None
+   close_makeup(6) # Cancel the native Save As dialog.
+   post(waitfor(lambda t,k:k=="#32770" and t=="Save makeup stack"),0x111,2)
+   assert ImageChops.difference(after,makeup_frame("after-cancel-save")).getbbox() is None
+   close_makeup(6)
+   stack=split_project.parent/"close-makeup.vmakeup"
+   filename(waitfor(lambda t,k:k=="#32770" and t=="Save makeup stack"),stack)
+   assert p.wait(timeout=12)==0
+   with ZipFile(stack) as z:
+    assert json.loads(z.read("stack.json"))["layers"][0]["name"]==makeup.name
+    with z.open("layers/0.png") as layer,Image.open(layer) as pixels:
+     assert pixels.convert("RGBA").getpixel((0,0))==(255,0,220,210)
+   assert split_project.read_bytes()==original
+   print("Cancelled makeup close and save preserved preview pixels, then saved the stack on close without changing the clothing project")
+   sys.exit(0)
   pngs=split_project.parent/"pngs"
   pngs.mkdir()
   output=split_project.parent/"overlays"
@@ -12449,7 +12527,7 @@ try:
     key(0x70)
     time.sleep(.3)
     type_and_accept("EXPORT SOURCE TEXTURES AS DDS")
-    d=waitfor(lambda t,k:k=="#32770" and t=="Choose a new folder for source textures")
+    d=waitfor(lambda t,k:k=="#32770" and t.startswith("Choose a new folder for DDS images · "))
     originals=path.parent/"source-dds"
     submit(d,originals,"textures_dds")
     for _ in range(300):

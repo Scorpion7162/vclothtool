@@ -85,7 +85,7 @@ impl Axis {
 struct Mesh {
     resource: Resource,
     header: [u8; 16],
-    points: BTreeMap<usize, (usize, [f32; 2])>,
+    points: Vec<(usize, usize, [f32; 2])>,
 }
 impl Mesh {
     fn read(path: &Path, mut used: Option<&mut Coverage>) -> Result<Self> {
@@ -98,7 +98,8 @@ impl Mesh {
         let resource = Resource::open(path)?;
         let b = resource.buffers();
         let word = |at| -> Result<usize> { Ok(u32::from_le_bytes(b.read(at)?) as usize) };
-        let mut points = BTreeMap::new();
+        let mut points = Vec::new();
+        let mut has_triangles = false;
         let mut total = 0;
         let mut spans = BTreeMap::new();
         let mut indices_end = BTreeMap::new();
@@ -176,12 +177,13 @@ impl Mesh {
                             _ => anyhow::bail!("Unsupported UV format"),
                         };
                         ensure!(offset + 2 * width <= stride, "Short vertex stride");
-                        if let Some(old) = spans.insert(base, (end, stride, offset, width)) {
-                            ensure!(
-                                old == (end, stride, offset, width),
-                                "Inconsistent shared vertex layouts"
-                            );
-                        }
+                        // Only the write pass needs unique vertices. Index directly by
+                        // the stream-local vertex ID, even when multiple LODs share it.
+                        let layout = (end, stride, offset, width);
+                        let (old, seen) = spans.entry(base).or_insert_with(|| {
+                            (layout, used.is_none().then(|| vec![false; count]))
+                        });
+                        ensure!(*old == layout, "Inconsistent shared vertex layouts");
                         let faces = b.ptr(ib + 0x10)?;
                         let face_end = faces + indices * 2;
                         ensure!(
@@ -192,6 +194,7 @@ impl Mesh {
                             .entry(faces)
                             .and_modify(|end: &mut usize| *end = (*end).max(face_end))
                             .or_insert(face_end);
+                        has_triangles |= indices != 0;
                         for tri in (0..indices).step_by(3) {
                             if tri.is_multiple_of(12288) {
                                 crate::progress::checkpoint()?;
@@ -200,6 +203,11 @@ impl Mesh {
                             for corner in 0..3 {
                                 let index = b.short(faces + (tri + corner) * 2)?;
                                 ensure!(index < count, "Invalid triangle index");
+                                if let Some(seen) = seen.as_mut()
+                                    && std::mem::replace(&mut seen[index], true)
+                                {
+                                    continue;
+                                }
                                 let at = base + index * stride + offset;
                                 let mut uv = [0.; 2];
                                 for (axis, v) in uv.iter_mut().enumerate() {
@@ -213,11 +221,15 @@ impl Mesh {
                                         (0.0..=1.0).contains(v),
                                         "Tiled or nonfinite UVs cannot be packed safely"
                                     );
-                                    let cell = ((*v * GRID as f32) as usize).min(GRID - 1);
-                                    ranges[axis][0] = ranges[axis][0].min(cell);
-                                    ranges[axis][1] = ranges[axis][1].max(cell);
+                                    if used.is_some() {
+                                        let cell = ((*v * GRID as f32) as usize).min(GRID - 1);
+                                        ranges[axis][0] = ranges[axis][0].min(cell);
+                                        ranges[axis][1] = ranges[axis][1].max(cell);
+                                    }
                                 }
-                                points.insert(at, (width, uv));
+                                if used.is_none() {
+                                    points.push((at, width, uv));
+                                }
                             }
                             if let Some(grid) = used.as_deref_mut() {
                                 grid.mark(ranges);
@@ -230,7 +242,7 @@ impl Mesh {
         let mut previous = 0;
         let mut indices = indices_end.into_iter().peekable();
         let mut last_face_end = 0;
-        for (start, (end, ..)) in spans {
+        for (start, ((end, ..), _)) in spans {
             ensure!(start >= previous, "Overlapping vertex streams");
             while indices.peek().is_some_and(|(faces, _)| *faces < end) {
                 let (_, face_end) = indices.next().unwrap();
@@ -242,7 +254,7 @@ impl Mesh {
             );
             previous = end;
         }
-        ensure!(!points.is_empty(), "No UV triangles");
+        ensure!(has_triangles, "No UV triangles");
         Ok(Self {
             resource,
             header,
@@ -250,7 +262,7 @@ impl Mesh {
         })
     }
     fn write(mut self, packing: &Packing, path: &Path) -> Result<()> {
-        for (at, (width, uv)) in self.points {
+        for (at, width, uv) in self.points {
             let packed = match packing {
                 Packing::Bands(axes) => [axes[0].project(uv[0]), axes[1].project(uv[1])],
                 Packing::Islands(layout) => layout.project(uv),
@@ -357,16 +369,17 @@ fn repack_with(
         );
         let copy = scratch.path().join(format!("source-{i}.ydd"));
         fs::copy(path, &copy)?;
+        let mut stats = BTreeMap::new();
         for lod in Preview::lod_stats(&copy)? {
+            let preview = Preview::load_at(&copy, None, Some(lod.level), 0)?;
             ensure!(
-                Preview::load_at(&copy, None, Some(lod.level), 0)?
-                    .uv_materials()
-                    .is_empty(),
+                preview.uv_materials().is_empty(),
                 "Animated UVs are unsupported"
             );
+            stats.insert(lod.level, preview.mesh_stats());
         }
         Mesh::read(&copy, Some(&mut used))?;
-        assets.push(copy);
+        assets.push((copy, stats));
         *model = destination
             .join(format!("model-{i}.ydd"))
             .to_str()
@@ -375,14 +388,14 @@ fn repack_with(
     }
     let packing = used.layout()?;
     let mut maps = 0;
-    for (i, path) in assets.iter().enumerate() {
+    for (i, (path, stats)) in assets.iter().enumerate() {
         let mesh = Mesh::read(path, None)?;
         let packed = scratch.path().join(format!("packed-{i}.ydd"));
         mesh.write(&packing, &packed)?;
         let out = stage.path().join(format!("model-{i}.ydd"));
         maps += remap(&packed, &out, &packing, optimization)?;
         for level in Preview::lod_stats(&out)? {
-            let before = Preview::load_at(path, None, Some(level.level), 0)?.mesh_stats();
+            let before = stats.get(&level.level).context("Unexpected packed LOD")?;
             let after = Preview::load_at(&out, None, Some(level.level), 0)?.mesh_stats();
             ensure!(
                 after.triangles > 0

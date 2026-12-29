@@ -126,8 +126,8 @@ def source_gap(pkg, locked):
     if key not in locked:
         return "No registry archive", "—"
     archive = folder.parents[2] / "cache" / folder.parent.name / (folder.name + ".crate")
-    digest = sha256(archive.read_bytes()).hexdigest()
-    require(digest == locked[key], f"Archive differs from Cargo.lock: {archive.name}")
+    checksum = digest(archive)
+    require(checksum == locked[key], f"Archive differs from Cargo.lock: {archive.name}")
     with tarfile.open(archive) as source:
         names = set(source.getnames())
         vcs = folder.name + "/.cargo_vcs_info.json"
@@ -136,10 +136,10 @@ def source_gap(pkg, locked):
         manifest = tomllib.loads(source.extractfile(folder.name + "/Cargo.toml").read().decode())
         require(manifest["package"].get("license") == pkg["license"],
                 f"Archive licence declaration mismatch: {folder.name}")
-    return revision, digest
+    return revision, checksum
 
 
-def render(metadata, messages, exe, pdb, notices):
+def render(metadata, messages, exe, pdb, notices, *, exe_digest=None):
     release_assets.check_payload(exe)
     libraries = pdb_libraries(pdb, exe)
     built, records, other = classify(metadata, messages, libraries)
@@ -169,7 +169,7 @@ def render(metadata, messages, exe, pdb, notices):
         rows.append(f"| {name} | {kind} | {evidence} | {refs} | {names} |")
     lines = [
         "# Windows release dependency evidence", "",
-        f"Executable SHA-256 `{sha256(exe).hexdigest()}`", "",
+        f"Executable SHA-256 `{exe_digest or sha256(exe).hexdigest()}`", "",
         f"Notice SHA-256 `{sha256(notices).hexdigest()}`", "",
         f"Cargo emitted artefacts for {len(built)} of {len(packages)} dependencies. "
         f"The matching Windows PDB names Rust archives from {len(records)} packages.", "",
@@ -272,15 +272,22 @@ def main():
     notices = inventory.generate(metadata)
     for file in (inventory.OUTPUT, root / "assets" / inventory.OUTPUT.name):
         require(file.read_bytes() == notices, f"Stale notices in {file}")
-    messages = [json.loads(line) for line in args.messages.read_bytes().splitlines()]
+    with args.messages.open("rb") as stream:
+        messages = [json.loads(line) for line in stream]
     exe = (root / "dist/vClothTool.exe").read_bytes()
     require(notices in exe, "Packaged inventory differs from source")
     version = next(p["version"] for p in metadata["packages"] if p["id"] == metadata["resolve"]["root"])
     name = f"vclothtool-v{version}-windows-x64.exe"
-    require((inventory.OUTPUT.parent / name).read_bytes() == exe, "Wrong release version")
+    # Keep byte-for-byte verification without holding a second full executable.
+    with (inventory.OUTPUT.parent / name).open("rb") as stream:
+        chunk = 1024 * 1024
+        for offset in range(0, len(exe), chunk):
+            require(stream.read(chunk) == exe[offset:offset + chunk], "Wrong release version")
+        require(not stream.read(1), "Wrong release version")
     checks = (inventory.OUTPUT.parent / "SHA256SUMS.txt").read_text().splitlines()
-    require(f"{sha256(exe).hexdigest()}  {name}" in checks, "Release checksum mismatch")
-    body = render(metadata, messages, exe, args.pdb.read_bytes(), notices)
+    exe_digest = sha256(exe).hexdigest()
+    require(f"{exe_digest}  {name}" in checks, "Release checksum mismatch")
+    body = render(metadata, messages, exe, args.pdb.read_bytes(), notices, exe_digest=exe_digest)
     sync_downloads(inventory.OUTPUT.parent, name, checks, check=args.check)
     output = root / "docs/release-dependencies.md"
     if args.check:

@@ -1,7 +1,24 @@
 use crate::pack::{EquipEffect, EquipEffects, Item};
 use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(super) struct Edit {
+    variations: Option<BTreeSet<usize>>,
+    tags: Vec<String>,
+    effects: Option<EquipEffects>,
+}
+
+impl Edit {
+    pub(super) fn commit(self, item: &mut Item) {
+        item.tags.extend(self.tags);
+        if let Some(effects) = self.effects {
+            item.equip_blink = true;
+            item.equip_effects = (effects != EquipEffects::default()).then(|| Box::new(effects));
+        }
+    }
+}
 
 fn field<'a>(node: Node<'a, '_>, key: &str) -> Result<&'a str> {
     let child = node
@@ -49,10 +66,8 @@ pub(super) fn apply(
     warnings: &mut Vec<String>,
 ) -> Result<usize> {
     let (edits, count) = prepare(doc, items, &super::Drawables::new(items), warnings)?;
-    for (i, item) in edits {
-        items[i].tags = item.tags;
-        items[i].equip_blink = item.equip_blink;
-        items[i].equip_effects = item.equip_effects;
+    for (i, edit) in edits {
+        edit.commit(&mut items[i]);
     }
     Ok(count)
 }
@@ -61,7 +76,7 @@ pub(super) fn prepare(
     items: &[Item],
     lookup: &super::Drawables,
     warnings: &mut Vec<String>,
-) -> Result<(BTreeMap<usize, Item>, usize)> {
+) -> Result<(BTreeMap<usize, Edit>, usize)> {
     ensure!(
         doc.root_element()
             .has_tag_name("FirstPersonAssetDataManager"),
@@ -130,15 +145,17 @@ pub(super) fn prepare(
                     continue;
                 }
             };
-            let item = changed.entry(pos).or_insert_with(|| items[pos].clone());
+            let item = &items[pos];
+            let edit = changed.entry(pos).or_insert_with(Edit::default);
             if !animations.is_empty() {
                 match read_effects(&animations) {
-                    Ok(effects)=>{
-                        item.equip_blink=true;
-                        item.equip_effects=(effects!=EquipEffects::default()).then(||Box::new(effects));
-                        count+=1;
+                    Ok(effects) => {
+                        edit.effects = Some(effects);
+                        count += 1;
                     }
-                    Err(error)=> warnings.push(format!("Skipped invalid equip animations for {ped}/{collection}/{slot}/{index}. {error}"))
+                    Err(error) => warnings.push(format!(
+                        "Skipped invalid equip animations for {ped}/{collection}/{slot}/{index}. {error}"
+                    )),
                 }
             }
             for modifier in modifiers {
@@ -149,13 +166,19 @@ pub(super) fn prepare(
                     ));
                     continue;
                 }
+                let variations = match &mut edit.variations {
+                    Some(ids) => ids,
+                    None => edit
+                        .variations
+                        .insert(item.first_person_timecycles()?.into_keys().collect()),
+                };
                 ensure!(
-                    item.first_person_timecycle(id)?.is_none(),
+                    variations.insert(id),
                     "Duplicate first-person timecycle for {collection}/{slot}/{index} texture {id}"
                 );
                 let name = field(modifier, "timeCycleMod")?;
                 let intensity = field(modifier, "intensity")?.parse::<f32>()?;
-                item.set_first_person_timecycle(id, Some((name, intensity)))?;
+                edit.tags.push(item.timecycle_tag(id, name, intensity)?);
                 count += 1;
             }
         }
@@ -261,6 +284,23 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn duplicate_across_objects_rejects_all_staged_changes() -> Result<()> {
+        let mut items = [fixture("p_head")];
+        let source = xml("p_head")?;
+        let (_, body) = source.split_once("<objects>").unwrap();
+        let (object, _) = body.split_once("</objects>").unwrap();
+        let doubled = source.replace("</objects>", &format!("{object}</objects>"));
+        let error = apply(&Document::parse(&doubled)?, &mut items, &mut Vec::new()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Duplicate first-person timecycle")
+        );
+        assert_eq!(items[0].tags, ["kept"]);
+        Ok(())
+    }
+
     #[test]
     fn warns_on_external_and_rejects_bad_intensity_atomically() -> Result<()> {
         let mut items = [fixture("p_head")];

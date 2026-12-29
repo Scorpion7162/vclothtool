@@ -15,6 +15,18 @@ pub struct ZoneMesh {
     pub path: String,
 }
 
+pub(crate) fn merge_set(mut custom: Vec<ZoneMesh>, defaults: &[ZoneMesh]) -> Vec<ZoneMesh> {
+    for file in defaults {
+        if !custom
+            .iter()
+            .any(|m| m.female == file.female && m.zone == file.zone)
+        {
+            custom.push(file.clone());
+        }
+    }
+    custom
+}
+
 pub fn read_set(root: &Path) -> Result<Vec<ZoneMesh>> {
     let mut out = vec![];
     for female in [false, true] {
@@ -117,13 +129,7 @@ impl Placement {
         custom: &[ZoneMesh],
         defaults: Vec<ZoneMesh>,
     ) -> Result<()> {
-        let mut files = custom.to_vec();
-        files.extend(defaults.into_iter().filter(|default| {
-            !custom
-                .iter()
-                .any(|file| file.female == default.female && file.zone == default.zone)
-        }));
-        self.load_set(&files)
+        self.load_set(&merge_set(custom.to_vec(), &defaults))
     }
 
     pub fn load_set(&mut self, files: &[ZoneMesh]) -> Result<()> {
@@ -246,6 +252,29 @@ impl Placement {
         }
     }
 
+    pub(crate) fn save_preview(&mut self, spec: &TattooSpec, path: &Path) -> Result<()> {
+        if self.flat {
+            zone_texture(
+                self.artwork.as_ref().map(|a| a.1.as_ref()),
+                spec,
+                self.grid,
+                512,
+            )
+            .save(path)?;
+            return Ok(());
+        }
+        self.draw(spec);
+        let Some(mut draw) = self.request(spec) else {
+            anyhow::bail!("No mesh for this body");
+        };
+        draw.paint_mesh().save_viewport_png(
+            path,
+            crate::preview::ViewportCamera::new(self.camera, [0.; 2]),
+            [512, 512],
+            false,
+        )
+    }
+
     fn request(&mut self, spec: &TattooSpec) -> Option<Draw> {
         if !self.redraw || !self.is_3d() || self.pending.strong_count() != 0 {
             return None;
@@ -303,21 +332,29 @@ struct Draw {
 }
 
 impl Draw {
-    fn render(self, renderer: &mut crate::DesktopRenderer) -> (Arc<()>, Preview, Arc<RenderImage>) {
-        let mut mesh = self.mesh.unwrap_or_else(|| (*self.base).clone());
-        if let Some((paint_layers, art, spec, grid)) = self.paint {
-            let mut map = Some(zone_texture(art.as_deref(), &spec, grid, 512));
+    fn paint_mesh(&mut self) -> Preview {
+        let mut mesh = self.mesh.take().unwrap_or_else(|| (*self.base).clone());
+        if let Some((paint_layers, art, spec, grid)) = self.paint.take() {
             for (idx, selected) in paint_layers.into_iter().enumerate() {
                 mesh.set_zone_texture(
                     idx,
                     if selected {
-                        map.take().unwrap()
+                        // A partial mesh set may have no layer for this zone.
+                        zone_texture(art.as_deref(), &spec, grid, 512)
                     } else {
                         RgbaImage::from_pixel(1, 1, Rgba([183, 158, 143, 255]))
                     },
                 );
             }
         }
+        mesh
+    }
+
+    fn render(
+        mut self,
+        renderer: &mut crate::DesktopRenderer,
+    ) -> (Arc<()>, Preview, Arc<RenderImage>) {
+        let mesh = self.paint_mesh();
         let camera = crate::preview::ViewportCamera::new(self.camera, [0.; 2]);
         let pixels = renderer.render(&mesh, camera, [512, 512]);
         (
@@ -400,7 +437,14 @@ fn zone_texture(art: Option<&RgbaImage>, spec: &TattooSpec, grid: bool, size: u3
                 ((u * art.width() as f32) as u32).min(art.width() - 1),
                 ((v * art.height() as f32) as u32).min(art.height() - 1),
             );
+            if src[3] == 0 {
+                continue;
+            }
             let dest = map.get_pixel_mut(x, y);
+            if src[3] == 255 {
+                *dest = *src;
+                continue;
+            }
             let alpha = u32::from(src[3]);
             for c in 0..3 {
                 dest[c] = ((u32::from(src[c]) * alpha + u32::from(dest[c]) * (255 - alpha) + 127)

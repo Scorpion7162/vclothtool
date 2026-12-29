@@ -52,6 +52,8 @@ pub struct WindowsWindowState {
     pub callbacks: Callbacks,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub pending_surrogate: Cell<Option<u16>>,
+    pub(super) ime_field: Cell<Option<(u64, POINT)>>,
+    pub(super) composing_field: Cell<Option<u64>>,
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
@@ -73,6 +75,7 @@ pub struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
+    pub(super) accessibility: std::cell::OnceCell<super::accessibility::Accessibility>,
     drop_target_helper: IDropTargetHelper,
     pub(crate) state: WindowsWindowState,
     system_settings: WindowsSystemSettings,
@@ -143,6 +146,8 @@ impl WindowsWindowState {
             callbacks,
             input_handler: Cell::new(input_handler),
             pending_surrogate: Cell::new(pending_surrogate),
+            ime_field: Cell::new(None),
+            composing_field: Cell::new(None),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
@@ -233,6 +238,7 @@ impl WindowsWindowInner {
 
         Ok(Rc::new(Self {
             hwnd,
+            accessibility: Default::default(),
             drop_target_helper: context.drop_target_helper.clone(),
             state,
             handle: context.handle,
@@ -929,6 +935,38 @@ impl PlatformWindow for WindowsWindow {
 
     fn get_raw_handle(&self) -> HWND {
         self.0.hwnd
+    }
+
+    fn set_accessible_controls(&self, controls: Vec<crate::AccessibleControl>, scale: f32) {
+        if let Some(accessibility) = self.0.accessibility.get() {
+            let editor = controls.iter().find(|c| c.typing && !c.disabled);
+            self.state.ime_field.set(editor.map(|c| {
+                let (x, bottom) = c.selection.and_then(|(_, caret)| {
+                    let (index, &(_, x)) = c.text_positions.iter().enumerate()
+                        .min_by_key(|(i, p)| {
+                            let tie = if c.caret_at_row_end { *i } else { usize::MAX - i };
+                            (p.0.abs_diff(caret), tie)
+                        })?;
+                    let row = c.text_rows.iter().find(|r| r.positions.contains(&index));
+                    Some((x, row.map_or(c.bounds.bottom(), |r| r.bounds.bottom())))
+                }).unwrap_or((c.bounds.origin.x, c.bounds.bottom()));
+                (
+                    c.id,
+                    POINT {
+                        x: (f32::from(x) * scale).round() as i32,
+                        y: (f32::from(bottom) * scale) as i32,
+                    },
+                )
+            }));
+            accessibility.set_controls(controls, scale);
+        }
+    }
+
+    fn set_accessible_status(&self, text: String, help: &'static str) {
+        self.0
+            .accessibility
+            .get_or_init(|| super::accessibility::Accessibility::new(self.0.hwnd, help))
+            .queue_status(text);
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

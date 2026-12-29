@@ -89,7 +89,6 @@ fn design(
         .as_ref()
         .with_context(|| format!("Ambiguous {dict}"))?;
     let texture = field(row, "txtHash")?;
-    let entry = crate::tattoo::texture_entry(&TextureEditor::entries(file)?, texture)?;
     let pair = |key| -> Result<[f32; 2]> {
         Ok([attr(row, key, "x")?.parse()?, attr(row, key, "y")?.parse()?])
     };
@@ -140,10 +139,10 @@ fn design(
         update_group: price.and_then(|p| p.group.clone()),
         ..Default::default()
     };
+    let (entry, image) =
+        TextureEditor::select_image(file, |names| crate::tattoo::texture_entry(names, texture))?;
     let path = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
-    TextureEditor::open_entry(file, entry)?
-        .original()
-        .save(&path)?;
+    image.save(&path)?;
     let d = Design {
         spec,
         png: path.to_str().context("Invalid artwork path")?.into(),
@@ -159,6 +158,7 @@ pub(super) fn overlays(
     files: &Dictionaries,
     prices: &Prices,
     target: &mut Artwork<'_>,
+    keys: &mut std::collections::HashSet<(String, String)>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let original = field(doc.root_element(), "nameHash").or_else(|_| {
@@ -183,17 +183,17 @@ pub(super) fn overlays(
             }
         }
         let name = field(row, "nameHash").unwrap_or("").to_ascii_lowercase();
-        let price = prices.get(&(collection.clone(), name.clone()));
-        if target.designs.iter().any(|d| {
-            d.spec.name.eq_ignore_ascii_case(&name)
-                && d.spec.collection_name().eq_ignore_ascii_case(&collection)
-        }) {
-            warnings.push(format!("Skipped duplicate tattoo {name}"));
+        let key = (collection.clone(), name);
+        if keys.contains(&key) {
+            warnings.push(format!("Skipped duplicate tattoo {}", key.1));
             continue;
         }
-        match design(row, files, target.dir, price, original) {
-            Ok(d) => target.designs.push(d),
-            Err(e) => warnings.push(format!("Skipped tattoo {name}: {e:#}")),
+        match design(row, files, target.dir, prices.get(&key), original) {
+            Ok(d) => {
+                keys.insert(key);
+                target.designs.push(d);
+            }
+            Err(e) => warnings.push(format!("Skipped tattoo {}: {e:#}", key.1)),
         }
     }
     Ok(())

@@ -6,6 +6,7 @@ struct Entry {
     title: String,
     detail: String,
     search: String,
+    female: Option<bool>,
 }
 impl Entry {
     fn new(index: usize, row: &serde_json::Value) -> Self {
@@ -58,17 +59,27 @@ impl Entry {
             title,
             detail,
             search,
+            female: match row["gender"].as_str() {
+                Some("female") => Some(true),
+                Some("male") => Some(false),
+                _ => None,
+            },
         }
     }
-    fn matches(&self, query: &str) -> bool {
-        query
-            .split_whitespace()
-            .all(|word| self.search.contains(word))
+    fn matches_word(&self, word: &str) -> bool {
+        // Match the library's gender filter. "male" is a substring of "female".
+        match word {
+            "male" | "female" => self.female == Some(word == "female"),
+            _ => self.search.contains(word),
+        }
     }
 }
 pub(crate) fn matches_row(row: &serde_json::Value, query: &str) -> bool {
-    query.is_empty()
-        || Entry::new(row["index"].as_u64().unwrap_or_default() as usize, row).matches(query)
+    if query.is_empty() {
+        return true;
+    }
+    let entry = Entry::new(row["index"].as_u64().unwrap_or_default() as usize, row);
+    query.split_whitespace().all(|word| entry.matches_word(word))
 }
 // The picker always binds rows to a reviewed save. MCP may also bind a
 // whole-project import to a revision without restricting its rows.
@@ -112,12 +123,65 @@ pub(super) struct Picker {
     entries: Vec<Entry>,
     visible: Vec<usize>,
     selected: BTreeSet<usize>,
-    query: String,
+    query: ui::TextInput,
     reviewing: bool,
     cursor: usize,
     reveal: bool,
 }
 impl Picker {
+    pub(super) fn accessibility(&self) -> String {
+        if self.unreadable {
+            return "Cannot preview this save. Left or Right switches versions. Escape cancels."
+                .into();
+        }
+        if self.show_settings {
+            let lines = self
+                .settings
+                .lines
+                .iter()
+                .skip(self.settings_row)
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>();
+            return format!(
+                "Source settings. {}. Page Up and Page Down to browse. Escape returns.",
+                lines.join(". ")
+            );
+        }
+        let mode = if self.reviewing {
+            "Review selection"
+        } else {
+            "Pick garments"
+        };
+        let Some(&i) = self.visible.get(self.cursor) else {
+            return format!(
+                "{mode}. No matches. {} selected. Ctrl+F clears the filter.",
+                self.selected.len()
+            );
+        };
+        let item = &self.entries[i];
+        let state = if self.selected.contains(&i) {
+            "Selected"
+        } else {
+            "Unselected"
+        };
+        let hint = if self.reviewing {
+            "Tab returns to search. Enter imports selected items"
+        } else if self.selected.is_empty() {
+            "Import disabled"
+        } else {
+            "Tab reviews selection. Enter imports selected items"
+        };
+        format!(
+            "{mode}. {} of {}. {}. {}. {state}. {} selected. Ctrl+Space toggles. {hint}.",
+            self.cursor + 1,
+            self.visible.len(),
+            item.title,
+            item.detail,
+            self.selected.len()
+        )
+    }
+
     pub(super) fn prepare_selected(
         &self,
         studio: &crate::Studio,
@@ -218,7 +282,7 @@ impl Picker {
             visible: (0..entries.len()).collect(),
             entries,
             selected: BTreeSet::new(),
-            query: String::new(),
+            query: ui::TextInput::new("").with_max_len(128),
             reviewing: false,
             cursor: 0,
             reveal: true,
@@ -230,17 +294,22 @@ impl Picker {
             self.filter();
         } else if !self.selected.is_empty() {
             self.reviewing = true;
-            self.visible = self.selected.iter().copied().collect();
+            self.visible.clear();
+            self.visible.extend(self.selected.iter().copied());
             self.cursor = 0;
             self.reveal = true;
         }
     }
     fn clear_visible(&mut self) {
-        for index in &self.visible {
-            self.selected.remove(index);
-        }
-        if self.reviewing {
-            self.review();
+        if self.reviewing || self.visible.len() == self.entries.len() {
+            self.selected.clear();
+            if self.reviewing {
+                self.review();
+            }
+        } else {
+            for index in &self.visible {
+                self.selected.remove(index);
+            }
         }
     }
     fn toggle(&mut self, row: usize) {
@@ -261,13 +330,20 @@ impl Picker {
         }
     }
     fn filter(&mut self) {
-        let query = self.query.to_lowercase();
-        self.visible = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| row.matches(&query).then_some(i))
-            .collect();
+        let query = self.query.text.to_lowercase();
+        let words = query.split_whitespace().collect::<Vec<_>>();
+        self.visible.clear();
+        if words.is_empty() {
+            self.visible.extend(0..self.entries.len());
+        } else {
+            self.visible
+                .extend(self.entries.iter().enumerate().filter_map(|(i, row)| {
+                    words
+                        .iter()
+                        .all(|&word| row.matches_word(word))
+                        .then_some(i)
+                }));
+        }
         self.cursor = 0;
         self.reveal = true;
     }
@@ -275,12 +351,20 @@ impl Picker {
 fn accepts_picker_key(event: &KeyDownEvent) -> bool {
     let key = &event.keystroke;
     if key.modifiers == gpui::Modifiers::control() {
-        return !event.is_held && matches!(key.key.as_str(), "space" | "a" | "d");
+        return !event.is_held
+            && matches!(
+                key.key.as_str(),
+                "space" | "a" | "d" | "f" | "v" | "backspace"
+            );
     }
     // Removing a reviewed row moves its successor under the cursor.
     // A repeat must never act on that new row or change modes again.
     review_key(event, true).is_some()
-        && !(event.is_held && matches!(key.key.as_str(), "space" | "tab" | "insert"))
+        && !(event.is_held
+            && matches!(
+                key.key.as_str(),
+                "space" | "tab" | "insert" | "left" | "right"
+            ))
 }
 
 impl Studio {
@@ -341,7 +425,10 @@ impl Studio {
         }
         let p = self.durty_picker.as_mut().unwrap();
         let key = &e.keystroke;
-        if matches!(key.key.as_str(), "left" | "right") && p.selected.is_empty() {
+        if matches!(key.key.as_str(), "left" | "right")
+            && p.selected.is_empty()
+            && p.query.text.is_empty()
+        {
             if let Some(i) = p.versions.iter().position(|path| path == &p.source) {
                 let next = if key.key == "left" {
                     i.checked_sub(1)
@@ -372,10 +459,10 @@ impl Studio {
             "escape" if p.show_settings => DurtySettings,
             "escape" => DurtyCancel,
             "f2" if !p.settings.lines.is_empty() => DurtySettings,
-            "insert" if self.path.is_some() && self.p.addon => DurtyMerge,
-            "enter" => DurtyImport,
+            "insert" if self.path.is_some() && self.p.addon && !p.selected.is_empty() => DurtyMerge,
+            "enter" if !p.selected.is_empty() => DurtyImport,
             "tab" => DurtyReview,
-            "space" if p.reviewing || p.query.is_empty() || key.modifiers.control => {
+            "space" if p.reviewing || p.query.text.is_empty() || key.modifiers.control => {
                 DurtyRow(p.cursor)
             }
             "d" if key.modifiers.control => DurtyClearVisible,
@@ -389,22 +476,24 @@ impl Studio {
                     "pageup" => p.cursor = p.cursor.saturating_sub(10),
                     "pagedown" => p.cursor = (p.cursor + 10).min(end),
                     _ if p.reviewing => return,
-                    "space" if p.query.len() < 128 => {
-                        p.query.push(' ');
+                    "f" if key.modifiers.control => {
+                        p.query.clear();
                         p.filter();
                     }
-                    "backspace" => {
-                        p.query.pop();
-                        p.filter();
-                    }
-                    _ if !key.modifiers.control && !key.modifiers.alt => {
-                        let text = key.key_char.as_deref().unwrap_or(k);
-                        if text.chars().count() == 1 && p.query.len() < 128 {
-                            p.query.push_str(text);
-                            p.filter();
+                    _ => {
+                        let previous = p.query.text.clone();
+                        if p.query.handle_key(
+                            e,
+                            || cx.read_from_clipboard().and_then(|item| item.text()),
+                            |_| {},
+                        ) {
+                            if previous != p.query.text {
+                                p.filter();
+                            }
+                        } else {
+                            return;
                         }
                     }
-                    _ => return,
                 }
                 p.reveal = true;
                 cx.notify();
@@ -431,6 +520,7 @@ impl Studio {
             scroll.scroll_to_item(p.cursor, ScrollStrategy::Center);
         }
         let panel = col()
+            .accessible_scope()
             .p_6()
             .gap_3()
             .flex_1()
@@ -445,7 +535,7 @@ impl Studio {
                             DurtySettings,
                             p.show_settings,
                             cx,
-                        ))
+                        ).accessible_checked(p.show_settings))
                         .when(p.settings.disabled > 0, |r| {
                             r.child(
                                 div()
@@ -471,8 +561,17 @@ impl Studio {
                                         return Vec::new();
                                     };
                                     range
-                                        .filter_map(|i| p.settings.lines.get(i))
-                                        .map(|line| div().h_6().child(line.clone()))
+                                        .filter_map(|i| {
+                                            let line = p.settings.lines.get(i)?;
+                                            Some(
+                                                div()
+                                                    .id(("durty-setting", i))
+                                                    .accessible_name(line.clone())
+                                                    .accessible_focused(i == p.settings_row)
+                                                    .h_6()
+                                                    .child(line.clone()),
+                                            )
+                                        })
                                         .collect()
                                 }),
                             )
@@ -497,10 +596,13 @@ impl Studio {
                                 .to_string_lossy()
                                 .into_owned(),
                         ))
-                        .when(i > 0, |r| {
+                        .when(!p.selected.is_empty() && p.versions.len() > 1, |r| {
+                            r.child(note("Clear all selections to switch saves."))
+                        })
+                        .when(p.selected.is_empty() && i > 0, |r| {
                             r.child(Self::button("Newer save", DurtyVersion(i - 1), false, cx))
                         })
-                        .when(i + 1 < p.versions.len(), |r| {
+                        .when(p.selected.is_empty() && i + 1 < p.versions.len(), |r| {
                             r.child(Self::button("Older save", DurtyVersion(i + 1), false, cx))
                         }),
                 )
@@ -516,21 +618,67 @@ impl Studio {
             .child(
                 row()
                     .gap_2()
-                    .child(div().flex_1().overflow_hidden().child(if p.reviewing {
-                        "Selected garments".to_string()
-                    } else if p.query.is_empty() {
-                        "Search name, category, tag or creator".to_string()
-                    } else {
-                        format!("Search · {}", p.query)
-                    }))
+                    .when(p.reviewing, |r| {
+                        r.child(div().flex_1().child("Selected garments and artwork"))
+                    })
+                    .when(!p.reviewing, |r| {
+                        r.child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .px_2()
+                                .py_1()
+                                .bg(rgb(ui::BG_INPUT))
+                                .border_1()
+                                .border_color(rgb(ui::FOCUS_RING))
+                                .accessible_name("Filter garments and artwork")
+                                .accessible_value(p.query.text.clone())
+                                .accessible_typing(!p.show_settings)
+                                .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                                    if let Some(p) = &mut s.durty_picker && !p.reviewing {
+                                        p.query.clear();
+                                        p.query.insert_str(text);
+                                        p.filter();
+                                        cx.notify();
+                                    }
+                                }))
+                                .accessible_focused(p.visible.is_empty() && !p.show_settings)
+                                .child(p.query.render(
+                                    "Type a name, category, texture, gender, tag or creator",
+                                    true, cx, |s| Some(&mut s.durty_picker.as_mut()?.query),
+                                )),
+                        )
+                        .when(!p.query.text.is_empty(), |r| {
+                            r.child(
+                                ui::styled_button(
+                                    "durty-clear-search",
+                                    "Clear search   Ctrl+F",
+                                    ui::BtnStyle::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        if let Some(p) = &mut s.durty_picker {
+                                            p.query.clear();
+                                            p.filter();
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            )
+                        })
+                    })
                     .child(note(format!(
                         "{} shown · {} selected",
                         p.visible.len(),
                         p.selected.len()
-                    )))
-                    .when(!p.reviewing, |r| {
+                    ))),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .when(!p.reviewing && !p.visible.is_empty(), |r| {
                         r.child(Self::button("Select visible", DurtyAll(true), false, cx))
-                            .when(!p.query.is_empty(), |r| {
+                            .when(!p.query.text.is_empty() && !p.selected.is_empty(), |r| {
                                 r.child(Self::button("Clear visible", DurtyClearVisible, false, cx))
                             })
                     })
@@ -546,7 +694,16 @@ impl Studio {
                             cx,
                         ))
                     })
-                    .child(Self::button("Clear all", DurtyAll(false), false, cx)),
+                    .when(!p.selected.is_empty(), |r| {
+                        r.child(Self::button("Clear all", DurtyAll(false), false, cx))
+                    })
+                    .when(p.visible.is_empty(), |r| {
+                        r.child(note(if p.entries.is_empty() {
+                            "No supported garments or artwork in this save."
+                        } else {
+                            "No matches. Clear the search or use fewer words."
+                        }))
+                    }),
             )
             .child(
                 uniform_list(
@@ -566,13 +723,16 @@ impl Studio {
                                         .id(("durty-row", i))
                                         .p_2()
                                         .gap_3()
-                                        .when(k == p.cursor, |r| r.bg(rgb(0x284660)))
+                                        .when(k == p.cursor, |r| r.bg(rgb(ui::ACCENT_SOFT)))
                                         .child(Self::button(
                                             if checked { "✓ Selected" } else { "Select" },
                                             DurtyRow(k),
                                             checked,
                                             cx,
-                                        ))
+                                        )
+                                        .accessible_name(format!("Select {}. {}", entry.title, entry.detail))
+                                        .accessible_checked(checked)
+                                        .accessible_focused(k == p.cursor && !p.show_settings))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -596,7 +756,7 @@ impl Studio {
                     .child(
                         note(if p.reviewing {
                             "Space Remove   Tab Back"
-                        } else if p.query.is_empty() {
+                        } else if p.query.text.is_empty() {
                             "Space Select   Ctrl+A All   Tab Review"
                         } else {
                             "Ctrl+Space Select   Ctrl+A Visible   Tab Review"
@@ -638,6 +798,8 @@ mod tests {
             "ctrl-space",
             "ctrl-a",
             "ctrl-d",
+            "ctrl-v",
+            "ctrl-f",
             "tab",
             "insert",
             "enter",
@@ -653,6 +815,16 @@ mod tests {
         for key in ["alt-left", "ctrl-enter", "shift-insert", "ctrl-alt-d"] {
             assert!(!accepts(key, false), "{key}");
         }
+    }
+
+    #[test]
+    fn picker_gender_words_do_not_match_the_wrong_rows() {
+        let female = serde_json::json!({"name": "Male coat", "gender": "female", "slot": "jbib"});
+        let male = serde_json::json!({"name": "Coat", "gender": "male", "slot": "jbib"});
+        assert!(!super::matches_row(&female, "male"));
+        assert!(!super::matches_row(&male, "female"));
+        assert!(super::matches_row(&male, "coat male"));
+        assert!(super::matches_row(&female, "female tops"));
     }
 
     #[test]
@@ -749,9 +921,13 @@ mod tests {
         std::fs::write(&source, serde_json::to_vec(&save)?)?;
         let mut picker = Picker::open(source)?;
         assert!(picker.settings.lines.is_empty());
-        picker.query = "summer ÉTÉ winter".into();
+        picker.query.set_text("male");
+        picker.filter();
+        assert!(picker.visible.is_empty());
+        picker.query.set_text("summer ÉTÉ winter");
         picker.filter();
         assert_eq!(picker.visible, [1]);
+        assert!(picker.accessibility().contains(&picker.entries[1].title));
         picker.selected.extend([0, 1]);
         picker.clear_visible();
         assert_eq!(picker.selected.iter().copied().collect::<Vec<_>>(), [0]);

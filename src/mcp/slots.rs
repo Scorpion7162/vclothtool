@@ -25,8 +25,37 @@ struct Slot {
     append: bool,
 }
 
+// Only index the groups being appended. The template and reservation share
+// gender, slot and collection, so each append advances exactly one maximum.
+pub(super) fn append_indices(items: &[pack::Item], templates: &[usize]) -> Result<Vec<u32>> {
+    if templates.is_empty() {
+        return Ok(Vec::new());
+    }
+    fn group(item: &pack::Item) -> (&str, &str, &str) {
+        (&item.gender, &item.slot, &item.collection)
+    }
+    let mut maxima = std::collections::HashMap::new();
+    for &idx in templates {
+        let item = items.get(idx).context("Unknown template garment")?;
+        maxima.insert(group(item), item.index);
+    }
+    for item in items {
+        if let Some(last) = maxima.get_mut(&group(item)) {
+            *last = (*last).max(item.index);
+        }
+    }
+    templates
+        .iter()
+        .map(|&idx| {
+            let last = maxima.get_mut(&group(&items[idx])).unwrap();
+            *last = last.checked_add(1).context("Drawable index overflow")?;
+            Ok(*last)
+        })
+        .collect()
+}
+
 pub(super) fn run(args: &Value) -> Result<Value> {
-    let e: Slots = serde_json::from_value(args.clone())?;
+    let e: Slots = serde::Deserialize::deserialize(args)?;
     ensure!(
         e.resolve_ids_from.is_some()
             || e.fill_missing_from.is_some()
@@ -81,9 +110,8 @@ pub(super) fn run(args: &Value) -> Result<Value> {
         );
     }
     let original = p.items.len();
-    for &idx in &e.append_drawables {
-        ensure!(idx < original, "Unknown template garment");
-        let next = crate::bulk::duplicate(&p.items, idx)?.index;
+    let indices = append_indices(&p.items, &e.append_drawables)?;
+    for (&idx, next) in e.append_drawables.iter().zip(indices) {
         p.items.push(p.items[idx].reservation(dir.path(), next)?);
     }
     for slot in &e.textures {
@@ -103,4 +131,24 @@ pub(super) fn run(args: &Value) -> Result<Value> {
         project::stage_revision(stage, p, &source_file)
     })?;
     Ok(report)
+}
+
+#[test]
+fn append_indices_match_sequential_duplicates() -> Result<()> {
+    let mut items = vec![pack::Item::default(); 5];
+    items[0].index = 42;
+    items[2].slot = "feet".into();
+    items[3].gender = "female".into();
+    items[4].collection = "other".into();
+    let templates = [1, 2, 3, 4, 1, 0, 2];
+    let indices = append_indices(&items, &templates)?;
+    for (idx, next) in templates.into_iter().zip(indices) {
+        let copy = crate::bulk::duplicate(&items, idx)?;
+        assert_eq!(next, copy.index);
+        items.push(copy);
+    }
+    assert!(append_indices(&items, &[items.len()]).is_err());
+    items[0].index = u32::MAX - 1;
+    assert!(append_indices(&items, &[0, 1]).is_err());
+    Ok(())
 }

@@ -323,6 +323,7 @@ pub struct TextLayout(Rc<RefCell<Option<TextLayoutInner>>>);
 
 struct TextLayoutInner {
     len: usize,
+    truncated: bool,
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
@@ -394,6 +395,7 @@ impl TextLayout {
                 }
 
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+                let original = text.clone();
                 let (text, runs) = if let Some(truncate_width) = truncate_width {
                     line_wrapper.truncate_line(
                         text.clone(),
@@ -406,6 +408,7 @@ impl TextLayout {
                     (text.clone(), Cow::Borrowed(&*runs))
                 };
                 let len = text.len();
+                let truncated = truncate_width.is_some() && text != original;
 
                 let Some(lines) = window
                     .text_system()
@@ -420,6 +423,7 @@ impl TextLayout {
                 else {
                     element_state.0.borrow_mut().replace(TextLayoutInner {
                         lines: Default::default(),
+                        truncated,
                         len: 0,
                         line_height,
                         wrap_width,
@@ -439,6 +443,7 @@ impl TextLayout {
                 element_state.0.borrow_mut().replace(TextLayoutInner {
                     lines,
                     len,
+                    truncated,
                     line_height,
                     wrap_width,
                     size: Some(size),
@@ -616,6 +621,64 @@ impl TextLayout {
             .iter()
             .map(|s| &s.text)
             .join("\n")
+    }
+
+    /// Whether the displayed text has a synthetic truncation affix.
+    pub fn is_truncated(&self) -> bool {
+        self.0.borrow().as_ref().is_some_and(|state| state.truncated)
+    }
+
+    // Walk each shaped glyph once. A soft wrap has two caret positions for
+    // the same byte, one at the end of a row and one at the next row's start.
+    pub(crate) fn record_wrapped_text(&self, control: &mut crate::AccessibleControl, clip: Bounds<Pixels>) {
+        let state = self.0.borrow();
+        let Some(layout) = state.as_ref() else { return };
+        let Some(bounds) = layout.bounds else { return };
+        let mut top = bounds.top();
+        let mut offset = 0;
+        control.text_positions.clear();
+        for paragraph in &layout.lines {
+            let line = &paragraph.layout.unwrapped_layout;
+            let mut glyphs = line.runs.iter().flat_map(|r| &r.glyphs).peekable();
+            let ends = paragraph.layout.wrap_boundaries.iter().map(|b| {
+                let g = &line.runs[b.run_ix].glyphs[b.glyph_ix];
+                (g.index, g.position.x)
+            }).chain([(line.len, line.width)]);
+            let mut start = 0;
+            let mut left = Pixels::ZERO;
+            for (end, right) in ends {
+                let row = Bounds::new(crate::point(clip.left(), top),
+                    crate::size(clip.size.width, layout.line_height)).intersect(&clip);
+                let first = control.text_positions.len();
+                let mut push = |byte, x: Pixels| {
+                    if !row.is_empty() {
+                        let x = (bounds.left() + x - left).clamp(clip.left(), clip.right());
+                        control.text_positions.push((offset + byte, x));
+                    }
+                };
+                push(start, left);
+                while let Some(g) = glyphs.next_if(|g| g.index < end) {
+                    if g.index > start {
+                        push(g.index, g.position.x);
+                    }
+                }
+                if end > start {
+                    push(end, right);
+                }
+                control.text_rows.push(crate::AccessibleTextRow {
+                    start: offset + start,
+                    bounds: row,
+                    positions: first..control.text_positions.len(),
+                });
+                top += layout.line_height;
+                start = end;
+                left = right;
+            }
+            offset += line.len + 1;
+        }
+        if let (Some(first), Some(last)) = (control.text_positions.first(), control.text_positions.last()) {
+            control.visible_text.push(first.0..last.0);
+        }
     }
 
     /// The text for this layout (with soft-wraps as newlines)

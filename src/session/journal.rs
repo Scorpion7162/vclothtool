@@ -85,6 +85,13 @@ impl Write for LimitedBuffer {
     }
 }
 
+struct Garments<'a>(&'a Snapshot);
+impl serde::Serialize for Garments<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.garments())
+    }
+}
+
 // Save the nearest steps first, alternating sides so a large undo stack
 // cannot consume the entire budget before the first redo.
 fn save(file: &Path, stamp: &[u8], undo: &[HistoryEntry], redo: &[HistoryEntry]) -> Result<usize> {
@@ -129,15 +136,16 @@ fn save(file: &Path, stamp: &[u8], undo: &[HistoryEntry], redo: &[HistoryEntry])
                 // pair keeps the same undo/redo order as project steps.
                 let (kind, result) = match step {
                     HistoryEntry::Project(step) => {
-                        let mut stamps = AssetStamps::new();
+                        // Both stacks stay alive throughout save. Borrow paths for
+                        // both indexes, including those shared across steps.
+                        let mut stamps = HashMap::new();
                         step.visit_assets(&mut seen_rows, |name| {
                             let path = Path::new(name);
-                            if !seen_paths.contains(path) {
-                                seen_paths.insert(path.to_owned());
-                                stamps.insert(path.to_owned(), asset_stamp(path).ok());
+                            if seen_paths.insert(path) {
+                                stamps.insert(path, asset_stamp(path).ok());
                             }
                         });
-                        let items: Vec<_> = step.garments().collect();
+                        let items = Garments(step);
                         let (tag, result) = if step.model_links.is_empty() {
                             (
                                 0,
@@ -198,16 +206,24 @@ fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
 
 // Saved working snapshots contain resolved absolute paths. Never put a
 // missing asset back into an otherwise healthy document.
-fn validate(project: &mut Project, checked: &mut HashSet<PathBuf>) -> Result<()> {
+fn validate(project: &Project, checked: &mut HashSet<PathBuf>) -> Result<()> {
     validate_stamped(project, checked, None)
 }
 
+fn check_assets(project: &Project, mut check: impl FnMut(&Path) -> Result<()>) -> Result<()> {
+    project.validate_metadata()?;
+    for name in project.asset_paths() {
+        check(Path::new(name)).with_context(|| format!("Asset {name}"))?;
+    }
+    Ok(())
+}
+
 fn validate_stamped(
-    project: &mut Project,
+    project: &Project,
     checked: &mut HashSet<PathBuf>,
     stamps: Option<&AssetStamps>,
 ) -> Result<()> {
-    project.map_assets(|path| {
+    check_assets(project, |path| {
         if !checked.contains(path) {
             let stamp = asset_stamp(path)?;
             if let Some(stamps) = stamps {
@@ -224,7 +240,7 @@ fn validate_stamped(
             }
             checked.insert(path.to_owned());
         }
-        Ok(path.to_owned())
+        Ok(())
     })
 }
 
@@ -305,6 +321,7 @@ fn read_history(
         let mut bytes = vec![0; compressed];
         input.read_exact(&mut bytes)?;
         let raw = lz4_flex::block::decompress(&bytes, size)?;
+        drop(bytes);
         ensure!(
             raw.len() == size && checksum == <[u8; 32]>::from(Sha256::digest(&raw)),
             "Damaged history entry"
@@ -359,12 +376,13 @@ fn read_history(
         } else {
             serde_json::from_slice(&raw)?
         };
+        drop(raw);
         if !available[side] {
             continue;
         }
         state.items = items;
         if let Err(error) = validate_stamped(
-            &mut state,
+            &state,
             &mut checked,
             (&version != LEGACY).then_some(&stamps),
         ) {
@@ -383,7 +401,7 @@ fn read_history(
         );
         rows[side] = state.items.len();
         let stack = &mut stacks[side];
-        let mut step = Snapshot::capture(&state, stack.last().and_then(HistoryEntry::snapshot));
+        let mut step = Snapshot::from_owned(state, stack.last().and_then(HistoryEntry::snapshot));
         step.model_links = model_links;
         stack.push(HistoryEntry::Project(Box::new(step)));
     }
@@ -721,16 +739,16 @@ pub(crate) fn recover_local(stamp: &Stamp, sources: &[PathBuf]) -> Result<(Proje
     let mut count = 0;
     if !sources.is_empty() {
         // Check every original path before the locator attempts filesystem access.
-        p.map_assets(|path| {
+        check_assets(&p, |path| {
             ensure!(path.is_absolute(), "Expected an absolute asset path");
             crate::grzy::local(path)?;
-            Ok(path.to_owned())
+            Ok(())
         })?;
         let replacements = project::locate_open_assets(&mut p, sources)?;
         count = replacements.len();
         p.rebind(&replacements);
     }
-    validate(&mut p, &mut HashSet::new())?;
+    validate(&p, &mut HashSet::new())?;
     Ok((p, count))
 }
 
@@ -763,7 +781,7 @@ impl Studio {
         }
     }
 
-    pub(crate) fn restore_history(&mut self) {
+    pub(crate) fn restore_history(&mut self, saved_rows: usize) {
         if cfg!(test) {
             return;
         }
@@ -775,7 +793,7 @@ impl Studio {
             &dir.join("history.bin"),
             stamp,
             &mut self.history_warnings,
-            self.p.items.len(),
+            saved_rows,
         ) {
             Ok([undo, redo]) => {
                 self.undo = undo;
@@ -860,13 +878,40 @@ fn describe<'a>(
         return format!("{field} · {name}");
     }
     let to = &step.metadata;
-    if from.tattoos.len() != to.tattoos.len() {
+    if from.addon != to.addon {
+        if to.addon { "Add-on mode" } else { "Replacement mode" }.into()
+    } else if from.female != to.female {
+        if to.female { "Female fallback" } else { "Male fallback" }.into()
+    } else if from.tattoos.len() != to.tattoos.len() {
         format!("Tattoos {} → {}", from.tattoos.len(), to.tattoos.len())
-    } else if from.makeup != to.makeup {
+    } else if from.makeup.len() != to.makeup.len() {
         format!("Makeup slots {} → {}", from.makeup.len(), to.makeup.len())
+    } else if from.makeup != to.makeup {
+        "Replace makeup".into()
     } else if from.details != to.details {
         "Project details".into()
+    } else if from.resource_size_cap_bytes != to.resource_size_cap_bytes {
+        "Resource size cap".into()
+    } else if from.camera != to.camera || from.detail_views != to.detail_views {
+        "Saved camera".into()
+    } else if from.texture_limit != to.texture_limit || from.map_limits != to.map_limits {
+        "Texture size limits".into()
     } else {
+        for (label, before, after) in [
+            ("Draft autosave", !from.disable_draft_autosave, !to.disable_draft_autosave),
+            ("Linked assets", from.link_assets, to.link_assets),
+            ("Review duplicates", from.review_duplicates, to.review_duplicates),
+            ("Auto-compress imports", from.auto_compress_imports, to.auto_compress_imports),
+            ("Keep IDs on removal", from.keep_ids_on_remove, to.keep_ids_on_remove),
+            ("Reuse empty IDs", from.fill_reserved_ids, to.fill_reserved_ids),
+            ("Group folders", from.group_folders, to.group_folders),
+            ("Category folders", from.category_folders, to.category_folders),
+            ("Clothes dump", from.clothes_dump, to.clothes_dump),
+        ] {
+            if before != after {
+                return format!("{label} · {}", if after { "On" } else { "Off" });
+            }
+        }
         "Project settings or artwork".into()
     }
 }
@@ -877,6 +922,19 @@ mod tests {
 
     fn step(project: &Project) -> HistoryEntry {
         HistoryEntry::Project(Box::new(Snapshot::capture(project, None)))
+    }
+
+    #[test]
+    fn history_names_the_target_setting_for_undo_and_redo() {
+        let mut edited = Project::default();
+        let before = Snapshot::capture(&edited, None);
+        edited.disable_draft_autosave = true;
+        assert_eq!(describe(&edited, edited.items.iter(), &before), "Draft autosave · On");
+        let redo = before.exchange(&mut edited);
+        assert_eq!(describe(&edited, edited.items.iter(), &redo), "Draft autosave · Off");
+        let before = Snapshot::capture(&edited, None);
+        edited.addon = true;
+        assert_eq!(describe(&edited, edited.items.iter(), &before), "Replacement mode");
     }
 
     #[test]

@@ -3,7 +3,7 @@ mod duplicates;
 use super::{Item, Map, Report, merges, size};
 use crate::{
     Action, ButtonHint, Studio, asset_leaf,
-    ui::{self, BtnStyle},
+    ui::{self, BtnStyle, rgb},
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -19,7 +19,7 @@ pub(crate) struct Review {
     pub(super) merge: bool,
     pub(super) save_report: bool,
     pub(super) candidates: Vec<[usize; 2]>,
-    merge_error: Option<String>,
+    pub(super) merge_error: Option<String>,
     requested: Option<Arc<Vec<[usize; 2]>>>,
     pub(super) choices: super::choices::Choices,
     maps: Vec<(usize, usize)>,
@@ -34,6 +34,7 @@ pub(crate) struct Review {
     matches: Vec<usize>,
     tab: usize,
     page: usize,
+    keyboard_row: Option<usize>,
     jump: Option<String>,
     comparison: Option<compare::Comparison>,
     duplicates: duplicates::Projection,
@@ -88,6 +89,7 @@ fn delta(old: u64, new: u64) -> String {
 
 fn summary(label: &str, old: u64, new: u64) -> Div {
     div()
+        .accessible_name(format!("{label}. Before {}. After {}", size(old), size(new)))
         .flex_1()
         .min_w_0()
         .flex()
@@ -187,6 +189,7 @@ impl Review {
             matches: Vec::new(),
             tab,
             page: 0,
+            keyboard_row: None,
             jump: None,
             comparison: None,
         }
@@ -196,7 +199,15 @@ impl Review {
     }
 
     pub(super) fn can_apply(&self) -> bool {
-        !self.pending() && !self.report.files.is_empty()
+        !self.pending() && self.merge_error.is_none() && !self.report.files.is_empty()
+    }
+
+    pub(crate) fn confirm_key(&mut self) -> bool {
+        if self.searching || self.jump.is_some() || !self.can_apply() {
+            return false;
+        }
+        self.save_report = self.report_only();
+        true
     }
 
     pub(super) fn report_only(&self) -> bool {
@@ -243,7 +254,12 @@ impl Review {
                         r.accept_pairs(&s.p, plan, choices);
                         r.update_duplicates(cx);
                     }
-                    Err(e) => r.merge_error = Some(e.to_string()),
+                    Err(e) => {
+                        r.merge_error = Some(e.to_string());
+                        if r.tab == 1 && !r.query.is_empty() {
+                            r.filter(&s.p.items);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -267,9 +283,9 @@ impl Review {
         self.merge = true;
         self.plan = plan;
         if !self.query.is_empty() {
-            let page = self.page;
+            let (page, row, jump) = (self.page, self.keyboard_row, self.jump.take());
             self.filter(&project.items);
-            self.page = page;
+            (self.page, self.keyboard_row, self.jump) = (page, row, jump);
         }
         self.page = self.page.min(self.count().saturating_sub(1) / ROWS);
     }
@@ -332,6 +348,7 @@ impl Review {
     }
     fn filter(&mut self, items: &[Item]) {
         self.page = 0;
+        self.keyboard_row = None;
         self.jump = None;
         self.matches.clear();
         let query = self.query.to_lowercase();
@@ -449,6 +466,88 @@ impl Review {
     fn pages(&self) -> usize {
         self.count().div_ceil(ROWS).max(1)
     }
+
+    pub(crate) fn accessibility(&self, items: &[Item]) -> String {
+        if let Some(summary) = self.comparison_accessibility() {
+            return summary;
+        }
+        let tab = [
+            "Textures", "Merges", "Geometry", "Findings", "Impact", "Skipped",
+        ][self.tab];
+        if self.searching {
+            return format!(
+                "Search {tab}. {}. {} matches. Enter returns to the list.",
+                self.query,
+                self.count()
+            );
+        }
+        if let Some(page) = &self.jump {
+            return format!(
+                "{tab}. Go to page {page} of {}. Enter confirms.",
+                self.pages()
+            );
+        }
+        let action = if self.pending() {
+            "Updating merge impact"
+        } else if let Some(error) = &self.merge_error {
+            error.as_str()
+        } else if !self.can_apply() {
+            "Apply disabled"
+        } else if self.report_only() {
+            "Ctrl+Enter saves a report"
+        } else {
+            "Ctrl+Enter applies choices across all pages"
+        };
+        let Some(pos) = self.focused_position() else {
+            return format!("Optimise pack. {tab}. No matching rows. {action}.");
+        };
+        let index = self.index(pos);
+        let row = self
+            .row(items, index)
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let hint = match self.tab {
+            0 if self.choices.kept.contains(&self.maps[index].0) => {
+                "Keep original. Space compares. "
+            }
+            0 => "Optimise. Space compares. ",
+            1 => "Space toggles merge. ",
+            _ => "",
+        };
+        format!(
+            "Optimise pack. {tab}. {} of {}. {row}. Ctrl+Up or Down moves. {hint}{action}.",
+            pos + 1,
+            self.count()
+        )
+    }
+
+    fn focused_position(&self) -> Option<usize> {
+        (!self.searching && self.jump.is_none() && self.count() > 0)
+            .then(|| (self.page * ROWS + self.keyboard_row.unwrap_or(0)).min(self.count() - 1))
+    }
+
+    pub(crate) fn move_row(&mut self, down: bool) {
+        let Some(pos) = self.focused_position() else { return };
+        let pos = if down { (pos + 1).min(self.count() - 1) } else { pos.saturating_sub(1) };
+        self.page = pos / ROWS;
+        self.keyboard_row = Some(pos % ROWS);
+    }
+
+    pub(crate) fn activate_row(&mut self, index: usize, texture: usize, cx: &mut Context<Studio>) -> bool {
+        if self.tab > 1 { return false; }
+        let Some(pos) = self.focused_position() else { return false };
+        if self.tab == 0 {
+            self.compare(pos, cx);
+        } else {
+            self.keyboard_row = Some(pos % ROWS);
+            let remove = self.candidates[self.index(pos)][1];
+            self.request_pairs(self.toggled(remove), index, texture, cx);
+        }
+        true
+    }
+
     pub(crate) fn key(&mut self, key: &str, typed: Option<&str>, items: &[Item]) {
         if matches!(key, "tab" | "up" | "down") {
             let tabs = if self.skipped_count() == 0 { 5 } else { 6 };
@@ -488,7 +587,7 @@ impl Review {
             return;
         }
         let jump = self.jump.take();
-        self.page = match key {
+        let page = match key {
             "enter" => jump
                 .and_then(|text| text.parse::<usize>().ok())
                 .map_or(self.page, |n| n.clamp(1, self.pages()) - 1),
@@ -498,6 +597,10 @@ impl Review {
             "end" => self.pages() - 1,
             _ => self.page,
         };
+        if self.page != page {
+            self.page = page;
+            self.keyboard_row = None;
+        }
     }
 
     pub(crate) fn cancel_jump(&mut self) -> bool {
@@ -509,6 +612,7 @@ impl Review {
             self.query.clear();
             self.matches.clear();
             self.page = 0;
+            self.keyboard_row = None;
             return true;
         }
         false
@@ -621,19 +725,20 @@ impl Review {
         let mut body=div().relative().flex_none().w(px(w)).h(px(600.))
             .text_color(rgb(ui::TEXT_PRIMARY)).text_sm().bg(rgb(ui::BG_PANEL))
             .border_1().border_color(rgb(ui::BORDER_STRONG)).shadow_lg()
-            .child(div().absolute().top(px(14.)).left(px(20.)).flex().items_center().gap_2()
-                .child(ui::icon("\u{e945}")).child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Optimise entire pack"))
-                .when(!r.unavailable.is_empty(), |d| d.child(
-                    div().text_xs().text_color(rgb(ui::WARNING_TEXT)).child(
+            .child(div().absolute().top(px(if r.unavailable.is_empty() { 14. } else { 3. })).left(px(20.)).flex().items_center().gap_2()
+                .child(ui::icon("\u{e945}")).child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Optimise entire pack")))
+            .when(!r.unavailable.is_empty(), |d| d.child(
+                    div().absolute().left(px(20.)).top(px(28.)).w(px(240.)).truncate()
+                    .text_xs().text_color(rgb(ui::WARNING_TEXT)).child(
                         if r.files.is_empty() {
                             format!("No files processed · {} skipped", r.unavailable.len())
                         } else {
-                            format!("Partial totals · {} processed · {} skipped", r.files.len(), r.unavailable.len())
+                            format!("Partial totals · {} skipped · {} read", r.unavailable.len(), r.files.len())
                         }
-                    )
-                )))
+                    )))
             .child(div().absolute().right(px(20.)).top(px(18.)).text_color(rgb(ui::TEXT_DIM))
                 .id("projected-duplicates")
+                .accessible_name(duplicate_hint.clone())
                 .tooltip(move |_,cx|cx.new(|_|ButtonHint(duplicate_hint.clone())).into())
                 .child(self.duplicates.label(r)))
             .child(div().absolute().top(px(51.)).left_0().w_full().px(px(20.)).py(px(10.)).flex().gap_3().bg(rgb(ui::BG_CARD))
@@ -656,7 +761,9 @@ impl Review {
                 filters = filters.child(ui::styled_button_enabled(
                     token, format!("{label}  {}", self.size_counts[i]), BtnStyle::Chip(active),
                     active || self.size_counts[i] > 0,
-                ).tooltip(move |_,cx|cx.new(|_|ButtonHint(hint.into())).into())
+                ).accessible_name(format!("{hint} {} files", self.size_counts[i]))
+                .accessible_checked(active)
+                .tooltip(move |_,cx|cx.new(|_|ButtonHint(hint.into())).into())
                 .on_click(cx.listener(move |s,_,_,cx| {
                     if let Some(r) = &mut s.pack_review {
                         r.toggle_size_filter(token, &s.p.items);
@@ -683,9 +790,20 @@ impl Review {
                 .flex()
                 .items_center()
                 .bg(rgb(ui::BG_INPUT))
+                .when(self.searching, |d| d.border_1().border_color(rgb(ui::FOCUS_RING)))
                 .child(
                     div()
                         .id("pack-search")
+                        .accessible_name("Search optimisation review")
+                        .accessible_value(self.query.clone())
+                        .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                            if let Some(review) = &mut s.pack_review {
+                                review.query.clear();
+                                review.find(text, &s.p.items);
+                                cx.notify();
+                            }
+                        }))
+                        .accessible_focused(self.searching)
                         .cursor_text()
                         .flex_1()
                         .min_w_0()
@@ -702,15 +820,15 @@ impl Review {
                 )
                 .when(self.searching || !self.query.is_empty(), |d| {
                     d.child(
-                        ui::styled_button("clear-pack-filter", "×", BtnStyle::Secondary).on_click(
-                            cx.listener(|s, _, _, cx| {
+                        ui::styled_button("clear-pack-filter", "×", BtnStyle::Secondary)
+                            .accessible_name("Clear optimisation search")
+                            .on_click(cx.listener(|s, _, _, cx| {
                                 if let Some(r) = &mut s.pack_review {
                                     r.jump = None;
                                     r.cancel_jump();
                                     cx.notify();
                                 }
-                            }),
-                        ),
+                            })),
                     )
                 }),
         );
@@ -743,6 +861,7 @@ impl Review {
                     format!("{title}  {n}"),
                     BtnStyle::Chip(self.tab == index),
                 )
+                .when(self.tab == index, |d| d.accessible_name(format!("{title}, {n}, selected")))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if let Some(review) = &mut s.pack_review {
                         review.select(index, &s.p.items);
@@ -757,6 +876,8 @@ impl Review {
             tabs = tabs.child(div().flex_1()).child(
                 div()
                     .id("merge-identical")
+                    .accessible_name("Merge identical models")
+                    .accessible_checked(active > 0)
                     .cursor_pointer()
                     .h(px(32.))
                     .flex()
@@ -805,6 +926,7 @@ impl Review {
             .flex()
             .flex_col();
         let start = self.page * ROWS;
+        let focused = self.focused_position();
         for row in 0..=ROWS.min(self.count() - start) {
             let mut cells = if row == 0 {
                 headers.map(String::from)
@@ -822,7 +944,10 @@ impl Review {
                         .text_color(rgb(ui::TEXT_MUTED))
                         .text_xs()
                 })
-                .when(row != 0, |d| d.hover(|d| d.bg(rgb(ui::BG_CARD))));
+                .when(row != 0, |d| d.hover(|d| d.bg(rgb(ui::BG_CARD))))
+                .when(row > 0 && focused == Some(start + row - 1), |d| {
+                    d.bg(rgb(ui::ACCENT_SOFT)).border_l_2().border_color(rgb(ui::FOCUS_RING))
+                });
             if self.tab == 1 {
                 let slot = div().w(px(30.)).flex_shrink_0().flex().items_center().justify_center();
                 line = line.child(slot.when(row > 0, |d| {
@@ -837,6 +962,9 @@ impl Review {
                     let file = self.maps[self.index(start + row - 1)].0;
                     let selected = !self.choices.kept.contains(&file);
                     line = line.child(slot.id(("use-copy", row)).h_full()
+                        .accessible_name(format!("Optimise {} including all its maps and merged copies", cells[0]))
+                        .accessible_checked(selected)
+                        .accessible_disabled(self.pending())
                         .when(self.pending(), |d| d.opacity(0.45))
                         .when(!self.pending(), |d| d.cursor_pointer())
                         .child(ui::checkbox(selected))
@@ -868,6 +996,16 @@ impl Review {
                     display.push(signed_size(map.bytes as i128 - map.old_bytes as i128));
                     display.push(signed_size(i128::from(file.after_disk) - i128::from(file.before_disk)));
                 }
+            }
+            if row > 0 {
+                let name = display.join(" · ");
+                line = line
+                    .accessible_name(match self.tab {
+                        0 => format!("Compare texture. {name}"),
+                        1 => format!("Merge models. {name}"),
+                        _ => name,
+                    })
+                    .accessible_focused(focused == Some(start + row - 1));
             }
             for (column, text) in display.into_iter().enumerate() {
                 let fraction: &[f32] = if self.tab == 0 {
@@ -924,7 +1062,8 @@ impl Review {
                         .min_w_0()
                         .px(px(if self.tab == 0 { 5. } else { 8. }))
                         .when(self.tab == 0 && row == 0, |d| {
-                            d.cursor_pointer().hover(|d| d.text_color(rgb(ui::TEXT_PRIMARY)))
+                            d.accessible_name(format!("Sort by {text}"))
+                                .cursor_pointer().hover(|d| d.text_color(rgb(ui::TEXT_PRIMARY)))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     if let Some(review) = &mut s.pack_review {
                                         review.sort_maps(column, &s.p.items);
@@ -945,12 +1084,20 @@ impl Review {
             if self.tab == 1 && row > 0 {
                 let remove = self.candidates[self.index(start + row - 1)][1];
                 let line = line.id(("merge-pair",remove)).cursor_pointer()
+                    .accessible_checked(self.selected(remove))
                     .tooltip(|_,cx|cx.new(|_|ButtonHint("Click to keep separately or merge textures".into())).into())
                     .on_click(cx.listener(move |s,_,_,cx| {
                         if let Some(r) = &mut s.pack_review {
+                            r.searching = false;
+                            r.jump = None;
+                            r.keyboard_row = None;
                             r.request_pairs(r.toggled(remove), s.index, s.texture, cx);
                         }
                     }));
+                #[cfg(all(test, feature = "ui-tests", debug_assertions))]
+                let line = line.when(focused == Some(start + row - 1), |d| {
+                    d.debug_selector(move || format!("focused-merge-{remove}"))
+                });
                 table = table.child(line);
             } else if self.tab == 0 && row > 0 {
                 let position = start + row - 1;
@@ -987,20 +1134,23 @@ impl Review {
         }
         body = body.child(table);
 
-        body=body.child(div().absolute().left(px(20.)).top(px(517.)).text_xs().text_color(rgb(ui::TEXT_DIM))
+        body=body.child(div().absolute().left(px(20.)).right(px(20.)).top(px(517.)).truncate().text_xs()
+            .text_color(rgb(if self.merge_error.is_some() { ui::WARNING_TEXT } else { ui::TEXT_DIM }))
             .child(if self.pending() {
                 format!("Updating impact for {active} merges…")
             } else if let Some(error) = &self.merge_error {
-                error.clone()
+                format!("Change the merge selection to continue. {error}")
+            } else if !self.query.is_empty() && self.can_apply() {
+                format!("Showing {} / {} rows · All pages, including hidden rows · {} files · {active} merges · Esc clears filter",self.count(),self.total(),self.report.changed)
             } else if self.tab == 5 {
                 format!("Rows   {} / {}   ·   Skipped resources   {}   ·   Models kept separate   {}",
                     self.count(), self.total(), r.unavailable.len(), self.plan.skipped.len())
             } else if r.files.is_empty() {
                 "No files processed".into()
-            } else if !self.query.is_empty(){
-                format!("Rows   {} / {}   ·   Copies   {}   ·   Apply includes hidden rows   ·   Esc clears the filter",self.count(),self.total(),self.report.changed)
             } else if self.tab==1 {
-                format!("Merge   {active} / {}   ·   Select a row to change its action",self.candidates.len())
+                format!("Merge {active} / {} · Ctrl+↑/↓ selects a row · Space or click toggles merge · Applies across all pages",self.candidates.len())
+            } else if self.tab == 0 && !self.maps.is_empty() {
+                format!("All pages · {} files to optimise · {} kept · {active} merges · Ctrl+↑/↓ selects a row · Space compares", self.report.changed,self.choices.kept.len())
             } else if self.tab==3 {
                 format!("Transparent diffuse bases   {}   ·   Mips present / required   ·   No maps removed",self.report.transparent_diffuse_maps)
             } else if self.tab == 4 {
@@ -1018,7 +1168,7 @@ impl Review {
             .border_color(rgb(ui::BORDER_SUBTLE))
             .flex()
             .items_center()
-            .px(px(20.))
+            .px(px(14.))
             .gap(px(4.));
         for (key, label) in [("home", "|‹"), ("left", "‹"), ("right", "›"), ("end", "›|")] {
             if key == "right" {
@@ -1030,7 +1180,19 @@ impl Review {
                 footer = footer.child(
                     div()
                         .id("pack-page")
-                        .w(px(142.))
+                        .accessible_name(format!("Go to page, {} pages", self.pages()))
+                        .accessible_value(self.jump.clone().unwrap_or_else(|| (self.page + 1).to_string()))
+                        .accessible_focused(self.jump.is_some())
+                        .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                            if let Some(review) = &mut s.pack_review
+                                && text.len() <= 8 && text.bytes().all(|b| b.is_ascii_digit())
+                            {
+                                review.searching = false;
+                                review.jump = Some(text.to_string());
+                                cx.notify();
+                            }
+                        }))
+                        .w(px(if w < 800. { 116. } else { 142. }))
                         .text_center()
                         .cursor_pointer()
                         .when(self.jump.is_some(), |d| {
@@ -1058,6 +1220,12 @@ impl Review {
             };
             footer = footer.child(
                 ui::styled_button_enabled(key, label, BtnStyle::Secondary, enabled)
+                    .accessible_name(match key {
+                        "home" => "First page",
+                        "left" => "Previous page",
+                        "right" => "Next page",
+                        _ => "Last page",
+                    })
                     .w(px(34.))
                     .justify_center()
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -1088,6 +1256,7 @@ impl Review {
                 footer = footer.child(
                     ui::styled_button_enabled(label, label, BtnStyle::Secondary,
                         self.count() > 0 && (self.tab == 1 || !self.pending()))
+                        .accessible_name(hint)
                         .tooltip(move |_,cx|cx.new(|_|ButtonHint(hint.into())).into())
                         .on_click(cx.listener(move |s,_,_,cx| {
                             if let Some(r) = &mut s.pack_review {
@@ -1115,10 +1284,14 @@ impl Review {
         } else {
             "Apply choices"
         };
-        for (apply, label, width) in [(false, "Cancel", 96.), (true, action, 132.)] {
+        for (apply, label, width) in [(false, "Cancel", 72.), (true, action, 160.)] {
             let enabled = !apply || self.can_apply();
             let hint = if r.files.is_empty() {
                 "No files were processed. Check the skipped resources before trying again."
+            } else if self.pending() {
+                "Wait for the merge impact to update."
+            } else if self.merge_error.is_some() {
+                "Change the merge selection before applying."
             } else if report_only {
                 "Save optimisation.json in the project assets folder without changing any garments."
             } else if !r.unavailable.is_empty() {
@@ -1129,7 +1302,11 @@ impl Review {
             footer = footer.child(
                 ui::styled_button_enabled(
                     label,
-                    label,
+                    if apply && !self.searching && self.jump.is_none() {
+                        format!("{label}   Ctrl+Enter")
+                    } else {
+                        label.to_owned()
+                    },
                     if apply {
                         BtnStyle::Primary
                     } else {
@@ -1155,6 +1332,7 @@ impl Review {
         div()
             .absolute()
             .inset_0()
+            .accessible_scope()
             .occlude()
             .bg(rgba(0x00000099))
             .child(
@@ -1173,6 +1351,82 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::{PathBuf, Review, merges};
+
+    #[test]
+    fn keyboard_review_tracks_pages_and_blocks_stale_confirmations() -> anyhow::Result<()> {
+        let (p, report) = merges::tests::fixture();
+        let plan = merges::plan(&p, &report, Default::default(), 0, 0)?;
+        let mut r = Review::new(report, tempfile::tempdir()?, PathBuf::new(), plan, &p);
+        assert_eq!(r.tab, 1);
+        r.candidates.resize(super::ROWS + 1, [0, 2]);
+        for _ in 0..=super::ROWS {
+            r.move_row(true);
+        }
+        assert_eq!((r.page, r.keyboard_row), (1, Some(0)));
+        r.move_row(false);
+        assert_eq!(r.focused_position(), Some(super::ROWS - 1));
+        r.key("right", None, &p.items);
+        assert_eq!(r.focused_position(), Some(super::ROWS));
+        r.find("model1", &p.items);
+        assert!(r.focused_position().is_none() && !r.confirm_key());
+        r.key("enter", None, &p.items);
+        assert_eq!(r.focused_position(), Some(0));
+        r.key("2", None, &p.items);
+        assert!(!r.confirm_key());
+        assert!(r.cancel_jump());
+        r.requested = Some(std::sync::Arc::new(Vec::new()));
+        assert!(!r.confirm_key());
+        r.requested = None;
+        r.merge_error = Some("Protected ID".into());
+        assert!(!r.can_apply() && !r.confirm_key());
+        r.merge_error = None;
+        assert!(r.confirm_key() && !r.save_report);
+        r.merge = false;
+        assert!(r.confirm_key() && r.save_report);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn keyboard_merge_changes_only_the_focused_pair_and_escape_discards(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut studio = super::Studio::blank(cx.focus_handle());
+            studio.focus.focus(window, cx);
+            studio.set_project(dir.path().join("pack.vcloth"), true).unwrap();
+            let (project, report) = merges::tests::fixture();
+            let plan = merges::plan(&project, &report, Default::default(), 0, 0).unwrap();
+            studio.p = project;
+            studio.pack_review = Some(Box::new(Review::new(
+                report, tempfile::tempdir().unwrap(), PathBuf::new(), plan, &studio.p,
+            )));
+            studio
+        });
+        view.run_until_parked();
+        assert!(view.debug_bounds("focused-merge-1").is_some());
+        view.simulate_keystrokes("space");
+        editor.update(view, |s, _| {
+            let r = s.pack_review.as_ref().unwrap();
+            assert!(!r.selected(1) && r.selected(2));
+        });
+        view.simulate_keystrokes("space ctrl-down space");
+        editor.update(view, |s, _| {
+            let r = s.pack_review.as_ref().unwrap();
+            assert!(r.selected(1) && !r.selected(2));
+        });
+        view.simulate_keystrokes("ctrl-f m space ctrl-enter");
+        editor.update(view, |s, _| {
+            assert_eq!(s.pack_review.as_ref().unwrap().query, "m ");
+        });
+        view.simulate_keystrokes("escape escape");
+        view.run_until_parked();
+        editor.update(view, |s, _| {
+            assert!(s.pack_review.is_none());
+            assert_eq!(s.p.items.len(), 3);
+            assert!(s.undo.is_empty());
+        });
+    }
+
     #[test]
     fn size_filters_use_whole_files_and_warnings_follow_merged_links() -> anyhow::Result<()> {
         let (p, mut report) = merges::tests::fixture();
@@ -1286,6 +1540,8 @@ mod tests {
         let mut r = Review::new(report, tempfile::tempdir()?, PathBuf::new(), plan, &p);
         r.select(1, &p.items);
         r.find("model1 merge", &p.items);
+        r.key("enter", None, &p.items);
+        assert_eq!(r.focused_position(), Some(0));
         assert_eq!(r.count(), 1);
         assert_eq!(r.matching_pairs(true), [[0, 2]]);
         r.requested = Some(std::sync::Arc::new(r.matching_pairs(true)));
@@ -1294,6 +1550,7 @@ mod tests {
         r.requested = None;
         r.toggle_pair(&p, 1, 0, 1)?;
         assert_eq!(r.count(), 0);
+        assert!(r.focused_position().is_none());
         assert_eq!(r.plan.rows, [[0, 2]]);
         assert!(!r.report_only(), "A merge alone still changes the project");
         let group = &r.plan.merge_groups[0];
@@ -1312,6 +1569,12 @@ mod tests {
         assert_eq!(r.plan.items[0].textures, ["colour0.ytd", "colour1.ytd"]);
         assert_eq!(r.plan.changes[1][4], "Shift");
         assert_eq!(r.count(), 1);
+        r.cancel_jump();
+        r.find("model", &p.items);
+        r.key("enter", None, &p.items);
+        r.move_row(true);
+        r.toggle_pair(&p, 1, 0, 2)?;
+        assert_eq!(r.focused_position(), Some(1));
         Ok(())
     }
 
@@ -1349,6 +1612,8 @@ mod tests {
         review.key("up", None, &project.items);
         assert_eq!(review.tab, 5);
         assert_eq!(review.row(&project.items, 0)[4], "Missing file");
+        let summary = review.accessibility(&project.items);
+        assert!(summary.contains("Missing file") && summary.contains("Apply disabled"));
         Ok(())
     }
 

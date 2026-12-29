@@ -105,6 +105,14 @@ fn decode_dds(mut input: impl Read) -> Result<RgbaImage> {
     );
     let mut image = RgbaImage::new(w, h);
     let padding = u64::from(pitch - w * 4);
+    // Packed RGBA is already in the editor's layout. Read it directly, without
+    // a separate read per row or a channel conversion pass.
+    if padding == 0 && !bgra && alpha != 0 {
+        input
+            .read_exact(image.as_mut())
+            .context("Truncated DDS pixels")?;
+        return Ok(image);
+    }
     for row in image.chunks_exact_mut(w as usize * 4) {
         input.read_exact(row).context("Truncated DDS pixels")?;
         if padding != 0 {
@@ -154,6 +162,7 @@ mod tests {
         let mut bytes = header();
         bytes.extend([1, 2, 3, 4]);
         assert_eq!(decode_dds(&bytes[..])?.into_raw(), [1, 2, 3, 4]);
+        assert!(decode_dds(&bytes[..131]).is_err());
         bytes.swap(92, 94);
         bytes.swap(100, 102);
         bytes[8] = 8;

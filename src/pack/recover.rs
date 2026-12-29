@@ -336,6 +336,8 @@ fn apply_metadata(
     let lookup = Drawables::new(items);
     let mut seen = BTreeSet::new();
     let mut prices = ink::Prices::new();
+    let mask_assets = std::cell::OnceCell::new();
+    let mut design_keys = None;
     let mut groups: Vec<_> = registrations.into_iter().zip(matched).collect();
     groups.sort_by_key(|((kind, _), _)| *kind == "PED_OVERLAY_FILE");
     for ((kind, pattern), matches) in groups {
@@ -361,7 +363,27 @@ fn apply_metadata(
                     }
                     ("PED_OVERLAY_FILE", "PedDecorationCollection") => {
                         if let Some(target) = artwork.as_mut() {
-                            ink::overlays(&doc, path, &dictionaries, &prices, target, warnings)?;
+                            let keys = design_keys.get_or_insert_with(|| {
+                                target
+                                    .designs
+                                    .iter()
+                                    .map(|d| {
+                                        (
+                                            d.spec.collection_name().to_ascii_lowercase(),
+                                            d.spec.name.to_ascii_lowercase(),
+                                        )
+                                    })
+                                    .collect()
+                            });
+                            ink::overlays(
+                                &doc,
+                                path,
+                                &dictionaries,
+                                &prices,
+                                target,
+                                keys,
+                                warnings,
+                            )?;
                         }
                     }
                     ("SHOP_PED_APPAREL_META_FILE", "ShopPedApparel") => {
@@ -376,11 +398,9 @@ fn apply_metadata(
                     }
                     ("PED_FIRST_PERSON_ASSET_DATA", "FirstPersonAssetDataManager") => {
                         let (edits, _) = tints::prepare(&doc, items, &lookup, warnings)?;
-                        masks::indexed(&doc, items, &lookup, root, warnings)?;
-                        for (i, item) in edits {
-                            items[i].tags = item.tags;
-                            items[i].equip_blink = item.equip_blink;
-                            items[i].equip_effects = item.equip_effects;
+                        masks::indexed(&doc, items, &lookup, root, &mask_assets, warnings)?;
+                        for (i, edit) in edits {
+                            edit.commit(&mut items[i]);
                         }
                     }
                     _ => anyhow::bail!("Unexpected XML root for {kind}"),

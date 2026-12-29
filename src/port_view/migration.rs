@@ -392,6 +392,28 @@ struct Bases {
     new: Vec<Base>,
 }
 impl Bases {
+    // Checked ranges cannot overlap. Keep both lookup orders in the input
+    // vectors so every appearance record can reuse them without a second index.
+    fn prepare(&mut self) -> Result<()> {
+        self.check()?;
+        self.old.sort_unstable_by(|a, b| a.old_key().cmp(&b.old_key()));
+        self.new.sort_unstable_by(|a, b| a.new_key().cmp(&b.new_key()));
+        Ok(())
+    }
+
+    fn previous(&self, gender: &str, slot: &str, drawable: u32) -> Option<&Base> {
+        let end = self.old.partition_point(|b| b.old_key() <= (gender, slot, drawable));
+        self.old[..end].last().filter(|b| {
+            b.gender == gender && b.slot == slot && drawable < b.first + b.count
+        })
+    }
+
+    fn destination(&self, id: &Id) -> Option<&Base> {
+        let key = (id.gender, id.slot, id.collection.as_str());
+        let i = self.new.binary_search_by(|b| b.new_key().cmp(&key)).ok()?;
+        self.new.get(i).filter(|b| id.drawable < b.count)
+    }
+
     fn check(&self) -> Result<()> {
         for side in [&self.old, &self.new] {
             let mut ranges = BTreeMap::<_, BTreeMap<u32, u32>>::new();
@@ -421,6 +443,16 @@ impl Bases {
             }
         }
         Ok(())
+    }
+}
+
+impl Base {
+    fn old_key(&self) -> (&str, &str, u32) {
+        (&self.gender, &self.slot, self.first)
+    }
+
+    fn new_key(&self) -> (&str, &str, &str) {
+        (&self.gender, &self.slot, &self.collection)
     }
 }
 
@@ -578,13 +610,7 @@ impl Review<'_> {
         let (collection, local) = if global {
             let base = self
                 .bases
-                .old
-                .iter()
-                .find(|b| {
-                    b.gender == gender
-                        && b.slot == slot
-                        && (b.first..b.first + b.count).contains(&drawable)
-                })
+                .previous(gender, slot, drawable)
                 .context("Global ID needs an old collection offset")?;
             let local = drawable - base.first;
             if let Some(index) = index {
@@ -611,14 +637,7 @@ impl Review<'_> {
         let drawable = if global {
             let base = self
                 .bases
-                .new
-                .iter()
-                .find(|b| {
-                    b.gender == gender
-                        && b.slot == slot
-                        && b.collection == next.collection
-                        && next.drawable < b.count
-                })
+                .destination(next)
                 .context("Global ID needs a new collection offset")?;
             base.first + next.drawable
         } else {
@@ -1196,6 +1215,28 @@ fn run_with_reports(
     merge: Option<&Path>,
     dest: &Path,
 ) -> Result<super::Results> {
+    let mut result = super::Results::default();
+    migrate_files(
+        old,
+        new,
+        db,
+        offsets,
+        (optimisation, merge),
+        dest,
+        Some(&mut result),
+    )?;
+    Ok(result)
+}
+
+pub(crate) fn migrate_files(
+    old: &Path,
+    new: &Path,
+    db: Option<&Path>,
+    offsets: Option<&Path>,
+    (optimisation, merge): (&[PathBuf], Option<&Path>),
+    dest: &Path,
+    desktop: Option<&mut super::Results>,
+) -> Result<Value> {
     let parent = dest
         .parent()
         .context("Missing destination parent")?
@@ -1206,10 +1247,16 @@ fn run_with_reports(
             && !parent.starts_with(new.canonicalize()?),
         "Choose a new folder outside both resources"
     );
-    let source = pack::migration_inventory(old, None).context("Reading old clothing resource")?;
-    let target = pack::migration_inventory(new, None).context("Reading new clothing resource")?;
-    let (before, old_skipped) = rows(&source)?;
-    let (after, new_skipped) = rows(&target)?;
+    let (before, old_skipped, old_inventory) = {
+        let source = pack::migration_inventory(old, None).context("Reading old clothing resource")?;
+        let (rows, skipped) = rows(&source)?;
+        (rows, skipped, source.review_id)
+    };
+    let (after, new_skipped, new_inventory) = {
+        let target = pack::migration_inventory(new, None).context("Reading new clothing resource")?;
+        let (rows, skipped) = rows(&target)?;
+        (rows, skipped, target.review_id)
+    };
     let mut inputs = Vec::new();
     let stage = tempfile::tempdir_in(parent)?;
     let dir = stage.path();
@@ -1261,12 +1308,24 @@ fn run_with_reports(
         inputs.push((path, copy));
     }
     let group_count = groups.len();
+    let namespaces = [
+        collection::Names::new(&before),
+        collection::Names::new(&after),
+    ];
+    let hair_genders = before
+        .keys()
+        .filter(|id| id.slot == "hair")
+        .map(|id| id.gender)
+        .collect();
     let mappings = if !groups.is_empty() {
         merged::resolve_collections(&before, &after, &mut groups, &layout)?;
-        merged::compare(&before, &after, groups, &reports)?
+        merged::compare(before, &after, groups, &reports)?
     } else {
-        compare_with_reports(&before, &after, &reports)
+        let mappings = compare_with_reports(&before, &after, &reports);
+        drop(before);
+        mappings
     };
+    drop(reports);
     let merged = mappings.iter().filter(|m| m.status == "merged").count();
     let optimised = mappings
         .iter()
@@ -1279,10 +1338,7 @@ fn run_with_reports(
     let unresolved = mappings.iter().filter(|m| m.new.is_none()).count();
     let used: BTreeSet<_> = mappings.iter().filter_map(|m| m.new.as_ref()).collect();
     let unmatched: Vec<_> = after.keys().filter(|id| !used.contains(id)).collect();
-    let namespaces = [
-        collection::Names::new(&before),
-        collection::Names::new(&after),
-    ];
+    drop(used);
     let mut bases = match offsets {
         Some(path) => {
             let bytes = read_json(path)?;
@@ -1302,15 +1358,11 @@ fn run_with_reports(
             b.collection = names.resolve(&b.collection, &b.gender, &b.slot)?.0;
         }
     }
-    bases.check()?;
+    bases.prepare()?;
     let mut review = Review {
         namespaces,
         map: mappings.iter().map(|row| (&row.old, row)).collect(),
-        hair_genders: before
-            .keys()
-            .filter(|id| id.slot == "hair")
-            .map(|id| id.gender)
-            .collect(),
+        hair_genders,
         bases,
         ..Default::default()
     };
@@ -1358,26 +1410,40 @@ fn run_with_reports(
         serde_json::to_writer_pretty(&mut edits, &review.edits)?;
         edits.flush()?;
     }
-    let report = json!({
-        "old_resource":old.file_name().and_then(|s|s.to_str()),
-        "new_resource":new.file_name().and_then(|s|s.to_str()),
-        "old_inventory":source.review_id,
-        "new_inventory":target.review_id,
-        "optimised":optimised,"optimisation_report":report_paths.first(),
-        "optimisation_reports":report_paths,
-        "merge_report":merge.map(|_|"rollback/merge-impact.json"),
-        "merged":merged,"merge_groups":group_count,
-        "moved":moved,"unresolved":unresolved,"mapping":mappings,
-        "unmatched_new":unmatched,"skipped_old":old_skipped,"skipped_new":new_skipped,
-        "appearance_format":db.map(|_|format),"appearance_edits":db.map(|_|"appearance-edits.json"),
-        "complete_records_candidate":complete_name,"held_records":review.held,
-        "held_edits":review.edits.iter().filter(|e|e.held_back).count(),
-        "appearance_entries":review.checked,"changed":review.edits.len(),"review":review.issues
-    });
-    fs::write(
-        dir.join("migration.json"),
-        serde_json::to_vec_pretty(&report)?,
-    )?;
+    // Stream large arrays directly from their existing storage. Building a Value
+    // tree and then a pretty-printed Vec duplicates the entire report twice.
+    {
+        use serde::ser::{SerializeMap, Serializer};
+        let mut out = BufWriter::new(fs::File::create(dir.join("migration.json"))?);
+        let mut serializer = serde_json::Serializer::pretty(&mut out);
+        let mut report = serializer.serialize_map(None)?;
+        report.serialize_entry("appearance_edits", &db.map(|_| "appearance-edits.json"))?;
+        report.serialize_entry("appearance_entries", &review.checked)?;
+        report.serialize_entry("appearance_format", &db.map(|_| format))?;
+        report.serialize_entry("changed", &review.edits.len())?;
+        report.serialize_entry("complete_records_candidate", &complete_name)?;
+        report.serialize_entry("held_edits", &review.edits.iter().filter(|e| e.held_back).count())?;
+        report.serialize_entry("held_records", &review.held)?;
+        report.serialize_entry("mapping", &mappings)?;
+        report.serialize_entry("merge_groups", &group_count)?;
+        report.serialize_entry("merge_report", &merge.map(|_| "rollback/merge-impact.json"))?;
+        report.serialize_entry("merged", &merged)?;
+        report.serialize_entry("moved", &moved)?;
+        report.serialize_entry("new_inventory", &new_inventory)?;
+        report.serialize_entry("new_resource", &new.file_name().and_then(|s| s.to_str()))?;
+        report.serialize_entry("old_inventory", &old_inventory)?;
+        report.serialize_entry("old_resource", &old.file_name().and_then(|s| s.to_str()))?;
+        report.serialize_entry("optimisation_report", &report_paths.first())?;
+        report.serialize_entry("optimisation_reports", &report_paths)?;
+        report.serialize_entry("optimised", &optimised)?;
+        report.serialize_entry("review", &review.issues)?;
+        report.serialize_entry("skipped_new", &new_skipped)?;
+        report.serialize_entry("skipped_old", &old_skipped)?;
+        report.serialize_entry("unmatched_new", &unmatched)?;
+        report.serialize_entry("unresolved", &unresolved)?;
+        report.end()?;
+        out.flush()?;
+    }
     let mut guide = String::from(
         "Offline comparison only. No database or server changes were made.\nCheck migration.json for unmatched assets and review entries.\n",
     );
@@ -1407,31 +1473,41 @@ fn run_with_reports(
     fs::write(dir.join("README.txt"), guide)?;
     let snapshot = pack::migration_inventory(old, Some(&rollback.join("resource")))?;
     ensure!(
-        snapshot.review_id == source.review_id,
+        snapshot.review_id == old_inventory,
         "Old resource changed during migration. Retry with a stable copy."
     );
     ensure!(
-        pack::migration_inventory(new, None)?.review_id == target.review_id,
+        pack::migration_inventory(new, None)?.review_id == new_inventory,
         "New resource changed during migration. Retry with a stable copy."
     );
     progress::checkpoint()?;
     backup::write_index(dir, &snapshot, &inputs)?;
     progress::begin_commit()?;
     crate::project::publish_directory(dir, dest)?;
-    let mut result = super::Results {
-        summary: format!(
-            "{moved} moved · {} · {unresolved} unresolved · {} outfit edits",
-            if group_count > 0 && optimised > 0 {
-                format!("{merged} merged · {optimised} optimised")
-            } else if group_count > 0 {
-                format!("{merged} merged")
-            } else {
-                format!("{optimised} optimised")
-            },
-            review.edits.len()
-        ),
-        ..Default::default()
+    // Headless callers page the saved report instead of allocating display strings for every row.
+    let Some(result) = desktop else {
+        return Ok(json!({
+            "destination": dest, "report": dest.join("migration.json"),
+            "candidate": db.map(|_| dest.join(format!("candidate.{format}"))),
+            "complete_records_candidate": complete_name.map(|name| dest.join(name)),
+            "mapping": mappings.len(), "moved": moved, "merged": merged,
+            "optimised": optimised, "unresolved": unresolved, "unmatched_new": unmatched.len(),
+            "skipped_old": old_skipped.len(), "skipped_new": new_skipped.len(),
+            "appearance_entries": review.checked, "changed": review.edits.len(),
+            "review": review.issues.len(), "held_records": review.held.len()
+        }));
     };
+    result.summary = format!(
+        "{moved} moved · {} · {unresolved} unresolved · {} outfit edits",
+        if group_count > 0 && optimised > 0 {
+            format!("{merged} merged · {optimised} optimised")
+        } else if group_count > 0 {
+            format!("{merged} merged")
+        } else {
+            format!("{optimised} optimised")
+        },
+        review.edits.len()
+    );
     if let Some(name) = complete_name {
         let complete_edits = review.edits.iter().filter(|edit| !edit.held_back).count();
         result.summary = format!(
@@ -1533,7 +1609,7 @@ fn run_with_reports(
         .iter()
         .position(|rows| !rows.is_empty())
         .unwrap_or(0);
-    Ok(result)
+    Ok(Value::Null)
 }
 
 pub(crate) fn migrate_ids(mode: MigrationMode, project: Option<&Path>) -> Result<Option<(PathBuf, super::Review)>> {
@@ -2695,6 +2771,38 @@ mod tests {
         fs::remove_file(new.join("replacement_assets_01/fxmanifest.lua"))?;
         assert!(run(&old, &new, None, None, &failed).is_err());
         assert!(!failed.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn offsets_find_unsorted_ranges_without_crossing_gaps_or_slots() -> Result<()> {
+        let mut bases: Bases = serde_json::from_value(json!({
+            "old":[
+                {"gender":"male","collection":"b","slot":"p_head","first":10,"count":4},
+                {"gender":"male","collection":"a","slot":"p_head","first":5,"count":3}
+            ],
+            "new":[
+                {"gender":"male","collection":"b","slot":"p_head","first":0,"count":4},
+                {"gender":"male","collection":"a","slot":"p_head","first":6,"count":3}
+            ]
+        }))?;
+        bases.prepare()?;
+        assert!(bases.previous("male", "p_head", 4).is_none());
+        assert_eq!(bases.previous("male", "p_head", 5).unwrap().collection, "a");
+        assert!(bases.previous("male", "p_head", 8).is_none());
+        assert_eq!(bases.previous("male", "p_head", 13).unwrap().collection, "b");
+        assert!(bases.previous("male", "p_head", 14).is_none());
+        assert!(bases.previous("male", "p_lwrist", 11).is_none());
+        let mut id = Id {
+            gender: "male",
+            collection: "a".into(),
+            slot: "p_head",
+            drawable: 2,
+            texture: 0,
+        };
+        assert_eq!(bases.destination(&id).unwrap().first, 6);
+        id.drawable = 3;
+        assert!(bases.destination(&id).is_none());
         Ok(())
     }
 

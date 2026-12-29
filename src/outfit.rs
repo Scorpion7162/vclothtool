@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -52,9 +52,9 @@ pub(crate) const MOTION_TRANSITIONS: &[(&str, &str)] = &[
 
 const VERSION: u32 = 1;
 const MAX_MANIFEST: u64 = 4 << 20;
-const MAX_BODY: u64 = 128 << 20;
+pub(crate) const MAX_BODY: u64 = 128 << 20;
 pub(crate) const MAX_BODIES: usize = 64;
-const MAX_BODY_TOTAL: u64 = 512 << 20;
+pub(crate) const MAX_BODY_TOTAL: u64 = 512 << 20;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -152,6 +152,81 @@ struct Asset {
 
 // A cache lives for one resolution pass only. Paths borrow the project rows.
 type AssetDigests<'a> = std::collections::HashMap<&'a str, Option<String>>;
+
+// A lookup belongs to exactly one immutable project snapshot. Small looks
+// can scan directly, while library-wide checks amortize indexing across layers.
+#[derive(Default)]
+struct OutfitRows<'a> {
+    items: &'a [Item],
+    queries: usize,
+    by_name: HashMap<String, Vec<usize>>,
+    by_slot: HashMap<(&'a str, &'a str, u32, &'a str), Vec<usize>>,
+}
+
+impl<'a> OutfitRows<'a> {
+    fn new(items: &'a [Item]) -> Self {
+        Self {
+            items,
+            ..Self::default()
+        }
+    }
+
+    fn candidates<'b>(&'b mut self, piece: &'b Piece) -> impl Iterator<Item = usize> + 'b {
+        self.queries += 1;
+        let indexed = self.items.len() >= 128 && self.queries >= 8;
+        if indexed && self.queries == 8 {
+            for (row, item) in self.items.iter().enumerate() {
+                if let Ok(name) = filename(Path::new(&item.model)) {
+                    self.by_name
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .push(row);
+                }
+                self.by_slot
+                    .entry((&item.gender, &item.slot, item.index, &item.suffix))
+                    .or_default()
+                    .push(row);
+            }
+        }
+        let mut scan = 0..if indexed { 0 } else { self.items.len() };
+        let mut named = self
+            .by_name
+            .get(&piece.model.name.to_ascii_lowercase())
+            .into_iter()
+            .flatten()
+            .copied()
+            .peekable();
+        let slot = (
+            piece.gender.as_str(),
+            piece.slot.as_str(),
+            piece.index,
+            piece.suffix.as_str(),
+        );
+        let mut slotted = self
+            .by_slot
+            .get(&slot)
+            .into_iter()
+            .flatten()
+            .copied()
+            .peekable();
+        // A row can match both keys. Visit it once in the original order,
+        // including reserved slots which can invalidate a previous match.
+        std::iter::from_fn(move || {
+            if let Some(row) = scan.next() {
+                return Some(row);
+            }
+            match (named.peek(), slotted.peek()) {
+                (Some(a), Some(b)) if a == b => {
+                    named.next();
+                    slotted.next()
+                }
+                (Some(a), Some(b)) if a < b => named.next(),
+                (_, Some(_)) => slotted.next(),
+                _ => named.next(),
+            }
+        })
+    }
+}
 
 fn filename(path: &Path) -> Result<&str> {
     path.file_name()
@@ -284,18 +359,24 @@ impl Piece {
     }
 
     fn resolve(&self, items: &[Item]) -> Result<(usize, usize)> {
-        self.resolve_cached(items, &mut AssetDigests::new(), |_| {})
+        self.resolve_cached(
+            &mut OutfitRows::new(items),
+            &mut AssetDigests::new(),
+            |_| {},
+        )
     }
 
     fn resolve_cached<'a>(
         &self,
-        items: &'a [Item],
+        rows: &mut OutfitRows<'a>,
         digests: &mut AssetDigests<'a>,
         mut on_saved_slot: impl FnMut(usize),
     ) -> Result<(usize, usize)> {
         let mut best = None;
         let mut ambiguous = false;
-        for (index, item) in items.iter().enumerate() {
+        let items = rows.items;
+        for index in rows.candidates(self) {
+            let item = &items[index];
             // Male and female garments can share both filenames and bytes.
             // Never let the filename fallback substitute the other gender.
             if self.gender != item.gender {
@@ -377,7 +458,7 @@ impl Piece {
     }
 }
 
-fn validate_camera(camera: [f32; 3], pan: [f32; 2]) -> Result<()> {
+pub(crate) fn validate_camera(camera: [f32; 3], pan: [f32; 2]) -> Result<()> {
     ensure!(
         pan.iter().all(|v| v.abs() <= 4.)
             && camera.iter().all(|value| value.is_finite())
@@ -387,7 +468,7 @@ fn validate_camera(camera: [f32; 3], pan: [f32; 2]) -> Result<()> {
     Ok(())
 }
 
-fn body_extension(path: &Path) -> Result<&'static str> {
+pub(crate) fn body_extension(path: &Path) -> Result<&'static str> {
     let extension = path.extension().context("Missing body mesh extension")?;
     if extension.eq_ignore_ascii_case("ydd") {
         Ok("ydd")
@@ -398,7 +479,7 @@ fn body_extension(path: &Path) -> Result<&'static str> {
     }
 }
 
-fn texture_extension(path: &Path) -> Result<String> {
+pub(crate) fn texture_extension(path: &Path) -> Result<String> {
     let extension = path
         .extension()
         .and_then(|s| s.to_str())
@@ -441,6 +522,10 @@ pub(crate) fn save_new(path: &Path, items: &[Item], state: &Scene) -> Result<()>
 }
 
 fn write_preset(path: &Path, items: &[Item], state: &Scene, replace: bool) -> Result<()> {
+    ensure!(
+        path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("voutfit")),
+        "Choose a .voutfit filename to export this outfit."
+    );
     let temporary = stage_preset(path, items, state)?;
     if !state.base.is_empty() || replace {
         let loaded = load(temporary.path(), items)?;
@@ -450,6 +535,7 @@ fn write_preset(path: &Path, items: &[Item], state: &Scene, replace: bool) -> Re
     if replace {
         temporary.persist(path)?;
     } else {
+        crate::progress::begin_commit()?;
         temporary.persist_noclobber(path)?;
     }
     Ok(())
@@ -578,7 +664,7 @@ fn stage_preset(path: &Path, items: &[Item], state: &Scene) -> Result<NamedTempF
     for (source, name) in state.base.iter().zip(&manifest.bodies) {
         archive.start_file(name, options)?;
         let limit = MAX_BODY.min(remaining);
-        let size = io::copy(&mut File::open(source)?.take(limit + 1), &mut archive)?;
+        let size = crate::progress::copy(File::open(source)?.take(limit + 1), &mut archive)?;
         ensure!(size <= limit, "Outfit body meshes too large");
         remaining -= size;
     }
@@ -586,7 +672,7 @@ fn stage_preset(path: &Path, items: &[Item], state: &Scene) -> Result<NamedTempF
         for (source, name) in paths.iter().zip(&manifest.body_textures[&index]) {
             archive.start_file(name, options)?;
             let limit = MAX_BODY.min(remaining);
-            let size = io::copy(&mut File::open(source)?.take(limit + 1), &mut archive)?;
+            let size = crate::progress::copy(File::open(source)?.take(limit + 1), &mut archive)?;
             ensure!(size <= limit, "Outfit body assets too large");
             remaining -= size;
         }
@@ -681,15 +767,20 @@ fn load_preset(path: &Path, items: &[Item], available_only: bool) -> Result<(Loa
         "Active garment layer cannot be hidden"
     );
     let mut gaps = Vec::new();
-    let active = manifest.active.resolve(items).and_then(|(index, texture)| {
-        let alt = manifest
-            .alternate
-            .as_ref()
-            .map(|asset| asset.resolve_alternate(&items[index]).map(|i| i + 1))
-            .transpose()?
-            .unwrap_or(0);
-        Ok((index, texture, alt))
-    });
+    let mut rows = OutfitRows::new(items);
+    let mut digests = AssetDigests::new();
+    let active = manifest
+        .active
+        .resolve_cached(&mut rows, &mut digests, |_| {})
+        .and_then(|(index, texture)| {
+            let alt = manifest
+                .alternate
+                .as_ref()
+                .map(|asset| asset.resolve_alternate(&items[index]).map(|i| i + 1))
+                .transpose()?
+                .unwrap_or(0);
+            Ok((index, texture, alt))
+        });
     let active = match active {
         Ok(active) => Some(active),
         Err(_) if available_only => {
@@ -707,7 +798,8 @@ fn load_preset(path: &Path, items: &[Item], available_only: bool) -> Result<(Loa
         if active.is_none() && piece == manifest.active {
             continue;
         }
-        let (marked_index, variation) = match piece.resolve(items) {
+        let (marked_index, variation) = match piece.resolve_cached(&mut rows, &mut digests, |_| {})
+        {
             Ok(resolved) => resolved,
             Err(_) if available_only => {
                 gaps.push(piece.gap_label());
@@ -783,7 +875,7 @@ fn load_preset(path: &Path, items: &[Item], available_only: bool) -> Result<(Loa
             let folder = directory.path().join(index.to_string());
             std::fs::create_dir(&folder)?;
             let destination = folder.join(basename);
-            let size = io::copy(
+            let size = crate::progress::copy(
                 &mut source.take(limit + 1),
                 &mut File::create_new(&destination)?,
             )?;
@@ -803,7 +895,7 @@ fn load_preset(path: &Path, items: &[Item], available_only: bool) -> Result<(Loa
                 let limit = MAX_BODY.min(remaining);
                 ensure!(source.size() <= limit, "Outfit body assets too large");
                 let destination = directory.path().join(name);
-                let size = io::copy(
+                let size = crate::progress::copy(
                     &mut source.take(limit + 1),
                     &mut File::create_new(&destination)?,
                 )?;
@@ -853,6 +945,35 @@ mod tests {
         let path = root.join(name);
         fs::write(&path, name)?;
         Ok(path.to_str().unwrap().to_owned())
+    }
+
+    #[test]
+    fn indexed_candidates_preserve_name_slot_and_reservation_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let original = Item {
+            model: asset(dir.path(), "top.ydd")?,
+            index: 123,
+            ..Default::default()
+        };
+        let mut items = vec![Item::default(); 256];
+        items[20] = original.clone();
+        items[20].index = 12;
+        items[35] = original.clone();
+        items[50] = original.clone();
+        items[50].model = "renamed.ydd".into();
+        items[50].reserved_drawable = true;
+        let mut piece = Piece::capture(&items, 35, 0)?;
+        piece.model.name.make_ascii_uppercase();
+        let mut rows = OutfitRows::new(&items);
+        for _ in 0..7 {
+            assert_eq!(rows.candidates(&piece).count(), items.len());
+        }
+        assert_eq!(rows.candidates(&piece).collect::<Vec<_>>(), [20, 35, 50]);
+        let mut saved = Vec::new();
+        let result = piece.resolve_cached(&mut rows, &mut AssetDigests::new(), |i| saved.push(i));
+        assert!(result.is_err());
+        assert_eq!(saved, [35, 50]);
+        Ok(())
     }
 
     #[test]
@@ -1033,6 +1154,10 @@ mod tests {
             ..Default::default()
         };
         let preset = dir.path().join("look.voutfit");
+        let source = Path::new(&items[0].model);
+        let before = fs::read(source)?;
+        assert!(save(source, &items, &scene).unwrap_err().to_string().contains(".voutfit"));
+        assert_eq!(fs::read(source)?, before);
         save(&preset, &items, &scene)?;
         assert_eq!(load(&preset, &items)?.scene.hidden_layers, [1].into());
         let original = fs::read(&preset)?;

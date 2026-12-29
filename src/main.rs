@@ -4,6 +4,12 @@
 // Keep a single archive in the executable across the fitting and preview paths.
 static FREEMODE_ZIP: &[u8] = include_bytes!("../assets/freemode.zip");
 
+#[cfg(windows)]
+mod accessibility;
+#[cfg(all(test, feature = "ui-tests"))]
+mod accessibility_navigation_tests;
+#[cfg(all(windows, test, feature = "ui-tests"))]
+mod accessibility_zoom_tests;
 mod advanced_duplicates;
 mod altv;
 mod audit;
@@ -64,6 +70,7 @@ mod workbench;
 use anyhow::Result;
 use gpui::{prelude::*, *};
 use project::Project;
+use ui::rgb;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -112,14 +119,29 @@ fn slot_name(slot: &str) -> &str {
         other => other,
     }
 }
+fn category_options() -> impl Iterator<Item = Option<&'static str>> {
+    const COMMON: [&str; 12] = [
+        "jbib", "lowr", "feet", "hair", "berd", "uppr", "accs", "hand",
+        "teef", "task", "p_head", "p_eyes",
+    ];
+    let others = pack::SLOTS.into_iter().filter(|slot| !COMMON.contains(slot));
+    std::iter::once(None).chain(COMMON.into_iter().chain(others).map(Some))
+}
+
+const CATEGORY_ROW_HEIGHT: f32 = 30.;
+
+fn category_page(height: Pixels) -> usize {
+    ((f32::from(height) * 0.28 - 10.) / CATEGORY_ROW_HEIGHT).clamp(3., 7.) as usize
+}
+
 fn garment_title(item: &pack::Item) -> String {
-    item.labels.get("en").cloned().unwrap_or_else(|| {
-        if item.reserved_drawable {
-            "Reserved ID".into()
-        } else {
-            asset_leaf(&item.model)
-        }
-    })
+    if let Some(name) = item.labels.get("en").filter(|name| !name.trim().is_empty()) {
+        name.clone()
+    } else if item.reserved_drawable {
+        "Reserved ID".into()
+    } else {
+        asset_leaf(&item.model)
+    }
 }
 // Holding Enter to finish a filter must not also confirm its results.
 // Preserve key repeat for typing, deletion and list navigation.
@@ -131,10 +153,26 @@ fn review_key(event: &KeyDownEvent, text: bool) -> Option<&str> {
         return None;
     }
     match key.key.as_str() {
+        "ime-commit" if text => key.key_char.as_deref().filter(|s| s.chars().count() == 1),
+        "ime-commit" => None,
         "enter" | "escape" | "f2" if event.is_held => None,
-        "space" | "m" if event.is_held && !text => None,
+        key if event.is_held && !text && (key == "space" || key.len() == 1) => None,
         _ => Some(&key.key),
     }
+}
+
+// Keep keyboard focus visible without fighting manual scrolling on redraw.
+#[track_caller]
+fn review_scroll(window: &mut Window, cx: &mut App, page: usize, row: usize) -> ScrollHandle {
+    let state = window.use_state(cx, |_, _| {
+        (ScrollHandle::new(), std::cell::Cell::new(None))
+    });
+    let (scroll, previous) = state.read(cx);
+    let current = Some((page, row, window.viewport_size()));
+    if previous.replace(current) != current {
+        scroll.scroll_to_item(row);
+    }
+    scroll.clone()
 }
 
 fn filename(s: &str) -> String {
@@ -253,6 +291,7 @@ enum FitAction {
     ToggleEnhancedContact,
     ToggleRegion(usize),
     PickMap,
+    ClearMap,
     AcknowledgeWarnings,
     ExportYdd,
     ExportProjectCopy,
@@ -486,6 +525,7 @@ enum Action {
     SelectRowRange(usize),
     CloseContextMenu,
     ToggleSidebar(bool),
+    ResizeSidebar { library: bool, widths: [f32; 2] },
     ToggleToolsMenu,
     ToggleFolderView,
     ToggleCategoryCollapse(&'static str),
@@ -955,10 +995,29 @@ struct LibraryQuery {
 struct LibraryTerm {
     word: String,
     is_slot: bool,
+    filename: bool,
     numeric: Option<(usize, String)>,
 }
 
 impl LibraryTerm {
+    fn matches_filename(&self, item: &pack::Item) -> bool {
+        if self.word.is_empty() {
+            return false;
+        }
+        let matches = |path: &String| {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            name.eq_ignore_ascii_case(&self.word)
+                || (!name.is_ascii() && name.to_lowercase() == self.word)
+        };
+        matches(&item.model)
+            || item.alternates.iter().any(matches)
+            || item.textures.iter().any(matches)
+            || item.physics.as_ref().is_some_and(matches)
+            || item.durty_origin.as_ref().is_some_and(|origin| {
+                matches(&origin.model) || origin.textures.iter().any(|(_, name)| matches(name))
+            })
+    }
+
     fn matches_model(&self, model: &str) -> bool {
         let Some((anchor, compact)) = &self.numeric else {
             return false;
@@ -1004,11 +1063,27 @@ impl From<&str> for LibraryQuery {
 impl LibraryQuery {
     fn change(&mut self, edit: impl FnOnce(&mut String)) {
         edit(&mut self.text);
+        self.cache = None;
+        self.terms.clear();
+        // Quoted filenames are literal, even when they contain filter words.
+        for (i, part) in self.text.to_lowercase().split('"').enumerate() {
+            if i % 2 == 1 {
+                self.terms.push(LibraryTerm {
+                    word: part.to_owned(),
+                    is_slot: false,
+                    filename: true,
+                    numeric: None,
+                });
+            } else {
+                self.add_words(part);
+            }
+        }
+    }
+
+    fn add_words(&mut self, text: &str) {
         // Resolve multi-word category names before interpreting game codes such
         // as "hand" (bags) or "head" (face).
-        self.terms.clear();
-        let folded = self.text.to_lowercase();
-        let mut words = folded.split_whitespace().peekable();
+        let mut words = text.split_whitespace().peekable();
         while let Some(word) = words.next() {
             let mut term = word;
             if matches!(word, "left" | "right") && words.peek() == Some(&"hand") {
@@ -1032,11 +1107,11 @@ impl LibraryQuery {
                 .map(|at| (at, compact));
             self.terms.push(LibraryTerm {
                 is_slot: pack::SLOTS.contains(&term),
+                filename: false,
                 word: term.to_owned(),
                 numeric,
             });
         }
-        self.cache = None;
     }
 
     fn toggle(&mut self, gender: bool, value: bool) {
@@ -1046,6 +1121,11 @@ impl LibraryQuery {
             &mut self.props
         };
         *facet = (*facet != Some(value)).then_some(value);
+        if !gender && self.props.is_some_and(|props| {
+            self.slot.is_some_and(|slot| slot.starts_with("p_") != props)
+        }) {
+            self.slot = None;
+        }
         self.cache = None;
     }
 
@@ -1112,6 +1192,7 @@ impl LibraryQuery {
                 .any(|t| t.trim().eq_ignore_ascii_case(label.trim()) && !bulk::reserved(t.trim()));
         }
         self.terms.iter().all(|term| match term.word.as_str() {
+            _ if term.filename => term.matches_filename(x),
             "male" | "female" => x.gender == term.word,
             "props" | "prop" => x.slot.starts_with("p_"),
             "clothing" => !x.slot.starts_with("p_"),
@@ -1129,18 +1210,22 @@ impl LibraryQuery {
             code if term.is_slot => x.slot == code,
             word => {
                 let fields = searchable.get_or_insert_with(|| Self::build_searchable(x));
+                let matches = |s: &str| {
+                    if s.is_ascii() && word.is_ascii() && !word.is_empty() {
+                        s.as_bytes()
+                            .windows(word.len())
+                            .any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+                    } else {
+                        s.to_lowercase().contains(word)
+                    }
+                };
+                // Keep large texture lists out of the per-garment search cache.
+                let file_matches = |path: &String| path.rsplit(['/', '\\']).next().is_some_and(matches);
                 fields.contains(word)
                     || term.matches_model(&x.model)
+                    || (word.ends_with(".ytd") && x.textures.iter().any(file_matches))
+                    || (word.ends_with(".ydd") && x.alternates.iter().any(file_matches))
                     || x.durty_origin.as_ref().is_some_and(|origin| {
-                        let matches = |s: &str| {
-                            if s.is_ascii() && word.is_ascii() && !word.is_empty() {
-                                s.as_bytes()
-                                    .windows(word.len())
-                                    .any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
-                            } else {
-                                s.to_lowercase().contains(word)
-                            }
-                        };
                         matches(&origin.model)
                             || origin
                                 .creator
@@ -1213,7 +1298,9 @@ impl LibraryQuery {
     }
 }
 
-fn panel_target(width: f32, height: f32) -> Option<[usize; 2]> {
+fn panel_target(panel: Size<Pixels>, scale_factor: f32) -> Option<[usize; 2]> {
+    let width = f32::from(panel.width) * scale_factor;
+    let height = f32::from(panel.height) * scale_factor;
     if !width.is_finite() || !height.is_finite() || width < 1. || height < 1. {
         return None;
     }
@@ -1466,6 +1553,69 @@ mod viewport_size_tests {
 
     use super::{contained_point, panel_target, wheel_zoom};
     use gpui::{Bounds, point, px, size};
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires Windows GPUI. Use an isolated desktop to include maximized windows."]
+    fn simulated_monitor_dpi_changes() {
+        use gpui::{AppContext, Application, TitlebarOptions, WindowOptions};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use windows::Win32::{Foundation::{LPARAM, RECT, WPARAM}, UI::WindowsAndMessaging::*};
+        let finished = Arc::new(AtomicBool::new(false));
+        let passed = finished.clone();
+        Application::new().run(move |cx| {
+            let title = format!("vClothTool DPI test {}", std::process::id());
+            let handle = cx.open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title.clone().into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|cx| super::Studio::blank(cx.focus_handle())),
+            ).unwrap();
+            cx.spawn(async move |cx| {
+                let hwnd = unsafe { FindWindowW(None, &windows::core::HSTRING::from(title)) }.unwrap();
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                assert_eq!(pid, std::process::id());
+                for maximized in [false, true] {
+                    if maximized {
+                        if !std::env::var("VCLOTH_TEST_DESKTOP").is_ok_and(|s| s.starts_with("vcloth-test-")) {
+                            break;
+                        }
+                        unsafe { let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED); }
+                        assert!(unsafe { IsZoomed(hwnd) }.as_bool());
+                    }
+                    for dpi in [96usize, 120, 144, 192, 96] {
+                        let mut outer = RECT::default();
+                        let mut client = RECT::default();
+                        // Keep device dimensions fixed so Windows may omit WM_SIZE.
+                        unsafe {
+                            GetWindowRect(hwnd, &mut outer).unwrap();
+                            SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(dpi | (dpi << 16))),
+                                Some(LPARAM(&outer as *const RECT as isize)));
+                            GetClientRect(hwnd, &mut client).unwrap();
+                        }
+                        let scale = dpi as f32 / 96.;
+                        handle.update(cx, |_, window, _| {
+                            assert_eq!(window.scale_factor(), scale);
+                            let viewport = window.viewport_size();
+                            assert_eq!((f32::from(viewport.width) * scale).round() as i32, client.right);
+                            assert_eq!((f32::from(viewport.height) * scale).round() as i32, client.bottom);
+                        }).unwrap();
+                    }
+                }
+                passed.store(true, Ordering::SeqCst);
+                cx.update(|cx| cx.quit());
+            }).detach();
+        });
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn wheel_zoom_tracks_distance_and_stops_at_limits() {
         let fine = (0..48).fold(1., |zoom, _| wheel_zoom(zoom, 1., 8.));
@@ -1480,11 +1630,36 @@ mod viewport_size_tests {
     }
 
     #[test]
+    fn monitor_scale_preserves_pointer_alignment_and_work_area() {
+        let panel = Bounds::new(point(px(17.), px(39.)), size(px(720.), px(400.)));
+        let pointer = point(px(197.), px(339.));
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let target = panel_target(panel.size, dpi).unwrap();
+            assert_eq!(target, [(720. * dpi) as usize, (400. * dpi) as usize]);
+            assert_eq!(contained_point(panel, pointer, target), Some([0.25, 0.75]));
+            let large = panel_target(size(px(2500.), px(1200.)), dpi).unwrap();
+            assert!(large[0] <= 3072 && large[0] * large[1] <= 4_200_000);
+
+            let desktop = Bounds::new(
+                point(px(-1920. / dpi), px(24.)),
+                size(px(1920. / dpi), px(1040. / dpi)),
+            );
+            let initial = super::studio_window_bounds(desktop);
+            assert_eq!(initial.center(), desktop.center());
+            assert!(initial.size.width + px(20.) <= desktop.size.width);
+            assert!(initial.size.height + px(48.) <= desktop.size.height);
+            if dpi == 1. {
+                assert_eq!(initial.size, size(px(1260.), px(820.)));
+            }
+        }
+    }
+
+    #[test]
     fn aspect_and_pointer_follow_the_displayed_frame() {
-        assert_eq!(panel_target(0., 800.), None);
-        assert_eq!(panel_target(400., 400.), Some([400, 400]));
+        assert_eq!(panel_target(size(px(0.), px(800.)), 1.), None);
+        assert_eq!(panel_target(size(px(400.), px(400.)), 1.), Some([400, 400]));
         for (w, h) in [(400., 900.), (900., 400.), (1800., 320.), (800., 800.)] {
-            let [x, y] = panel_target(w, h).unwrap();
+            let [x, y] = panel_target(size(px(w), px(h)), 1.).unwrap();
             assert!(x.max(y) <= 3072 && x * y <= 4200000);
             assert!(x as f32 >= w && y as f32 >= h);
             assert!((x as f32 / y as f32 - w / h).abs() < 0.02);
@@ -1523,6 +1698,7 @@ mod query_tests {
         }));
         assert!(LibraryQuery::from("durty jacket sea_blUE COASTAL").matches(&item));
         assert!(LibraryQuery::from("durty-changed jacket").matches(&item));
+        assert!(LibraryQuery::from(r#"durty "SEA_Blue.ytd""#).matches(&item));
         assert!(!LibraryQuery::from("durty red").matches(&item));
         item.textures = vec!["a.ytd".into(); 8];
         assert_eq!(item.texture_label(7), Some("SEA_Blue.ytd"));
@@ -1685,6 +1861,69 @@ mod query_tests {
         assert!(q.rows(&items, 0).is_none());
     }
     #[test]
+    fn library_titles_prefer_display_names_and_identify_reserved_drawables() {
+        let mut item = pack::Item {
+            model: "mp_m_freemode_01^jbib_014_u.ydd".into(),
+            ..Default::default()
+        };
+        assert_eq!(super::garment_title(&item), "jbib_014_u.ydd");
+        item.labels.insert("en".into(), "Denim jacket".into());
+        assert_eq!(super::garment_title(&item), "Denim jacket");
+        assert!(LibraryQuery::from("jbib_014_u.ydd").matches(&item));
+        item.labels.insert("en".into(), "  ".into());
+        item.reserved_drawable = true;
+        assert_eq!(super::garment_title(&item), "Reserved ID");
+    }
+
+    #[test]
+    fn library_search_finds_texture_and_alternate_filenames_without_parent_folders() {
+        let item = pack::Item {
+            model: "tee.ydd".into(),
+            textures: vec!["".into(), "archive/Café_blue.ytd".into()],
+            alternates: vec!["archive/short_sleeve.ydd".into()],
+            ..Default::default()
+        };
+        assert!(LibraryQuery::from("CAFÉ_blue.YTD tee").matches(&item));
+        assert!(LibraryQuery::from("short_sleeve.ydd").matches(&item));
+        assert!(!LibraryQuery::from("archive/Café_blue.ytd").matches(&item));
+        assert!(!LibraryQuery::from("blue").matches(&item));
+    }
+
+    #[test]
+    fn quoted_filenames_keep_spaces_punctuation_and_filter_words_literal() {
+        let item = pack::Item {
+            gender: "female".into(),
+            slot: "jbib".into(),
+            model: r"C:\Pack\male prop (1).ydd".into(),
+            alternates: vec!["archive/left hand prop.ydd".into()],
+            textures: vec![String::new(), "archive/Café  [A]+#1.ytd".into()],
+            physics: Some("pack/top 1.yld".into()),
+            ..Default::default()
+        };
+        for text in [
+            r#""male prop (1).YDD""#,
+            r#"female "left hand prop.ydd" jbib"#,
+            r#""CAFÉ  [a]+#1.ytd" "top 1.yld""#,
+        ] {
+            let mut fields = None;
+            assert!(LibraryQuery::from(text).matches_with(&item, &mut fields), "{text}");
+            assert!(fields.is_none());
+        }
+        for text in [
+            r#""prop (1).ydd""#,
+            r#""archive/left hand prop.ydd""#,
+            r#"male "male prop (1).ydd""#,
+            r#""Café [A]+#1.ytd""#,
+            r#""""#,
+        ] {
+            assert!(!LibraryQuery::from(text).matches(&item), "{text}");
+        }
+        let mut query = LibraryQuery::from(r#""male prop (1).ydd""#);
+        query.toggle(true, false);
+        assert!(!query.matches(&item));
+    }
+
+    #[test]
     fn category_search_accepts_creator_names_and_game_codes() {
         for slot in pack::SLOTS {
             let item = pack::Item {
@@ -1710,9 +1949,12 @@ mod query_tests {
             if i % 3 == 0 {
                 item.tags.push("Café".into());
             }
+            if i % 4096 == 0 {
+                item.textures = ('a'..='z').map(|letter| format!("tee_diff_000_{letter}.ytd")).collect();
+            }
         }
         let mut query = LibraryQuery::default();
-        for text in ["female", "tee", "tee03", "tag:Café", "male café", "missing"] {
+        for text in ["female", "tee", "tee03", "tag:Café", "male café", "missing", "diff_000_z.ytd"] {
             query.change(|s| *s = text.to_owned());
             let expected: Vec<_> = items
                 .iter()
@@ -2085,18 +2327,20 @@ struct Studio {
     tools: tools::State,
     // Undo and draft snapshots may still refer to a generated YTD after a save.
     generated_variations: Vec<tempfile::TempDir>,
-    palette: Option<(String, usize)>,
+    palette: Option<shortcuts::Palette>,
     import_options: bool,
     build_wizard: bool,
     build_target: u8,
     settings_modal: bool,
     settings_section: usize,
+    modal_cursor: Option<usize>,
     keyboard_region: Option<(usize, usize)>,
     advanced_item: bool,
     advanced_texture: bool,
     advanced_outfit: bool,
     issues_only: bool,
     slot_picker_open: bool,
+    slot_cursor: usize,
     context_menu: Option<(MenuTarget, Point<Pixels>)>,
     library_collapsed: bool,
     inspector_collapsed: bool,
@@ -2107,6 +2351,7 @@ struct Studio {
     library_drag: Option<LibraryDrag>,
     tools_menu_open: bool,
     file_menu: Option<bool>,
+    file_cursor: usize,
     group_by_category: bool,
     collapsed_categories: std::collections::BTreeSet<String>,
     collapsed_subfolders: std::collections::BTreeSet<String>,
@@ -2220,12 +2465,14 @@ impl Studio {
             build_target: 0,
             settings_modal: false,
             settings_section: 0,
+            modal_cursor: None,
             keyboard_region: None,
             advanced_item: false,
             advanced_texture: false,
             advanced_outfit: false,
             issues_only: false,
             slot_picker_open: false,
+            slot_cursor: 0,
             context_menu: None,
             library_collapsed: false,
             inspector_collapsed: false,
@@ -2236,6 +2483,7 @@ impl Studio {
             library_drag: None,
             tools_menu_open: false,
             file_menu: None,
+            file_cursor: 0,
             group_by_category: true,
             collapsed_categories: Default::default(),
             collapsed_subfolders: Default::default(),
@@ -2280,7 +2528,12 @@ impl Studio {
         !self.p.items.is_empty() || !self.p.tattoos.is_empty() || !self.p.makeup.is_empty()
     }
 
+    #[cfg(test)]
     fn commands(&self, filter: &str) -> Vec<(&str, Action)> {
+        self.window_commands(filter, f32::INFINITY)
+    }
+
+    fn window_commands(&self, filter: &str, width: f32) -> Vec<(&str, Action)> {
         if let Some(query) = filter.strip_prefix("Presets > ") {
             return self.preset_commands(query);
         }
@@ -2350,10 +2603,11 @@ impl Studio {
                 .map(|i| vec![("Move here", MoveGarment(self.index, i - 1))])
                 .unwrap_or_default();
         }
-        let mut commands = vec![
-            ("New project", New),
-            ("Open project", Open),
-            ("Quick preview", QuickLook),
+        let mut commands = vec![("New project", New), ("Open project", Open)];
+        if self.path.is_none() {
+            commands.push(("Quick preview", QuickLook));
+        }
+        commands.extend([
             ("Settings", OpenSettings),
             (
                 "Import project ZIP, FiveM ZIP or clothing ZIPs and RPFs",
@@ -2383,7 +2637,7 @@ impl Studio {
             ("Prepare portable update", PrepareUpdate),
             ("Restore previous build", RestoreBuild),
             ("New from editor preset", NewFromPreset),
-        ];
+        ]);
         if self.path.is_some() {
             commands.extend([
                 ("Close project tab   Ctrl+W", CloseTab),
@@ -2498,13 +2752,15 @@ impl Studio {
                     ));
                 }
             }
+            if self.p.addon {
+                commands.push(("Toggle Durty clothes dump", ToggleClothesDump));
+            }
             commands.extend([
                 ("Default to male for unprefixed imports", Gender(false)),
                 ("Default to female for unprefixed imports", Gender(true)),
                 ("Project details and notes", ProjectDetails),
                 ("Toggle FiveM group folders", ToggleGroupFolders),
                 ("Toggle FiveM category folders", ToggleCategoryFolders),
-                ("Toggle Durty clothes dump", ToggleClothesDump),
                 ("Toggle Durty tattoos dump", ToggleTattoosDump),
                 ("Toggle linked assets", ToggleLinkedAssets),
                 ("Toggle Auto DXT on import", ToggleAutoCompressImports),
@@ -2567,10 +2823,6 @@ impl Studio {
                 ),
                 ("Open makeup stack", Tool(tools::Tool::MakeupStack(false))),
                 ("Preview makeup layer", Tool(tools::Tool::MakeupTry(true))),
-                (
-                    "Remove last makeup layer",
-                    Tool(tools::Tool::MakeupTry(false)),
-                ),
                 ("Makeup from PNG", Tool(tools::Tool::Makeup)),
                 ("Port FiveM resource", Tool(tools::Tool::Port)),
                 ("Port for grzy", Tool(tools::Tool::PortGrzy)),
@@ -2609,27 +2861,30 @@ impl Studio {
             ]);
             if let Some((index, layer)) = self.tools.makeup_layers.iter().enumerate().next_back() {
                 commands.push(("Save makeup stack", Tool(tools::Tool::MakeupStack(true))));
-                commands.push((
-                    "Export makeup layers PNG",
-                    Tool(tools::Tool::MakeupExport(false)),
-                ));
-                commands.push(("Build makeup layers", Tool(tools::Tool::MakeupExport(true))));
-                use extras::LayerEdit::*;
-                let edit = |op| Tool(tools::Tool::MakeupEdit(index, op));
-                commands.extend([
-                    (
-                        if layer.visible {
-                            "Hide top makeup layer"
-                        } else {
-                            "Show top makeup layer"
-                        },
-                        edit(Toggle),
-                    ),
-                    ("Decrease makeup opacity", edit(Dim)),
-                    ("Increase makeup opacity", edit(Brighten)),
-                ]);
-                if index > 0 {
-                    commands.push(("Move top makeup layer down", edit(Down)));
+                if self.tools.makeup_layers.iter().any(|l| l.visible && l.opacity > 0) {
+                    commands.push(("Export makeup layers PNG", Tool(tools::Tool::MakeupExport(false))));
+                    commands.push(("Build makeup layers", Tool(tools::Tool::MakeupExport(true))));
+                }
+                if self.p.items.get(self.index).is_some_and(|item| {
+                    self.tools.makeup_active(item, item.textures.get(self.texture).map(Path::new))
+                }) {
+                    use extras::LayerEdit::*;
+                    let edit = |op| Tool(tools::Tool::MakeupEdit(index, op));
+                    commands.push(("Remove last makeup layer", Tool(tools::Tool::MakeupTry(false))));
+                    commands.push((if layer.visible {
+                        "Hide top makeup layer"
+                    } else {
+                        "Show top makeup layer"
+                    }, edit(Toggle)));
+                    if layer.opacity > 0 {
+                        commands.push(("Decrease makeup opacity", edit(Dim)));
+                    }
+                    if layer.opacity < 100 {
+                        commands.push(("Increase makeup opacity", edit(Brighten)));
+                    }
+                    if index > 0 {
+                        commands.push(("Move top makeup layer down", edit(Down)));
+                    }
                 }
             }
             {
@@ -2654,6 +2909,33 @@ impl Studio {
                     ("Reset textures workspace", WorkspaceLayout(Reset(Textures))),
                     ("Reset issues workspace", WorkspaceLayout(Reset(Issues))),
                 ]);
+                if !self.p.items.is_empty() && !self.expanded && !self.tools.tattoo_open
+                    && self.quick.is_none() && !self.busy && self.tools.editor.is_none()
+                {
+                    let (left, right) = self.sidebar_widths(width);
+                    // Start from the displayed sizes, just like dragging a divider.
+                    let space = width - 340.
+                        - if self.library_collapsed { 0. } else { left + 6. }
+                        - if self.inspector_collapsed { 0. } else { right + 6. };
+                    let grow = space.clamp(0., 24.);
+                    for (label, library, delta) in [
+                        ("Widen library panel", true, grow),
+                        ("Narrow library panel", true, -24.),
+                        ("Widen inspector panel", false, grow),
+                        ("Narrow inspector panel", false, -24.),
+                    ] {
+                        let widths = if library && !self.library_collapsed {
+                            [wardrobe::layouts::library_width(left + delta), right]
+                        } else if !library && !self.inspector_collapsed {
+                            [left, wardrobe::layouts::inspector_width(right + delta)]
+                        } else {
+                            continue;
+                        };
+                        if widths != [left, right] {
+                            commands.push((label, ResizeSidebar { library, widths }));
+                        }
+                    }
+                }
             }
             commands.extend([
                 (
@@ -2749,6 +3031,25 @@ impl Studio {
             }
             if !self.p.items.is_empty() {
                 if let Some(item) = self.p.items.get(self.index) {
+                    if item.textures.get(self.texture).is_some() {
+                        commands.push(("Paint YTD texture", Tool(tools::Tool::Start)));
+                    }
+                    if self.tools.lod_model.is_some() && self.view.is_some() {
+                        commands.push(("Paint embedded YDD texture", Tool(tools::Tool::StartEmbedded)));
+                    }
+                    if self.view.as_ref().is_some_and(|view| view.section_count() > 0) {
+                        use preview::Visibility;
+                        if self.tools.editor.is_none() && !self.tools.comparing && !self.tools.tattoo_open {
+                            commands.push(("Inspect surface at target (M)", Tool(tools::Tool::MeshPick)));
+                        }
+                        commands.extend([
+                            ("Next mesh", Tool(tools::Tool::MeshStep(1))),
+                            ("Previous mesh", Tool(tools::Tool::MeshStep(-1))),
+                            ("Hide or show selected mesh", Tool(tools::Tool::MeshVisibility(Visibility::Toggle))),
+                            ("Solo selected mesh", Tool(tools::Tool::MeshVisibility(Visibility::Solo))),
+                            ("Show all meshes", Tool(tools::Tool::MeshVisibility(Visibility::All))),
+                        ]);
+                    }
                     if !self.tools.selected.is_empty()
                         && matches!(item.slot.as_str(), "feet" | "p_head" | "berd")
                     {
@@ -3384,8 +3685,10 @@ impl Studio {
                     QuickLook => "quick look",
                     FromFiveM => "import fivem resource folder",
                     Tool(tools::Tool::Files) => "choose files import loose ydd ytd",
+                    Tool(tools::Tool::Start | tools::Tool::StartEmbedded) => "edit paint brush",
                     Tool(tools::Tool::Check) => "check project validation",
                     Search => "search library",
+                    ResizeSidebar { .. } => "resize sidebar width",
                     Build => "export fivem resource",
                     _ => "",
                 };
@@ -3443,14 +3746,12 @@ impl Studio {
         let n = self.p.items.len();
         let mut rows_model: Vec<LibraryRow> = Vec::new();
         keys.clear();
-        let source_indices: Vec<usize> = match visible {
-            Some(v) => v.to_vec(),
-            None => (0..n).collect(),
-        };
-        if self.group_by_category && !source_indices.is_empty() {
+        let source_indices = (0..visible.map_or(n, |v| v.len()))
+            .map(|i| visible.map_or(i, |v| v[i]));
+        if self.group_by_category && source_indices.len() != 0 {
             let mut by_slot: std::collections::BTreeMap<&str, Vec<usize>> =
                 std::collections::BTreeMap::new();
-            for &idx in &source_indices {
+            for idx in source_indices {
                 by_slot
                     .entry(self.p.items[idx].slot.as_str())
                     .or_default()
@@ -3568,7 +3869,7 @@ impl Studio {
             return None;
         }
         let pos = current.and_then(|j| match &visible {
-            Some(rows) => rows.iter().position(|&i| i == j),
+            Some(rows) => self.wardrobe.row_position(rows, j),
             None => (j < n).then_some(j),
         });
         let target = match (pos, forward) {
@@ -3622,10 +3923,10 @@ impl Studio {
         let visible = self.filtered_rows();
         if self.wardrobe.mode != wardrobe::Mode::List {
             if let Some(indices) = visible {
-                let Some(end) = indices.iter().position(|&j| j == idx) else {
+                let Some(end) = self.wardrobe.row_position(&indices, idx) else {
                     return;
                 };
-                let start = indices.iter().position(|&j| j == anchor).unwrap_or(end);
+                let start = self.wardrobe.row_position(&indices, anchor).unwrap_or(end);
                 self.tools
                     .selected
                     .extend(indices[start.min(end)..=start.max(end)].iter().copied());
@@ -3759,6 +4060,11 @@ impl Studio {
             t.marked_rows = None;
             return;
         }
+        if t.marked_rows.is_none() {
+            self.issues_only = false;
+            self.slot_picker_open = false;
+            self.search_input.clear();
+        }
         self.query = None;
         if !t.selected.contains(&self.index) {
             let next = rows.partition_point(|&i| i < self.index);
@@ -3774,6 +4080,7 @@ impl Studio {
         self.install_preview(defer_render, None);
     }
     fn install_preview(&mut self, defer_render: bool, prepared: Option<preview::Preview>) {
+        self.fit.show_after = false;
         if let Some(rows) = &self.tools.marked_rows {
             if self.tools.reviewing_duplicates() {
                 // Switching between pair members must keep unticked rows visible.
@@ -3802,6 +4109,7 @@ impl Studio {
             self.pan = [0.; 2];
         }
         self.tools.last_selection = Some(self.index);
+        self.tools.mesh_cursor = None;
         let previous = self.frame.take();
         self.awaiting_selection_frame = false;
         self.view = None;
@@ -4101,7 +4409,7 @@ impl Studio {
         let size = self
             .quick
             .as_ref()
-            .map_or(self.panel_render_size, quick_look::Viewer::target);
+            .map_or(self.panel_render_size, |q| q.target);
         let floor = self.floor && self.quick.is_none();
         let shadow = self.tools.ground_shadow && self.quick.is_none() && !floor;
         let pinned = self.pinned_floor;
@@ -4476,9 +4784,13 @@ impl Studio {
         self.record_tabs();
         closed
     }
+    fn needs_close_prompt(&self, all: bool) -> bool {
+        self.dirty || self.tools.makeup_dirty
+            || (all && self.tabs.iter().any(|tab| tab.dirty || tab.tools.makeup_dirty))
+    }
     fn finish_window(&mut self, handle: AnyWindowHandle, cx: &mut Context<Self>) -> bool {
         if cx.try_global::<ImageExport>().is_some() {
-            self.message = if self.dirty || self.tabs.iter().any(|tab| tab.dirty) {
+            self.message = if self.needs_close_prompt(true) {
                 cx.global_mut::<ImageExport>().close_prompt = Some(handle);
                 "Studio will ask about unsaved changes after the image export.".into()
             } else {
@@ -4535,7 +4847,7 @@ impl Studio {
         if !self.can_close(window, cx) {
             return false;
         }
-        if self.dirty || (window.is_some() && self.tabs.iter().any(|tab| tab.dirty)) {
+        if self.needs_close_prompt(window.is_some()) {
             self.spawn_native(Action::ResolveClose(window), cx);
             return false;
         }
@@ -4544,6 +4856,16 @@ impl Studio {
 
     // Invoked on the native-dialog worker with exclusive ownership of all tabs.
     fn resolve_close(&mut self, all: bool) -> Result<()> {
+        // Decide on separate stacks before discarding any project recovery drafts.
+        anyhow::ensure!(
+            self.tools.confirm_makeup(self.path.as_deref(), None)?,
+            "Close cancelled."
+        );
+        if all {
+            for tab in &mut self.tabs {
+                anyhow::ensure!(tab.tools.confirm_makeup(tab.path.as_deref(), None)?, "Close cancelled.");
+            }
+        }
         let mut projects = vec![];
         if self.dirty {
             projects.push(self.active)
@@ -4555,6 +4877,16 @@ impl Studio {
                     .filter_map(|(i, tab)| (tab.dirty && i != self.active).then_some(i)),
             )
         }
+        if !projects.is_empty() {
+            self.resolve_project_changes(projects)?;
+        }
+        if !all {
+            self.close_document();
+        }
+        Ok(())
+    }
+
+    fn resolve_project_changes(&mut self, projects: Vec<usize>) -> Result<()> {
         let paths = projects
             .iter()
             .filter_map(|&i| self.documents().nth(i)?.path.as_ref())
@@ -4574,9 +4906,6 @@ impl Studio {
         }
         self.apply_close_choice(projects, choice == Yes)
             .map_err(|err| anyhow::anyhow!("Could not close project. {err:#}"))?;
-        if !all {
-            self.close_document();
-        }
         Ok(())
     }
     fn apply_close_choice(&mut self, projects: Vec<usize>, save: bool) -> Result<()> {
@@ -4729,7 +5058,7 @@ impl Studio {
         self.stamp = current;
         self.thumbnail_epoch = std::time::Instant::now();
         self.p = saved;
-        self.tools = Default::default();
+        self.tools.reset_for_reload();
         self.tools.restore_editions(&path, &mut self.p);
         self.tools.profiles = publish::recent(&path).unwrap_or_default();
         self.index = next.unwrap_or(0);
@@ -4808,6 +5137,10 @@ impl Studio {
     }
 
     fn open_or_create(&mut self, path: PathBuf, setup: Option<Project>) -> Result<()> {
+        self.open_document(path, setup, true)
+    }
+
+    fn open_document(&mut self, path: PathBuf, setup: Option<Project>, interactive: bool) -> Result<()> {
         let _timing = profile::span("project.open_or_create");
         let create = setup.is_some();
         let path = std::path::absolute(path)?;
@@ -4822,27 +5155,25 @@ impl Studio {
                 .is_some_and(|x| x.eq_ignore_ascii_case("vcloth")),
             "Choose a .vcloth project file."
         );
-        if create {
+        let existing = project::open_paths::matching(
+            &path,
+            self.documents().filter_map(|tab| tab.path.as_deref()),
+        );
+        if let Some(existing) = existing {
             anyhow::ensure!(
-                !project::open_paths::occupied(
-                    &path,
-                    self.documents().filter_map(|tab| tab.path.as_deref())
-                ),
+                !create,
                 "This project is already open. Choose a different name."
             );
-        }
-        if !create && let Ok(key) = path.canonicalize() {
-            let found = self.documents().position(|tab| {
-                tab.path
-                    .as_ref()
-                    .and_then(|p| p.canonicalize().ok())
-                    .as_ref()
-                    == Some(&key)
-            });
-            if let Some(index) = found {
+            let index = self
+                .documents()
+                .position(|tab| tab.path.as_deref() == Some(existing));
+            if let Some(index) = index {
+                if !interactive {
+                    progress::begin_commit()?;
+                }
                 self.switch_tab(index);
-                return Ok(());
             }
+            return Ok(());
         }
         let mut before = if create { None } else { project::stamp(&path)? };
         let draft = project::draft_path(&path);
@@ -4857,10 +5188,14 @@ impl Studio {
         let mut undo_saved = None;
         if !create {
             let options = session::recovery_options(&path, &observed)?;
+            anyhow::ensure!(
+                interactive || options.is_empty(),
+                "Recovery copies need review. Open this project in Studio first."
+            );
             for (i, file) in options.iter().enumerate() {
                 let is_local = file != &draft;
                 let label = if is_local {
-                    "local copy from a failed autosave"
+                    "local copy from a failed save"
                 } else {
                     "draft"
                 };
@@ -4953,9 +5288,9 @@ impl Studio {
                             project::stamp_matches(file, &captured)?,
                             "The local copy changed during recovery. Reopen the project."
                         );
-                        if let Ok(saved) = project::open_captured(&path, &before) {
-                            undo_saved = Some(project::history::Snapshot::capture(&saved, None));
-                        }
+                    }
+                    if let Ok(saved) = project::open_captured(&path, &before) {
+                        undo_saved = Some(project::history::Snapshot::from_owned(saved, None));
                     }
                     recovery = Some(project);
                     break;
@@ -4972,17 +5307,24 @@ impl Studio {
         } else {
             match project::open_captured(&path, &before) {
                 Ok(p) => p,
+                Err(e) if !interactive => return Err(e),
                 Err(e) => {
                     progress::checkpoint()?;
                     let previous = project::backups::newest_usable(&path)?;
                     progress::checkpoint()?;
-                    let malformed = e.is::<serde_json::Error>();
-                    let decline = if malformed {
-                        "No cancels opening the project."
-                    } else {
+                    if before.is_none() && previous.is_none() {
+                        anyhow::bail!(
+                            "Project not found. Reconnect the drive or use Open to locate {}.",
+                            path.display()
+                        );
+                    }
+                    let can_relink = e.is::<project::MissingAsset>();
+                    let decline = if can_relink {
                         "No lets you locate missing assets."
+                    } else {
+                        "No cancels opening the project."
                     };
-                    if malformed && previous.is_none() {
+                    if !can_relink && previous.is_none() {
                         rfd::MessageDialog::new()
                             .set_level(rfd::MessageLevel::Error)
                             .set_title("Cannot open project")
@@ -4999,7 +5341,7 @@ impl Studio {
                         .set_buttons(rfd::MessageButtons::YesNo).show()==rfd::MessageDialogResult::Yes {
                         backup_loaded=Some(depth);
                         previous
-                    } else if malformed {
+                    } else if !can_relink {
                         return Err(e);
                     } else {
                         let Some((repaired, n)) = Self::repair_manifest(&path, &before,false)? else { return Err(e) };
@@ -5076,11 +5418,13 @@ impl Studio {
         if relinked > 0 {
             self.message = format!("Relinked {relinked} assets. Save to keep changes.");
         }
-        if (!self.dirty && !create) || undo_saved.is_some() {
-            self.restore_history();
-        }
         if let Some(snapshot) = undo_saved {
+            // The journal describes the last save, before the recovered edits.
+            self.restore_history(snapshot.garments().len());
             self.record_edit(HistoryEntry::Project(Box::new(snapshot)));
+            self.message.push_str(" Ctrl+Z returns to the last save.");
+        } else if !self.dirty && !create {
+            self.restore_history(self.p.items.len());
         }
         self.texture = self.tools.preview_variation(&self.p.items, self.index);
         self.load_project_camera();
@@ -5236,13 +5580,13 @@ impl Studio {
         if self.p.review_duplicates {
             return self.review_import(paths, false);
         }
-        let (items, warnings, skipped, artwork) = self.scan_import(paths)?;
+        let (items, warnings, skipped, artwork) = Self::scan_import(&self.p, paths)?;
         progress::begin_commit()?;
         self.finish_import(items, warnings, skipped, Default::default(), artwork);
         Ok(())
     }
     fn scan_import(
-        &self,
+        project: &Project,
         paths: &[PathBuf],
     ) -> Result<(Vec<pack::Item>, Vec<String>, usize, import_review::Artwork)> {
         let mut artwork = import_review::Artwork::default();
@@ -5260,7 +5604,7 @@ impl Studio {
         };
         let collect_slots = matches!(paths,[folder] if folder.is_dir());
         let has_folder = collect_slots || paths.iter().any(|path| path.is_dir());
-        let recover_ink = self.p.addon && has_folder;
+        let recover_ink = project.addon && has_folder;
         if has_folder && artwork.generated.is_none() {
             artwork.generated = Some(tempfile::tempdir()?);
         }
@@ -5270,15 +5614,15 @@ impl Studio {
             .map(|dir| (dir, &mut artwork.ink));
         let (mut items, mut warnings) = pack::scan_import(
             paths,
-            if self.p.female { "female" } else { "male" },
+            if project.female { "female" } else { "male" },
             recovery,
             collect_slots.then_some((&mut artwork.slots, scratch)),
-            scratch.filter(|_| !self.p.addon),
+            scratch.filter(|_| !project.addon),
         )?;
         let designs = artwork.ink.designs.len();
         if designs > 0 {
             let mut known: std::collections::HashSet<_> =
-                self.p.tattoos.iter().map(|d| d.spec.identity()).collect();
+                project.tattoos.iter().map(|d| d.spec.identity()).collect();
             artwork
                 .ink
                 .designs
@@ -5293,14 +5637,14 @@ impl Studio {
         let found = artwork.slots.len();
         artwork
             .slots
-            .retain(|name, _| !self.p.makeup.contains_key(name));
+            .retain(|name, _| !project.makeup.contains_key(name));
         if found > artwork.slots.len() {
             warnings.push(format!(
                 "Kept {} existing makeup slots. Use Add makeup to project to replace them.",
                 found - artwork.slots.len()
             ));
         }
-        if self.p.addon {
+        if project.addon {
             let mut incoming = project::Project {
                 items,
                 addon: true,
@@ -5329,7 +5673,7 @@ impl Studio {
         }
         let rules = pack::conditional_switches(&items)?.len();
         let existing: std::collections::HashSet<_> =
-            self.p.items.iter().map(|i| i.model.as_str()).collect();
+            project.items.iter().map(|i| i.model.as_str()).collect();
         let scanned = items.len();
         items.retain(|i| !existing.contains(i.model.as_str()));
         let skipped = scanned - items.len();
@@ -5362,7 +5706,7 @@ impl Studio {
         let mut items = items;
         import_review::apply_compression(&self.p, &mut items);
         let added = artwork.summary();
-        if let Some(dir) = artwork.generated
+        if let Some(dir) = artwork.generated.take()
             && !dir
                 .path()
                 .read_dir()
@@ -5371,15 +5715,9 @@ impl Studio {
             self.generated_variations.push(dir);
         }
         if !added.is_empty() {
-            self.p.tattoo_outputs.merge_formats(
-                &mut self.p.tattoos,
-                &mut artwork.ink.designs,
-                artwork.ink.outputs,
-            );
-            self.p.tattoos_dump |= artwork.ink.dump;
-            self.p.tattoos.extend(artwork.ink.designs);
-            if !artwork.slots.is_empty() {
-                self.p.makeup.extend(artwork.slots);
+            let has_makeup = !artwork.slots.is_empty();
+            artwork.apply(&mut self.p);
+            if has_makeup {
                 self.tools.makeup_index = 0;
             }
             if items.is_empty() && replacements.is_empty() {
@@ -5661,7 +5999,7 @@ impl Studio {
             else {
                 return Ok(None);
             };
-            (project, Vec::new(), Some(scratch))
+            (project, Vec::new(), Some((scratch, None)))
         } else {
             package::merge_source(&other, &dest)?
         };
@@ -5674,7 +6012,7 @@ impl Studio {
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("Open a project before merging."))?,
             &other,
-            scratch.as_ref(),
+            scratch.as_ref().map(|(dir, _)| dir),
         )?;
         assets.report(&mut warnings);
         progress::checkpoint()?;
@@ -5854,6 +6192,9 @@ impl Studio {
 
     fn run_action(&mut self, a: Action, defer_camera: bool) -> Result<()> {
         use crate::Action::*;
+        if !matches!(a, Tool(tools::Tool::MeshPick) | ZoomIn | ZoomOut | WheelZoom(_)) {
+            self.tools.mesh_cursor = None;
+        }
         if matches!(
             a,
             FilterGender(_)
@@ -6161,7 +6502,7 @@ impl Studio {
                     .pending_update
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("Missing update"))?;
-                if self.dirty || self.tabs.iter().any(|tab| tab.dirty) {
+                if self.needs_close_prompt(true) {
                     self.resolve_close(true)?;
                 }
                 update.install()?;
@@ -6224,19 +6565,7 @@ impl Studio {
                     false,
                 );
             }
-            Mcp => {
-                if self.server.take().is_none() {
-                    let server = mcp_http::LocalServer::start()?;
-                    self.message = format!(
-                        "MCP listening at {}. Copy settings only for a trusted client.",
-                        server.endpoint()
-                    );
-                    self.server = Some(server)
-                } else {
-                    self.message = "MCP stopped.".into()
-                }
-                return Ok(());
-            }
+            Mcp => anyhow::bail!("Start MCP from the desktop window."),
             ExportEditorPreset => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Editor preset", &["json"])
@@ -6376,6 +6705,7 @@ impl Studio {
                 && !matches!(
                     a,
                     OpenSettings
+                        | Tool(tools::Tool::MeshPick)
                         | SettingsSection(0 | 2)
                         | BrowseLocalCopies
                         | RecoverLocal(_)
@@ -6538,6 +6868,7 @@ impl Studio {
             }
             BrowseLocalCopies => {
                 self.local_copies = Some(session::local_copies()?);
+                self.modal_cursor = None;
                 return Ok(());
             }
             RecoverLocal(index) => {
@@ -6591,6 +6922,7 @@ impl Studio {
                 use anyhow::Context as _;
                 let path = self.path.as_ref().context("Open a project first")?;
                 self.versions = Some(project::backups::inventory(path)?);
+                self.modal_cursor = None;
                 return Ok(());
             }
             CompareProject | CompareSaved | CompareVersion(_) => {
@@ -6843,6 +7175,15 @@ impl Studio {
                 } else {
                     (&mut self.redo, &mut self.undo)
                 };
+                if from.is_empty() {
+                    self.message = if matches!(a, Undo) {
+                        "Nothing to undo."
+                    } else {
+                        "Nothing to redo."
+                    }
+                    .into();
+                    return Ok(());
+                }
                 // A failed disk edit stays on its original stack for retry.
                 if let Some(entry) = from.last_mut()
                     && entry.snapshot().is_none()
@@ -6884,8 +7225,15 @@ impl Studio {
                     }
                     self.wardrobe.rebind_rows(p.wardrobe_rows(&self.p));
                     to.push(HistoryEntry::Project(Box::new(p.exchange(&mut self.p))));
+                    self.message = if matches!(a, Undo) {
+                        "Undid project edit. Ctrl+Y to redo."
+                    } else {
+                        "Redid project edit. Ctrl+Z to undo."
+                    }
+                    .into();
                     if self.p.disable_draft_autosave {
                         self.autosave.cancel_pending();
+                        self.message.push_str(" Draft autosave is off.");
                     }
                     self.dirty = true;
                     self.pending_draft = true;
@@ -6924,16 +7272,29 @@ impl Studio {
                 return Ok(());
             }
             Search => {
+                if n == 0 {
+                    self.message = "Import clothing to search the library.".into();
+                    return Ok(());
+                }
+                self.expanded = false;
+                self.library_collapsed = false;
                 self.exit_duplicate_review();
+                self.slot_picker_open = false;
                 self.tools.marked_rows = None;
                 self.query.get_or_insert_with(LibraryQuery::default).editing = true;
                 return Ok(());
             }
             FilterSlot(slot) => {
                 self.exit_duplicate_review();
+                self.slot_picker_open = false;
                 self.tools.marked_rows = None;
                 let q = self.query.get_or_insert_with(LibraryQuery::default);
                 q.slot = if q.slot == slot { None } else { slot };
+                if let (Some(slot), Some(props)) = (q.slot, q.props)
+                    && slot.starts_with("p_") != props
+                {
+                    q.props = None;
+                }
                 q.cache = None;
                 return Ok(());
             }
@@ -6943,6 +7304,10 @@ impl Studio {
             }
             ToggleSlotPicker => {
                 self.slot_picker_open = !self.slot_picker_open;
+                if self.slot_picker_open {
+                    let current = self.query.as_ref().and_then(|q| q.slot);
+                    self.slot_cursor = category_options().position(|slot| slot == current).unwrap_or(0);
+                }
                 return Ok(());
             }
             ToggleRowCheck(idx) | SelectRowRange(idx) => {
@@ -6970,17 +7335,20 @@ impl Studio {
             OpenBuildWizard => {
                 self.settings_modal = false;
                 self.context_menu = None;
+                self.modal_cursor = None;
                 self.build_target = self.selected_build_target();
                 self.build_wizard = true;
                 return Ok(());
             }
             SelectBuildTarget(target) => {
+                self.modal_cursor = None;
                 self.build_target = target;
                 return Ok(());
             }
             OpenSettings | SettingsSection(_) => {
                 self.build_wizard = false;
                 self.context_menu = None;
+                self.modal_cursor = None;
                 self.settings_section = match a {
                     SettingsSection(i) => i,
                     _ => 0,
@@ -7007,6 +7375,17 @@ impl Studio {
                     1 => self.advanced_texture = !self.advanced_texture,
                     _ => self.advanced_outfit = !self.advanced_outfit,
                 }
+                return Ok(());
+            }
+            ResizeSidebar { library, widths } => {
+                [self.library_width, self.inspector_width] = widths;
+                let (panel, size) = if library {
+                    ("Library", self.library_width)
+                } else {
+                    ("Inspector", self.inspector_width)
+                };
+                self.message = format!("{panel} width {size:.0} pixels.");
+                self.save_workspace();
                 return Ok(());
             }
             ToggleSidebar(left) => {
@@ -7115,7 +7494,7 @@ impl Studio {
                 progress::checkpoint()?;
                 self.edit();
                 self.p = old;
-                self.tools = Default::default();
+                self.tools.reset_for_reload();
                 self.tools.profiles = profiles;
                 self.thumbnail_epoch = std::time::Instant::now();
                 self.index = 0;
@@ -7141,30 +7520,33 @@ impl Studio {
             }
             Build => {
                 let _snapshot = crate::snapshot::begin();
-                let (_scratch, build) = self.tools.check_fivem_export(&self.p)?;
-                let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                let name = publish::project_resource_name(
+                    self.path.as_deref(),
+                    &self.p,
+                    self.tools.inspector,
+                )?;
+                let (_scratch, build, checked) = self.tools.check_fivem_export(&self.p)?;
+                let Some(dir) = rfd::FileDialog::new()
+                    .set_title(format!("Choose a parent folder for the new resource '{name}'"))
+                    .pick_folder()
+                else {
                     return Ok(());
                 };
-                let name = self
-                    .path
-                    .as_ref()
-                    .unwrap()
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy();
+                let target = publish::new_target(&dir, name)?;
                 let Some(enhanced) = self.tools.enhanced_for_build() else {
                     return Ok(());
                 };
                 if !self.confirm_build(
                     &build,
-                    &dir.join(name.as_ref()),
+                    checked,
+                    &target,
                     "Build resource",
                     self.tools.inspector,
                     enhanced.as_deref(),
                 )? {
                     return Ok(());
                 }
-                let profile = publish::build(&dir, &name, &build, self.tools.inspector, enhanced)?;
+                let profile = publish::build(&dir, name, &build, self.tools.inspector, enhanced)?;
                 self.record_build(profile);
                 return Ok(());
             }
@@ -7379,7 +7761,7 @@ impl Studio {
                     StorePrompt => "Store > ",
                     _ => "Price  $ ",
                 };
-                self.palette = Some((prompt.into(), 0));
+                self.palette = Some(shortcuts::Palette::prompt(prompt));
                 return Ok(());
             }
             ToggleRestriction(_) | ClearRestrictions => {
@@ -7424,7 +7806,7 @@ impl Studio {
                 return Ok(());
             }
             BlockPrompt => {
-                self.palette = Some(("Start at ".into(), 0));
+                self.palette = Some(shortcuts::Palette::prompt("Start at "));
                 return Ok(());
             }
             MoveBlock(start) => {
@@ -7439,7 +7821,7 @@ impl Studio {
                 self.index = start;
             }
             MovePrompt => {
-                self.palette = Some(("Position ".into(), 0));
+                self.palette = Some(shortcuts::Palette::prompt("Position "));
                 return Ok(());
             }
             Earlier | Later | MoveGarment(..) => {
@@ -7472,14 +7854,7 @@ impl Studio {
             }
             Renumber => {
                 self.edit();
-                let mut counts = std::collections::HashMap::new();
-                for i in &mut self.p.items {
-                    let k = counts
-                        .entry((i.gender.clone(), i.slot.clone()))
-                        .or_insert(0);
-                    i.index = *k;
-                    *k += 1;
-                }
+                bulk::renumber(&mut self.p.items);
             }
             ChangeAsset(asset) => {
                 use pack::Asset::{
@@ -7720,8 +8095,8 @@ impl Studio {
                     }
                     Left => self.camera[0] -= 0.3,
                     Right => self.camera[0] += 0.3,
-                    Up => self.camera[1] += 0.2,
-                    Down => self.camera[1] -= 0.2,
+                    Up => self.camera[1] = (self.camera[1] + 0.2).clamp(-1.57, 1.57),
+                    Down => self.camera[1] = (self.camera[1] - 0.2).clamp(-1.57, 1.57),
                     ZoomIn => self.camera[2] *= 1.2,
                     ZoomOut => self.camera[2] /= 1.2,
                     WheelZoom(target) => self.camera[2] = target,
@@ -7944,6 +8319,7 @@ impl Studio {
         if matches!(
             a,
             Action::Search | Action::New | Action::Open | Action::CloseTab | Action::Tab(_)
+                | Action::Commands
         ) {
             self.keyboard_region = None;
         }
@@ -8146,6 +8522,7 @@ impl Studio {
                 | Action::ToggleRowCheck(_)
                 | Action::SelectRowRange(_)
                 | Action::ToggleSidebar(_)
+                | Action::ResizeSidebar { .. }
                 | Action::ToggleToolsMenu
                 | Action::ToggleFolderView
                 | Action::ToggleCategoryCollapse(_)
@@ -8183,6 +8560,13 @@ impl Studio {
                 } else {
                     self.message = "The file or folder has moved or was removed.".into();
                 }
+            }
+            cx.notify();
+            return;
+        }
+        if matches!(a, Action::Mcp) {
+            if let Err(error) = self.toggle_mcp(cx) {
+                self.message = format!("{error:#}");
             }
             cx.notify();
             return;
@@ -8433,6 +8817,7 @@ impl Studio {
         }
         .is_some_and(|entry| entry.snapshot().is_none());
         if look_history
+            || matches!(a, Action::Fit(action) if action.needs_worker(&self.fit))
             || matches!(
                 a,
                 Action::New
@@ -8463,7 +8848,6 @@ impl Studio {
                     | Action::SaveLook
                     | Action::RepackUv
                     | Action::RepackUvOptimized
-                    | Action::Fit(_)
                     | Action::OpenLook
                     | Action::RemoveLookGap
                     | Action::DeleteLook
@@ -8628,7 +9012,7 @@ impl Studio {
                             | T::LoadStack
                             | T::LinkPng
                             | T::OpenLinked
-                            | T::Layer(tools::LayerAction::Reload)
+                            | T::Layer(tools::LayerAction::Reload | tools::LayerAction::Discard)
                             | T::Dds(_)
                             | T::Replace
                             | T::Apply
@@ -8725,6 +9109,15 @@ impl Studio {
     }
 
     fn spawn_native(&mut self, a: Action, cx: &mut Context<Self>) {
+        self.spawn_native_request(a, cx, None);
+    }
+
+    fn spawn_native_request(
+        &mut self,
+        a: Action,
+        cx: &mut Context<Self>,
+        request: Option<mcp::desktop::Request>,
+    ) {
         use tools::Tool as T;
         self.tools.cancel_check();
         let recheck = self.tools.page == 2
@@ -8842,6 +9235,10 @@ impl Studio {
                 "Export all garment source files"
             }
             Action::Tool(T::SourceOriginals(_)) => "Export source textures",
+            Action::Tool(T::Layer(tools::LayerAction::Discard)) => "Confirm layer discard",
+            Action::Tool(T::Png) => "Export texture PNG",
+            Action::Tool(T::Dds(_)) => "Export original DDS",
+            Action::Tool(T::Apply) => "Save edited texture copy",
             Action::Tool(T::Thumbs) => "Export thumbnails",
             Action::Tool(T::VariationThumbs) => "Export variation thumbnails",
             Action::ChangeAsset(pack::Asset::AddTexture) => "Add texture variations",
@@ -8872,10 +9269,11 @@ impl Studio {
             _ => "Project operation",
         };
         placeholder.message = operation.to_owned();
-        let progress = progress::Progress::default();
+        let progress = request.as_ref().and_then(|r| r.progress.clone()).unwrap_or_default();
         let cancellation = matches!(
             a,
             Action::Build
+                | Action::Fit(FitAction::ExportProjectCopy | FitAction::BatchFitSelected)
                 | Action::Tool(
                     T::ExportZip
                         | T::AltV
@@ -8952,6 +9350,7 @@ impl Studio {
                 )
         )
         .then(progress::Cancellation::default);
+        let cancellation = request.as_ref().map(|r| r.cancel.clone()).or(cancellation);
         placeholder.cancellation = cancellation.clone();
         let observer = progress.clone();
         cx.spawn(async move |this, cx| {
@@ -8989,7 +9388,10 @@ impl Studio {
                         if let Some(handle) = cancellation.clone() {
                             handle.attach();
                         }
-                        editor.run(a)
+                        match &request {
+                            Some(request) => request.run(&mut editor),
+                            None => editor.run(a),
+                        }
                     })
                     .map_err(anyhow::Error::from)
                     .and_then(|h| {
@@ -9012,10 +9414,10 @@ impl Studio {
                     _ => format!("{e:#}"),
                 };
             }
-            (editor, succeeded)
+            (editor, succeeded, request)
         });
         cx.spawn(async move |this, cx| {
-            let (mut editor, succeeded) = task.await;
+            let (mut editor, succeeded, request) = task.await;
             let _ = this.update(cx, |s, cx| {
                 let pending = s.pending_close.take();
                 let opened = matches!(
@@ -9027,6 +9429,9 @@ impl Studio {
                     .update_status
                     .finish_startup(std::mem::take(&mut s.update_status));
                 *s = editor;
+                if let Some(request) = request {
+                    request.complete(s, succeeded);
+                }
                 if let UpdateStatus::Reveal(file) = &s.update_status {
                     cx.reveal_path(file);
                     s.update_status = UpdateStatus::Ready;
@@ -9192,13 +9597,228 @@ impl Studio {
         })
         .detach();
     }
+    fn replace_brush_hex(&mut self, text: &str) {
+        let Some(code) = &mut self.tools.hex else { return };
+        let value = text.trim().trim_start_matches('#');
+        if value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            *code = value.to_ascii_uppercase();
+        } else {
+            self.message = "Enter a six-digit hex colour.".into();
+        }
+    }
+
+    // Keep shortcuts out of inspector values and validate a paste before replacing a selection.
+    fn focus_library_search(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.library_accepts_input() || self.subfolder_draft.is_some() {
+            return false;
+        }
+        self.keyboard_region = None;
+        if !self.query.as_ref().is_some_and(|q| q.editing) || self.slot_picker_open {
+            self.act(Action::Search, cx);
+        }
+        let Some(query) = self.query.as_ref().filter(|q| q.editing) else { return false };
+        if self.search_input.text != query.text {
+            self.search_input.set_text(query.text.clone());
+        }
+        cx.notify();
+        true
+    }
+
+    fn inline_edit_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        use tools::{InlineEdit, InlineValue::*, Tool};
+        let k = &event.keystroke;
+        let t = &mut self.tools;
+        let plain = k.modifiers == Modifiers::default();
+        let Some(InlineEdit { mut value, limit, allowed, submit }) = t.inline_edit() else {
+            return false;
+        };
+        if matches!(submit, Some(Tool::ApplyEquip))
+            && k.key == "tab" && (plain || k.modifiers == Modifiers::shift())
+        {
+            let Some((_, _, fields, focus)) = &mut t.equip_edit else { return false };
+            *focus = (*focus + if k.modifiers.shift { 3 } else { 1 }) % fields.len();
+            cx.notify();
+            return true;
+        }
+        match k.key.as_str() {
+            "escape" | "enter" if event.is_held => return true,
+            "escape" if plain => match submit {
+                None => t.rename = None,
+                Some(Tool::MaskName) => t.mask_name = None,
+                Some(Tool::CollectionName(_)) => {
+                    t.collection_draft = None;
+                    self.message = "Collection edit cancelled.".into();
+                }
+                Some(Tool::RenameEmbedded) => {
+                    t.embedded_draft = None;
+                    self.message = "Rename cancelled.".into();
+                }
+                Some(Tool::LoadOrder) => t.order_draft = None,
+                Some(Tool::ApplyEquip) => t.equip_edit = None,
+                Some(Tool::CustomCycle) => t.cycle_name = None,
+                Some(Tool::SubmitTag) => t.cancel_tag(),
+                _ => unreachable!(),
+            },
+            "enter" if plain => {
+                if let Some(tool) = submit {
+                    self.act(Action::Tool(tool), cx);
+                } else {
+                    self.rename_layer();
+                }
+            }
+            key => {
+                match &mut value {
+                    Short(field) if plain && key == "backspace" => {
+                        field.pop();
+                        cx.notify();
+                        return true;
+                    }
+                    Short(field) if plain && key == "delete" && matches!(submit, Some(Tool::ApplyEquip)) => {
+                        field.clear();
+                        cx.notify();
+                        return true;
+                    }
+                    Name(field) if !k.modifiers.alt && !k.modifiers.platform
+                        && (matches!(key, "left" | "right" | "home" | "end" | "backspace" | "delete")
+                            || (!event.is_held && k.modifiers == Modifiers::control()
+                                && (key == "a" || (matches!(key, "c" | "x") && field.selection().is_some())))) =>
+                    {
+                        field.handle_key(event, || None, |text| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+                        cx.notify();
+                        return true;
+                    }
+                    _ => {}
+                }
+                let paste = key == "v" && !event.is_held && k.modifiers == Modifiers::control();
+                let clipboard;
+                let uppercase;
+                let text = if paste {
+                    let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                        return true;
+                    };
+                    clipboard = raw;
+                    clipboard.trim_end_matches(['\r', '\n'])
+                } else if plain || k.modifiers == Modifiers::shift() {
+                    let text = match key {
+                        "space" => " ",
+                        "-" if k.modifiers.shift => "_",
+                        _ => k.key_char.as_deref().unwrap_or(key),
+                    };
+                    if text.chars().count() != 1 {
+                        return true;
+                    }
+                    if k.modifiers.shift && k.key_char.is_none() {
+                        uppercase = text.to_ascii_uppercase();
+                        &uppercase
+                    } else {
+                        text
+                    }
+                } else {
+                    return true;
+                };
+                let retained = match &value {
+                    Name(f) => f.text.len() - f.selection().map_or(0, |(a, b)| b - a),
+                    Short(f) => f.len(),
+                };
+                if !text.is_empty() && text.len() <= limit.saturating_sub(retained)
+                    && text.chars().all(allowed)
+                {
+                    match value {
+                        Name(f) => f.insert_str(text),
+                        Short(f) => f.push_str(text),
+                    }
+                } else if paste {
+                    self.message = "Can't paste here. Check the length and characters.".into();
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    // A missing action opens the Import submenu. Navigation and rendering use the same order.
+    fn file_rows(&self, imports: bool) -> Vec<(&'static str, Option<Action>)> {
+        use crate::Action::*;
+        if imports {
+            return vec![
+                ("Clothing ZIPs, RPFs or project ZIP…", Some(ImportArchive)),
+                ("FiveM resource…", Some(FromFiveM)),
+                ("grzy JSON or Durty project…", Some(FromClothProject)),
+                ("grzy folder…", Some(FromGrzyFolder)),
+                ("Select grzy or Durty garments…", Some(PickDurty)),
+                ("Durty folder…", Some(FromDurtyFolder)),
+            ];
+        }
+        let mut rows = vec![("New project", Some(New)), ("Open project…", Some(Open))];
+        if self.path.is_none() {
+            rows.push(("Quick preview…", Some(QuickLook)));
+        }
+        rows.push(("Check for updates…", Some(GithubUpdate)));
+        if self.path.is_some() {
+            rows.extend([("Save", Some(Save)), ("Save as…", Some(SaveAs)), ("Close project", Some(CloseTab))]);
+        }
+        rows.push(("Import", None));
+        if self.path.is_some() && self.has_export_content() {
+            rows.push(if self.p.items.is_empty() {
+                ("Build resource…", Some(Build))
+            } else {
+                ("Build pack…", Some(OpenBuildWizard))
+            });
+            rows.push(("Project ZIP…", Some(Tool(tools::Tool::Archive(false)))));
+            rows.push(("FiveM ZIP…", Some(Tool(tools::Tool::ExportZip))));
+        }
+        rows
+    }
+
+    fn file_key(&mut self, imports: bool, e: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        if k.modifiers != Modifiers::default()
+            && !(k.key == "tab" && k.modifiers == Modifiers::shift())
+        {
+            return;
+        }
+        let rows = self.file_rows(imports);
+        let n = rows.len();
+        match k.key.as_str() {
+            "left" | "escape" if imports && !e.is_held => {
+                self.file_menu = Some(false);
+                self.file_cursor = self.file_rows(false).iter().position(|r| r.1.is_none()).unwrap_or(0);
+            }
+            "escape" if !e.is_held => self.file_menu = None,
+            "up" | "down" | "tab" => {
+                let back = k.key == "up" || k.modifiers.shift;
+                self.file_cursor = (self.file_cursor + if back { n - 1 } else { 1 }) % n;
+            }
+            "home" => self.file_cursor = 0,
+            "end" => self.file_cursor = n - 1,
+            "right" if !imports => {
+                self.file_menu = Some(true);
+                self.file_cursor = 0;
+            }
+            "enter" | "space" if !e.is_held => {
+                if let Some((_, action)) = rows.get(self.file_cursor) {
+                    if let Some(action) = action {
+                        self.file_menu = None;
+                        self.act(*action, cx);
+                    } else {
+                        self.file_menu = Some(true);
+                        self.file_cursor = 0;
+                    }
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
     fn file_dropdown(&self, imports: bool, cx: &Context<Self>) -> Stateful<Div> {
         use crate::Action::*;
-        let item = |label: &'static str, action| {
+        let item = |label: &'static str, action, focused| {
             let button = div().id(label);
             #[cfg(all(test, feature = "ui-tests"))]
             let button = button.debug_selector(move || label.to_owned());
-            button
+            start::highlight(button.border_1().border_color(rgb(PANEL)), focused)
+                .accessible_name(label)
                 .cursor_pointer()
                 .px_2()
                 .py_1()
@@ -9243,29 +9863,25 @@ impl Studio {
             col()
                 .id(id)
                 .gap_0()
-                .w(px(218.))
+                .w(rems(218. / 16.))
                 .bg(rgb(PANEL))
                 .border_1()
                 .border_color(rgb(ui::BORDER_STRONG))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
-        let imports_trigger = div().id("third-party");
-        #[cfg(all(test, feature = "ui-tests"))]
-        let imports_trigger = imports_trigger.debug_selector(|| "third-party".to_owned());
-        let project = panel("project-menu")
-            .child(heading("Project"))
-            .child(item("New project", New))
-            .child(item("Open project…", Open))
-            .child(item("Quick preview…", QuickLook))
-            .child(item("Check for updates…", GithubUpdate))
-            .when(self.path.is_some(), |d| {
-                d.child(item("Save", Save))
-                    .child(item("Save as…", SaveAs))
-                    .child(item("Close project", CloseTab))
-            })
-            .child(ui::divider())
-            .child(
-                imports_trigger
+        let mut project = panel("project-menu").child(heading("Project"));
+        for (i, (label, action)) in self.file_rows(false).into_iter().enumerate() {
+            if let Some(action) = action {
+                if matches!(action, Build | OpenBuildWizard) {
+                    project = project.child(ui::divider()).child(heading("Export"));
+                }
+                project = project.child(item(label, action, !imports && self.file_cursor == i));
+            } else {
+                let trigger = div().id("third-party").border_1().border_color(rgb(PANEL));
+                #[cfg(all(test, feature = "ui-tests"))]
+                let trigger = trigger.debug_selector(|| "third-party".to_owned());
+                let trigger = start::highlight(trigger, !imports && self.file_cursor == i)
+                    .accessible_name(if imports { "Import submenu, expanded" } else { "Import submenu, Right to open" })
                     .px_2()
                     .py_1()
                     .cursor_pointer()
@@ -9279,22 +9895,29 @@ impl Studio {
                     .child(ui::icon("\u{e76c}"))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.file_menu = Some(!imports);
+                        s.file_cursor = if imports { i } else { 0 };
                         cx.notify();
-                    })),
-            )
-            .when(self.path.is_some() && self.has_export_content(), |d| {
-                d.child(ui::divider())
-                    .child(heading("Export"))
-                    .child(if self.p.items.is_empty() {
-                        item("Build resource…", Build)
-                    } else {
-                        item("Build pack…", OpenBuildWizard)
-                    })
-                    .child(item("Project ZIP…", Tool(tools::Tool::Archive(false))))
-                    .child(item("FiveM ZIP…", Tool(tools::Tool::ExportZip)))
-            });
+                    }));
+                project = project.child(ui::divider()).child(
+                    div().relative().child(trigger).when(imports, |d| {
+                        let choices = self.file_rows(true).into_iter().enumerate();
+                        d.child(
+                            panel("import-menu")
+                                .absolute()
+                                .left(relative(1.))
+                                .top_0()
+                                .w(rems(252. / 16.))
+                                .children(choices.filter_map(|(i, (label, a))| {
+                                    a.map(|action| item(label, action, self.file_cursor == i))
+                                })),
+                        )
+                    }),
+                );
+            }
+        }
         div()
             .id("file-dismiss")
+            .accessible_scope()
             .occlude()
             .absolute()
             .inset_0()
@@ -9309,25 +9932,7 @@ impl Studio {
                     cx.notify();
                 }),
             )
-            .child(
-                row()
-                    .items_start()
-                    .gap_0()
-                    .child(project)
-                    .when(imports, |d| {
-                        d.child(
-                            panel("import-menu")
-                                .mt(px(if self.path.is_some() { 179. } else { 104. }))
-                                .child(item("Clothing ZIPs, RPFs or project ZIP…", ImportArchive))
-                                .child(item("FiveM resource…", FromFiveM))
-                                .child(ui::divider())
-                                .child(item("grzy JSON or Durty project…", FromClothProject))
-                                .child(item("grzy folder…", FromGrzyFolder))
-                                .child(item("Select grzy or Durty garments…", PickDurty))
-                                .child(item("Durty folder…", FromDurtyFolder)),
-                        )
-                    }),
-            )
+            .child(project)
     }
 
     fn button(label: &'static str, a: Action, primary: bool, cx: &Context<Self>) -> Stateful<Div> {
@@ -9376,7 +9981,7 @@ impl Studio {
                 "Freeze this garment and pose. Match the camera after orbit and zoom"
             }
             Tool(tools::Tool::Wipe) => {
-                "Drag the divider between the pinned render and the live view. Esc closes the comparison."
+                "Drag or press Shift+Left/Right to move the divider. Esc closes the comparison."
             }
             Tool(tools::Tool::GroundShadow) => {
                 "Follow the feet in lit mode. Hidden during floor measurements."
@@ -9578,21 +10183,20 @@ impl Studio {
             Action::Tool(tools::Tool::Files) => Some("\u{e8e5}"),
             _ => None,
         };
-        let danger = label != "Back to textures · Esc"
-            && matches!(
-                a,
-                Action::Remove
-                    | Action::Detach
-                    | Action::ClearPhysics
-                    | Action::DeleteLook
-                    | Action::Tool(
-                        tools::Tool::Cancel
-                            | tools::Tool::ClearEquip
-                            | tools::Tool::MaskClear
-                            | tools::Tool::DetachAlt
-                            | tools::Tool::RemoveMakeup(_)
-                    )
-            );
+        let danger = matches!(
+            a,
+            Action::Remove
+                | Action::Detach
+                | Action::ClearPhysics
+                | Action::DeleteLook
+                | Action::Tool(
+                    tools::Tool::Layer(tools::LayerAction::Discard)
+                        | tools::Tool::ClearEquip
+                        | tools::Tool::MaskClear
+                        | tools::Tool::DetachAlt
+                        | tools::Tool::RemoveMakeup(_)
+                )
+        );
         let button = row().id(label);
         #[cfg(all(test, feature = "ui-tests"))]
         let button = button.debug_selector(|| label.to_owned());
@@ -9614,6 +10218,7 @@ impl Studio {
             hint
         };
         button
+            .accessible_name(if compact || label.trim().is_empty() { hint } else { label })
             .when(!hint.is_empty(), |d| {
                 d.tooltip(move |_, cx| cx.new(|_| ButtonHint(hint.into())).into())
             })
@@ -9648,7 +10253,7 @@ impl Studio {
             }))
             .hover(move |s| {
                 s.bg(rgb(if primary {
-                    ui::BORDER_STRONG
+                    ui::strong_hover()
                 } else if danger {
                     ui::DANGER_HOVER
                 } else {
@@ -9672,17 +10277,27 @@ impl Studio {
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::Action::*;
+        let line_height = ui::apply_text_scale(window);
+        let (library_width, inspector_width) = self.sidebar_widths(window.viewport_size().width.into());
         self.refresh_tab_checks(cx);
         self.sync_fit_selection();
         if self.fit.poll_completion() {
             self.refresh_fit_preview();
         }
-        if self.fit.running {
+        if self.fit.running && self.fit.poll_timer.strong_count() == 0 {
+            // Orbiting can render many frames during one poll interval.
+            let ticket = Arc::new(());
+            self.fit.poll_timer = Arc::downgrade(&ticket);
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(80))
                     .await;
-                let _ = this.update(cx, |_, cx| cx.notify());
+                let _ = this.update(cx, |s, cx| {
+                    if s.fit.running && s.fit.poll_timer.ptr_eq(&Arc::downgrade(&ticket)) {
+                        drop(ticket);
+                        cx.notify();
+                    }
+                });
             })
             .detach();
         }
@@ -9770,6 +10385,8 @@ impl Render for Studio {
             .iter()
             .chain(self.tools.pinned.iter())
             .chain(self.tools.pinned_fit.iter())
+            .chain(self.tools.placement.frame.iter())
+            .chain(self.tools.embedded_preview.iter().map(|(_, _, image)| image))
             .cloned()
             .collect();
         if let Some(q) = &self.quick {
@@ -9819,14 +10436,13 @@ impl Render for Studio {
         let scroll = list.read(cx).0.clone();
         // The busy screen temporarily replaces the inspector during saves.
         // Keep its GPUI handle on the window thread across that replacement.
+        let mut inspector_paging = None;
         let inspector_state = window.use_state(cx, |_, _| {
-            std::cell::RefCell::new(None::<(Option<PathBuf>, usize, u8, ScrollHandle)>)
+            std::cell::RefCell::new(None::<(Option<PathBuf>, usize, (u8, bool), ScrollHandle)>)
         });
         let focus = self.start_focus;
-        let start_scroll = window.use_state(cx, |_, _| ScrollHandle::default());
+        let start_scroll = window.use_state(cx, |_, _| start::StartScroll::default());
         let start_scroll = start_scroll.read(cx).clone();
-        let anchor = window.use_state(cx, |_, _| ScrollAnchor::for_handle(start_scroll.clone()));
-        let anchor = anchor.read(cx).clone();
         let home_count = start::START.len();
         let commands_index = home_count
             + self.recents.len()
@@ -9835,9 +10451,13 @@ impl Render for Studio {
             if self.path.is_none() && !self.recents.is_empty() {
                 Some(ui::section_card("Recent projects").children(
                     self.recents.iter().enumerate().map(|(i, path)| {
+                        let full = path.display().to_string();
                         div()
                             .id(("recent-project", i))
-                            .anchor_scroll((focus == Some(home_count + i)).then(|| anchor.clone()))
+                            .accessible_name(format!("Recent project, {full}"))
+                            .accessible_focused(focus == Some(home_count + i))
+                            .child(start_scroll.marker(home_count + i))
+                            .tooltip(move |_, cx| cx.new(|_| AssetHint(full.clone())).into())
                             .rounded_md()
                             .px_3()
                             .py_2()
@@ -9845,7 +10465,7 @@ impl Render for Studio {
                             .bg(rgb(ui::BG_PANEL))
                             .border_1()
                             .border_color(rgb(if focus == Some(home_count + i) {
-                                ui::BORDER_STRONG
+                                ui::FOCUS_RING
                             } else {
                                 ui::BORDER_SUBTLE
                             }))
@@ -9868,6 +10488,9 @@ impl Render for Studio {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .max_w(px(350.))
+                                            .truncate()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(ui::TEXT_PRIMARY))
                                             .child(filename(&path.to_string_lossy())),
@@ -9875,8 +10498,10 @@ impl Render for Studio {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(ui::TEXT_DIM))
+                                            .text_color(rgb(ui::TEXT_MUTED))
                                             .truncate()
+                                            .text_ellipsis_start()
+                                            .min_w_0()
                                             .flex_1()
                                             .child(
                                                 path.parent()
@@ -9894,18 +10519,45 @@ impl Render for Studio {
             } else {
                 None
             };
+        let slot_menu = self.slot_picker_open.then(|| {
+            let page = category_page(window.viewport_size().height);
+            (page, review_scroll(window, cx, page, self.slot_cursor))
+        });
         let btn = |label, a, primary| Self::button(label, a, primary, cx);
         let n = self.p.items.len();
         let (health_errors, health_warnings) = self.health_counts();
-        let file_button = ui::styled_button("file-menu", "File ▾", ui::BtnStyle::Ghost);
+        let reviewing = self.port_review.is_some() || self.shop_review.is_some()
+            || self.changes.is_some() || self.details.is_some() || self.durty_picker.is_some()
+            || self.review.is_some();
+        let editing = self.tools.editor.is_some() || self.tools.label.is_some();
+        let file_button = ui::styled_button("file-menu", "File ▾", ui::BtnStyle::Ghost)
+            .accessible_name("File")
+            .when(self.file_menu.is_none() && self.keyboard_region.is_none() && self.palette.is_none(), |d| {
+                d.tooltip(|_, cx| cx.new(|_| ButtonHint("File menu   Alt+F".into())).into())
+            });
         #[cfg(all(test, feature = "ui-tests"))]
         let file_button = file_button.debug_selector(|| "file-menu".to_owned());
+        let project_title = self.path.as_ref().map(|p| {
+            let name = if self.p.details.title.is_empty() {
+                p.file_stem().unwrap_or_default().to_string_lossy()
+            } else {
+                std::borrow::Cow::Borrowed(self.p.details.title.as_str())
+            };
+            let state = match (self.dirty, self.tools.makeup_dirty) {
+                (true, true) => "  • Project and makeup unsaved",
+                (true, false) => "  • Unsaved",
+                (false, true) => "  • Makeup unsaved",
+                _ => "",
+            };
+            format!("{name}{state}")
+        });
         let mut bar = row()
             .overflow_hidden()
-            .child(file_button.on_click(cx.listener(|s, _, _, cx| {
+            .when(!reviewing && !self.busy && !editing, |d| d.child(file_button.on_click(cx.listener(|s, _, _, cx| {
                 s.file_menu = Some(false);
+                s.file_cursor = 0;
                 cx.notify();
-            })))
+            }))))
             .px_2()
             .py(px(3.))
             .gap_1()
@@ -9925,24 +10577,12 @@ impl Render for Studio {
                     .min_w_0()
                     .truncate()
                     .text_color(rgb(ui::TEXT_MUTED))
-                    .child(
-                        self.path
-                            .as_ref()
-                            .map(|p| {
-                                format!(
-                                    "  /  {}{}",
-                                    if self.p.details.title.is_empty() {
-                                        p.file_stem().unwrap_or_default().to_string_lossy()
-                                    } else {
-                                        std::borrow::Cow::Borrowed(self.p.details.title.as_str())
-                                    },
-                                    if self.dirty { "  • Unsaved" } else { "" }
-                                )
-                            })
-                            .unwrap_or_default(),
-                    ),
+                    .when_some(project_title, |title, name| {
+                        title.accessible_name(format!("Project, {name}"))
+                            .child(format!("  /  {name}"))
+                    }),
             );
-        if let Some((label, tone)) = self.update_status.badge() {
+        if !reviewing && !editing && !self.busy && let Some((label, tone)) = self.update_status.badge() {
             let hint = if matches!(self.update_status, UpdateStatus::Ready) {
                 "Check update details. Use Ctrl+K to show the staged update or select a startup version."
             } else {
@@ -9952,7 +10592,10 @@ impl Render for Studio {
                 start::highlight(
                     div()
                         .id("private-update-status")
+                        .accessible_name(label)
                         .flex_none()
+                        .border_1()
+                        .border_color(rgb(ui::BG_PANEL))
                         .cursor_pointer()
                         .child(ui::badge(label, tone))
                         .tooltip(move |_, cx| cx.new(|_| ButtonHint(hint.into())).into()),
@@ -9961,7 +10604,7 @@ impl Render for Studio {
                 .on_click(cx.listener(|s, _, _, cx| s.act(CheckUpdate, cx))),
             );
         }
-        if self.path.is_none() {
+        if self.path.is_none() && !self.busy && !reviewing {
             bar = bar
                 .child(
                     start::highlight(
@@ -9969,14 +10612,15 @@ impl Render for Studio {
                             "start-commands",
                             "Commands  F1 / Ctrl+K",
                             ui::BtnStyle::Ghost,
-                        ),
+                        ).accessible_name("Commands"),
                         focus == Some(commands_index),
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.act(Commands, cx))),
                 )
                 .child(
                     start::highlight(
-                        ui::styled_button("start-settings", "⚙  Settings", ui::BtnStyle::Ghost),
+                        ui::styled_button("start-settings", "⚙  Settings", ui::BtnStyle::Ghost)
+                            .accessible_name("Settings"),
                         focus == Some(commands_index + 1),
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.act(OpenSettings, cx))),
@@ -9994,13 +10638,13 @@ impl Render for Studio {
                     d.child(img(frame).size_full().object_fit(ObjectFit::Contain))
                 })
         } else if let Some(review) = &self.port_review {
-            review.panel(cx)
+            review.panel(window, cx)
         } else if let Some(review) = &self.shop_review {
-            review.panel(&self.p.items, cx)
+            review.panel(&self.p.items, window, cx)
         } else if let Some(changes) = &self.changes {
-            changes.panel(cx)
+            changes.panel(window, cx)
         } else if self.details.is_some() {
-            self.details_panel(cx)
+            self.details_panel(window, cx)
         } else if self.durty_picker.is_some() {
             self.durty_panel(window, cx)
         } else if self.review.is_some() {
@@ -10011,11 +10655,19 @@ impl Render for Studio {
             self.import_panel(&scroll, cx)
         } else if self.tools.tattoo_open {
             self.submit_placement(cx);
-            self.tattoo_panel(cx)
+            let (form, designs) = window
+                .use_state(cx, |_, _| (ScrollHandle::default(), UniformListScrollHandle::default()))
+                .read(cx)
+                .clone();
+            inspector_paging = Some(form.clone());
+            self.tattoo_panel(&form, &designs, cx)
         } else if let Some(quick) = &self.quick {
-            quick.panel(&self.renderer.status, self.renderer.backdrop, cx)
+            quick.panel(
+                if self.tools.mesh_cursor.is_some() { &self.message } else { &self.renderer.status },
+                self.renderer.backdrop, self.tools.mesh_cursor, cx,
+            )
         } else if self.path.is_some() && self.p.items.is_empty() && self.tools.catalog.is_some() {
-            self.empty_catalog_panel(cx)
+            self.empty_catalog_panel(window, cx)
         } else if self.path.is_none() {
             let hero_card = |id: &'static str,
                              title: &'static str,
@@ -10023,11 +10675,15 @@ impl Render for Studio {
                              shortcut: &'static str,
                              action: Action,
                              primary: bool,
-                             focused: bool| {
+                             index: usize| {
+                let focused = focus == Some(index);
                 let card = div().id(id);
                 #[cfg(all(test, feature = "ui-tests"))]
                 let card = card.debug_selector(|| title.to_owned());
-                card.flex_1()
+                card.accessible_name(title)
+                    .accessible_focused(focused)
+                    .child(start_scroll.marker(index))
+                    .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
@@ -10061,7 +10717,7 @@ impl Render for Studio {
                                     .text_color(rgb(ui::TEXT_PRIMARY))
                                     .child(title),
                             )
-                            .when(!shortcut.is_empty(), |r| r.child(ui::kbd(shortcut))),
+                            .when(!shortcut.is_empty(), |r| r.child(ui::kbd(shortcut).accessible_name(shortcut))),
                     )
                     .child(
                         div()
@@ -10071,6 +10727,7 @@ impl Render for Studio {
                             } else {
                                 ui::TEXT_MUTED
                             }))
+                            .accessible_name(desc)
                             .child(desc),
                     )
                     .on_click(cx.listener(move |s, _, _, cx| s.act(action, cx)))
@@ -10082,11 +10739,11 @@ impl Render for Studio {
                 .child(hero_card(
                     "hero-new",
                     start::START[0].0,
-                    "Create a fresh pack and drop in your .ydd & .ytd files.",
+                    "Save a .vcloth project, then add loose clothing files. The filename sets your resource name.",
                     "Ctrl+N",
                     start::START[0].1,
                     true,
-                    focus == Some(0),
+                    0,
                 ))
                 .child(hero_card(
                     "hero-open",
@@ -10095,20 +10752,21 @@ impl Render for Studio {
                     "Ctrl+O",
                     start::START[1].1,
                     false,
-                    focus == Some(1),
+                    1,
                 ))
                 .child(hero_card(
                     "hero-quick",
                     start::START[2].0,
-                    "Inspect a single 3D model or texture without a project.",
+                    "Inspect one .ydd model, .ytd textures or both without creating a project.",
                     "",
                     start::START[2].1,
                     false,
-                    focus == Some(2),
+                    2,
                 ));
             let import_action = |index: usize| {
                 let (label, action) = start::START[index];
                 start::highlight(btn(label, action, false), focus == Some(index))
+                    .child(start_scroll.marker(index))
             };
             let import_card = ui::section_card("Import from another tool or server")
                 .child(note(
@@ -10136,20 +10794,22 @@ impl Render for Studio {
                     div()
                         .text_xs()
                         .text_color(rgb(ui::TEXT_MUTED))
-                        .child("Drop a clothing folder, FiveM resource, .zip or .vcloth file anywhere in this window."),
+                        .child("Drop a project, FiveM resource or archive here. Loose .ydd and .ytd files open in Quick preview."),
                 );
             col().flex_1().min_h_0().child(
                 col()
-                    .id("start-scroll").track_scroll(&start_scroll)
+                    .id("start-scroll").track_scroll(&start_scroll.handle)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .items_center()
                     .child(
                         col()
+                            .flex_none()
                             .my_auto()
                             .py_3()
-                            .w(px(740.))
+                            .w_full()
+                            .max_w(px(740.))
                             .gap_2()
                             .child(
                                 col()
@@ -10174,7 +10834,8 @@ impl Render for Studio {
                             .child(dropzone)
                             .when(self.recent.is_some() && self.recents.is_empty(), |d| {
                                 d.child(start::highlight(
-                                    btn("Resume last project", Resume, false),
+                                    btn("Resume last project", Resume, false)
+                                        .child(start_scroll.marker(home_count)),
                                     focus == Some(home_count),
                                 ))
                             })
@@ -10182,58 +10843,32 @@ impl Render for Studio {
                     ),
             )
         } else {
-            let health_pill = if self.tools.check_job.is_some() {
-                div()
-                    .id("top-health-pill")
-                    .cursor_pointer()
-                    .child(ui::badge("Checking…", ui::Tone::Neutral))
-                    .on_click(cx.listener(|s, _, _, cx| s.act(Tool(tools::Tool::Page(2)), cx)))
-            } else if health_errors > 0 {
-                div()
-                    .id("top-health-pill")
-                    .cursor_pointer()
-                    .child(ui::badge(
-                        format!(
-                            "{} error{}",
-                            health_errors,
-                            if health_errors == 1 { "" } else { "s" }
-                        ),
-                        ui::Tone::Danger,
-                    ))
-                    .on_click(cx.listener(|s, _, _, cx| s.act(Tool(tools::Tool::Page(2)), cx)))
-            } else if self.tools.error_count.is_none() {
-                div()
-                    .id("top-health-pill")
-                    .cursor_pointer()
-                    .child(ui::badge(
-                        if self.tools.stale_check {
-                            "Changes since last check · F8"
-                        } else {
-                            "Full check pending · F8"
-                        },
-                        ui::Tone::Warning,
-                    ))
-                    .on_click(cx.listener(|s, _, _, cx| s.act(Tool(tools::Tool::Page(2)), cx)))
-            } else if health_warnings > 0 {
-                div()
-                    .id("top-health-pill")
-                    .cursor_pointer()
-                    .child(ui::badge(
-                        format!(
-                            "{} warning{}",
-                            health_warnings,
-                            if health_warnings == 1 { "" } else { "s" }
-                        ),
-                        ui::Tone::Warning,
-                    ))
-                    .on_click(cx.listener(|s, _, _, cx| s.act(Tool(tools::Tool::Page(2)), cx)))
-            } else {
-                div()
-                    .id("top-health-pill")
-                    .cursor_pointer()
-                    .child(ui::badge("Checked · F8", ui::Tone::Success))
-                    .on_click(cx.listener(|s, _, _, cx| s.act(Tool(tools::Tool::Check), cx)))
-            };
+            let issues = Tool(tools::Tool::Page(2));
+            let (health_label, tone, health_action): (SharedString, _, _) =
+                if self.tools.check_job.is_some() {
+                    ("Checking…".into(), ui::Tone::Neutral, issues)
+                } else if health_errors > 0 {
+                    let plural = if health_errors == 1 { "" } else { "s" };
+                    (format!("{health_errors} error{plural}").into(), ui::Tone::Danger, issues)
+                } else if self.tools.error_count.is_none() {
+                    let label = if self.tools.stale_check {
+                        "Changes since last check · F8"
+                    } else {
+                        "Full check pending · F8"
+                    };
+                    (label.into(), ui::Tone::Warning, issues)
+                } else if health_warnings > 0 {
+                    let plural = if health_warnings == 1 { "" } else { "s" };
+                    (format!("{health_warnings} warning{plural}").into(), ui::Tone::Warning, issues)
+                } else {
+                    ("Checked · F8".into(), ui::Tone::Success, Tool(tools::Tool::Check))
+                };
+            let health_pill = div()
+                .id("top-health-pill")
+                .accessible_name(health_label.clone())
+                .cursor_pointer()
+                .child(ui::badge(health_label, tone))
+                .on_click(cx.listener(move |s, _, _, cx| s.act(health_action, cx)));
             // Outfit edits already changed the library on disk, but a
             // manual save also checkpoints their undo and redo history.
             let can_save = self.dirty
@@ -10246,7 +10881,18 @@ impl Render for Studio {
             let can_undo = !self.undo.is_empty();
             let can_redo = !self.redo.is_empty();
             let narrow = window.viewport_size().width < px(1280.);
-            bar = bar
+            bar = if let Some(editor) = &self.tools.editor {
+                bar.child(note("Texture editor"))
+                    .child(btn("Save layers", Tool(tools::Tool::SaveStack), false))
+                    .child(if editor.layers().is_empty() {
+                        btn("Back to textures · Esc", Tool(tools::Tool::Cancel), false)
+                    } else {
+                        btn("Apply to copy…", Tool(tools::Tool::Apply), true)
+                    })
+            } else if self.tools.label.is_some() {
+                bar.child(note("Editing garment name · Enter to apply · Esc to cancel"))
+            } else {
+                bar
                 .when(!narrow, |b| {
                     b.child({
                         let button = ui::styled_button("top-new", "New", ui::BtnStyle::Ghost);
@@ -10306,6 +10952,7 @@ impl Render for Studio {
                             ui::BtnStyle::Ghost
                         },
                     )
+                    .accessible_name(if self.tools_menu_open { "Tools, expanded" } else { "Tools, collapsed" })
                     .on_click(cx.listener(|s, _, _, cx| s.act(ToggleToolsMenu, cx))),
                 )
                 .child(
@@ -10322,9 +10969,11 @@ impl Render for Studio {
                         },
                         ui::BtnStyle::Ghost,
                     )
+                    .accessible_name("Commands")
                     .on_click(cx.listener(|s, _, _, cx| s.act(Commands, cx))),
-                );
-            if n > 0 {
+                )
+            };
+            if n > 0 && !editing {
                 bar = bar.child(
                     ui::styled_button("top-build-wizard", "Build pack", ui::BtnStyle::Primary)
                         .on_click(cx.listener(|s, _, _, cx| s.act(OpenBuildWizard, cx))),
@@ -10333,10 +10982,10 @@ impl Render for Studio {
             if n == 0 {
                 let mut index = self.setup_mode_count();
                 let mut sbtn = |label, a, primary| {
-                    let selected = focus == Some(index);
+                    let button = start::highlight(btn(label, a, primary), focus == Some(index))
+                        .child(start_scroll.marker(index));
                     index += 1;
-                    start::highlight(btn(label, a, primary), selected)
-                        .anchor_scroll(selected.then(|| anchor.clone()))
+                    button
                 };
                 let mode_card = |label: &'static str,
                                  desc: &'static str,
@@ -10344,6 +10993,9 @@ impl Render for Studio {
                                  selected: bool| {
                     div()
                         .id(label)
+                        .accessible_name(format!("{label}. {}{desc}", if selected { "Selected. " } else { "" }))
+                        .accessible_focused(focus == Some(choice as usize))
+                        .child(start_scroll.marker(choice as usize))
                         .w_full()
                         .flex_none()
                         .flex()
@@ -10413,7 +11065,7 @@ impl Render for Studio {
                                     .text_xs()
                                     .text_color(rgb(ui::TEXT_MUTED))
                                     .child(if self.p.tattoos.is_empty() && self.p.makeup.is_empty() {
-                                        "Follow these two quick steps to get started. You can change any setting later."
+                                        "Choose a mode before importing. Keep each .ydd model and its matching .ytd textures together."
                                     } else {
                                         "You can build artwork on its own or add clothing to the same resource."
                                     }),
@@ -10433,7 +11085,7 @@ impl Render for Studio {
                                     ))
                                     .child(mode_card(
                                         "Add-on with stable IDs",
-                                        "Keeps existing slot numbers when you delete clothing. Use this to preserve saved outfits.",
+                                        "Keeps other slot numbers when you delete clothing. New imports reuse the free slots.",
                                         SetupChoice::Stable,
                                         SetupChoice::Stable.selected(&self.p),
                                     ))
@@ -10463,15 +11115,19 @@ impl Render for Studio {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(rgb(ui::TEXT_DIM))
-                                                    .child("Used only when neither filename nor folder specifies gender."),
+                                                    .text_color(rgb(ui::TEXT_MUTED))
+                                                    .child("Only for files without a gender prefix in the name or folder."),
                                             ),
                                     )
                                     .child(
                                         row()
                                             .gap_1()
-                                            .child(sbtn("Male", Gender(false), !self.p.female))
-                                            .child(sbtn("Female", Gender(true), self.p.female)),
+                                            .child(sbtn("Male", Gender(false), !self.p.female)
+                                                .accessible_name(if self.p.female { "Default gender, male" } else { "Default gender, male, selected" })
+                                                .when(!self.p.female, |b| b.child(ui::icon("\u{e73e}"))))
+                                            .child(sbtn("Female", Gender(true), self.p.female)
+                                                .accessible_name(if self.p.female { "Default gender, female, selected" } else { "Default gender, female" })
+                                                .when(self.p.female, |b| b.child(ui::icon("\u{e73e}")))),
                                     ),
                             )
                             .child(ui::divider())
@@ -10492,40 +11148,49 @@ impl Render for Studio {
                                     .border_color(rgb(ui::BORDER_SUBTLE))
                                     .text_xs()
                                     .text_color(rgb(ui::TEXT_MUTED))
-                                    .child("Drop files here. Save to copy loose assets into your project."),
+                                    .child(if self.p.link_assets {
+                                        "Drop files here. Linked assets still need their original files after saving."
+                                    } else {
+                                        "Drop files here. Save to copy loose assets into your project."
+                                    }),
                             ),
                     );
                 let count = self.p.makeup.len();
                 if count > 0 {
                     let k = self.tools.makeup_index.min(count - 1);
+                    let slot = self.p.makeup.keys().nth(k).unwrap();
                     setup = setup.child(
                         ui::section_card("Makeup slots").child(
                             row()
                                 .gap_2()
-                                .child(sbtn(
-                                    "‹",
-                                    Tool(tools::Tool::MakeupIndex((k + count - 1) % count)),
-                                    false,
-                                ))
-                                .child(format!("{} / {count}", k + 1))
-                                .child(sbtn(
-                                    "›",
-                                    Tool(tools::Tool::MakeupIndex((k + 1) % count)),
-                                    false,
-                                ))
+                                .when(count > 1, |r| {
+                                    r.child(sbtn(
+                                        "‹",
+                                        Tool(tools::Tool::MakeupIndex((k + count - 1) % count)),
+                                        false,
+                                    ).accessible_name("Previous makeup slot"))
+                                    .child(format!("{} / {count}", k + 1))
+                                    .child(sbtn(
+                                        "›",
+                                        Tool(tools::Tool::MakeupIndex((k + 1) % count)),
+                                        false,
+                                    ).accessible_name("Next makeup slot"))
+                                })
                                 .child(
                                     div()
                                         .flex_1()
                                         .truncate()
-                                        .child(self.p.makeup.keys().nth(k).unwrap().clone()),
+                                        .child(slot.clone()),
                                 )
                                 .child(sbtn(
                                     "Replace YTD",
                                     Tool(tools::Tool::ReplaceMakeup(k)),
                                     false,
-                                ))
-                                .child(sbtn("Build", Tool(tools::Tool::BuildMakeup(k)), false))
-                                .child(sbtn("Remove", Tool(tools::Tool::RemoveMakeup(k)), false)),
+                                ).accessible_name(format!("Replace YTD for makeup slot {slot}")))
+                                .child(sbtn("Build", Tool(tools::Tool::BuildMakeup(k)), false)
+                                    .accessible_name(format!("Build makeup slot {slot}")))
+                                .child(sbtn("Remove", Tool(tools::Tool::RemoveMakeup(k)), false)
+                                    .accessible_name(format!("Remove makeup slot {slot}"))),
                         ),
                     );
                 }
@@ -10545,22 +11210,18 @@ impl Render for Studio {
                 setup = setup.child(
                     row()
                         .gap_2()
-                        .child(sbtn(
-                            "Tags and groups",
-                            Tool(tools::Tool::TagCatalog),
-                            false,
-                        ))
-                        .child(sbtn("Makeup file", Tool(tools::Tool::AssignMakeup), false))
-                        .child(sbtn("Project settings", SettingsSection(1), false)),
+                        .flex_wrap()
+                        .children(start::SETUP_TOOLS.map(|(label, action)| sbtn(label, action, false))),
                 );
                 col().flex_1().min_h_0().child(
                     col()
                         .id("setup-scroll")
-                        .track_scroll(&start_scroll)
+                        .track_scroll(&start_scroll.handle)
                         .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .items_center()
-                        .child(div().w_full().max_w(px(640.)).my_auto().py_4().child(setup)),
+                        .child(div().flex_none().w_full().max_w(px(640.)).my_auto().py_4().child(setup)),
                 )
             } else {
                 let visible = self.filtered_rows();
@@ -10580,25 +11241,26 @@ impl Render for Studio {
                 let i = &self.p.items[self.index];
                 let inspector_scroll = {
                     let mut state = inspector_state.read(cx).borrow_mut();
+                    let section = (self.tools.page, self.fit.open && self.tools.page == 3);
                     if state.as_ref().is_none_or(|(path, tab, page, _)| {
-                        path != &self.path || *tab != self.active || *page != self.tools.page
+                        path != &self.path || *tab != self.active || *page != section
                     }) {
                         *state = Some((
                             self.path.clone(),
                             self.active,
-                            self.tools.page,
+                            section,
                             ScrollHandle::default(),
                         ));
                     }
                     state.as_ref().unwrap().3.clone()
                 };
                 let grid = self.wardrobe.mode != wardrobe::Mode::List;
-                let columns = self.wardrobe.columns(self.library_width);
+                let columns = self.wardrobe.columns(library_width);
                 let active = if grid {
                     visible
                         .as_ref()
                         .map_or(Some(self.index), |rows| {
-                            rows.iter().position(|&j| j == self.index)
+                            self.wardrobe.row_position(rows, self.index)
                         })
                         .map(|j| j / columns)
                 } else {
@@ -10619,6 +11281,8 @@ impl Render for Studio {
                     .map(|q| q.text.as_str())
                     .unwrap_or_default();
                 let search_active = self.query.as_ref().is_some_and(|q| q.editing);
+                let library_focus = self.library_keyboard_active();
+                let library_disabled = self.library_disabled();
                 let has_any_filter = self.tools.marked_rows.is_some()
                     || self.wardrobe.has_filter()
                     || !q_text.is_empty()
@@ -10629,7 +11293,7 @@ impl Render for Studio {
 
                 let library = col()
                     .bg(rgb(PANEL))
-                    .w(px(self.library_width))
+                    .w(px(library_width))
                     .flex_none()
                     .p_1().gap_1()
                     .child(
@@ -10654,12 +11318,17 @@ impl Render for Studio {
                                             if self.group_by_category { "Folders" } else { "Flat" },
                                             ui::BtnStyle::Chip(self.group_by_category),
                                         )
+                                        .accessible_name("Group garments by category")
+                                        .accessible_checked(self.group_by_category)
+                                        .accessible_disabled(editing)
                                         .on_click(cx.listener(|s, _, _, cx| {
                                             s.act(ToggleFolderView, cx)
                                         })),
                                     )
                                     .child(
                                         ui::styled_button("lib-import", "+ Import", ui::BtnStyle::Secondary)
+                                            .accessible_name("Import clothing folder")
+                                            .accessible_disabled(library_disabled)
                                             .on_click(cx.listener(|s, _, _, cx| s.act(Import, cx))),
                                     )
                                     .child(
@@ -10668,10 +11337,15 @@ impl Render for Studio {
                                             "▾",
                                             ui::BtnStyle::Chip(self.import_options),
                                         )
+                                        .accessible_name("Import options")
+                                        .accessible_checked(self.import_options)
+                                        .accessible_disabled(editing)
                                         .on_click(cx.listener(|s, _, _, cx| s.act(ImportOptions, cx))),
                                     )
                                     .child(
                                         ui::styled_button("lib-collapse", "◂", ui::BtnStyle::Ghost)
+                                            .accessible_name("Collapse library")
+                                            .accessible_disabled(editing)
                                             .on_click(cx.listener(|s, _, _, cx| {
                                                 s.act(ToggleSidebar(true), cx)
                                             })),
@@ -10706,7 +11380,18 @@ impl Render for Studio {
                                         .bg(rgb(ui::BG_INPUT))
                                         .border_1()
                                         .border_color(rgb(ui::BORDER_STRONG))
-                                        .child(input.render("Subfolder name…", true)),
+                                        .id("subfolder-name")
+                                        .accessible_name(format!("New subfolder in {}", slot_name(slot)))
+                                        .accessible_value(input.text.clone())
+                                        .accessible_focused(library_focus)
+                                        .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                                            if let Some((_, input)) = &mut s.subfolder_draft {
+                                                input.clear();
+                                                input.insert_str(text.as_str());
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(input.render("Subfolder name…", true, cx, |s| s.subfolder_draft.as_mut().map(|(_, input)| input))),
                                 )
                                 .child(
                                     div()
@@ -10737,6 +11422,8 @@ impl Render for Studio {
                                                         "Male",
                                                         ui::BtnStyle::Chip(!self.p.female),
                                                     )
+                                                    .accessible_name(if self.p.female { "Fallback gender male" } else { "Fallback gender male, selected" })
+                                                    .accessible_disabled(library_disabled)
                                                     .on_click(cx.listener(|s, _, _, cx| {
                                                         s.act(Gender(false), cx)
                                                     })),
@@ -10747,6 +11434,8 @@ impl Render for Studio {
                                                         "Female",
                                                         ui::BtnStyle::Chip(self.p.female),
                                                     )
+                                                    .accessible_name(if self.p.female { "Fallback gender female, selected" } else { "Fallback gender female" })
+                                                    .accessible_disabled(library_disabled)
                                                     .on_click(cx.listener(|s, _, _, cx| {
                                                         s.act(Gender(true), cx)
                                                     })),
@@ -10768,6 +11457,27 @@ impl Render for Studio {
                     .child(
                         div()
                             .id("library-search-box")
+                            .accessible_name("Search garments")
+                            .accessible_value(q_text.to_owned())
+                            .accessible_disabled(!self.library_accepts_input() || self.subfolder_draft.is_some())
+                            .on_accessible_selection(cx.listener(|s, &(anchor, cursor): &(usize, usize), _, cx| {
+                                if s.focus_library_search(cx) {
+                                    s.search_input.select(anchor, cursor);
+                                }
+                            }))
+                            .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                                if !s.focus_library_search(cx) { return; }
+                                if let Some(q) = s.query.as_mut().filter(|q| q.editing) {
+                                    s.search_input.clear();
+                                    s.search_input.insert_str(text.as_str());
+                                    if q.text != s.search_input.text {
+                                        q.change(|value| value.clone_from(&s.search_input.text));
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .accessible_focused(search_active && library_focus && !self.slot_picker_open && self.subfolder_draft.is_none())
+                            .tooltip(|_, cx| cx.new(|_| ButtonHint("Search names or tags. Use double quotes for an exact filename, including spaces.".into())).into())
                             .w_full()
                             .flex()
                             .items_center()
@@ -10779,7 +11489,7 @@ impl Render for Studio {
                             .bg(rgb(ui::BG_INPUT))
                             .border_1()
                             .border_color(rgb(if search_active {
-                                ui::BORDER_STRONG
+                                ui::FOCUS_RING
                             } else {
                                 ui::BORDER_SUBTLE
                             }))
@@ -10801,22 +11511,26 @@ impl Render for Studio {
                                     } else {
                                         "Search garments · Ctrl+F"
                                     },
-                                    search_active,
+                                    search_active && library_focus && self.subfolder_draft.is_none() && !self.slot_picker_open,
+                                    cx, |s| Some(&mut s.search_input),
                                 )
                             })
                             .child(ui::badge(if visible_count == n {
                                 n.to_string()
                             } else {
                                 format!("{visible_count}/{n}")
-                            },ui::Tone::Neutral))
-                            .when(has_any_filter || search_active, |d| {
+                            },ui::Tone::Neutral).accessible_name(format!("{visible_count} of {n} garments")))
+                            .when(has_any_filter, |d| {
                                 d.child(
                                     div()
                                         .id("clear-search-x")
-                                        .px_1()
+                                        .accessible_name("Reset all filters")
+                                        .accessible_disabled(library_disabled)
+                                        .size(px(24.)).flex_none().flex().items_center().justify_center()
                                         .text_xs()
                                         .text_color(rgb(ui::TEXT_MUTED))
                                         .hover(|h| h.text_color(rgb(ui::TEXT_PRIMARY)))
+                                        .tooltip(|_,cx|cx.new(|_|ButtonHint("Reset all filters   Esc".into())).into())
                                         .child("✕")
                                         .on_click(cx.listener(|s, _, _, cx| {
                                             cx.stop_propagation();
@@ -10825,9 +11539,7 @@ impl Render for Studio {
                                 )
                             })
                             .on_click(cx.listener(|s, _, _, cx| {
-                                if !s.query.as_ref().is_some_and(|q| q.editing) {
-                                    s.act(Search, cx);
-                                }
+                                s.focus_library_search(cx);
                             })),
                     )
                     .when(self.tools.reviewing_duplicates(), |d| {
@@ -10836,45 +11548,67 @@ impl Render for Studio {
                             .on_click(cx.listener(|s, _, _, cx| s.act(ClearSearch, cx))))
                     })
                     .child({
-                        let filter = |id:&'static str, glyph, name:&'static str, active, action| {
-                            ui::styled_button(id,"",ui::BtnStyle::Chip(active)).child(ui::icon(glyph))
+                        let filter = |id:&'static str, label:&'static str, name:&'static str, active, action| {
+                            ui::styled_button(id,label,ui::BtnStyle::Chip(active))
+                                .accessible_name(name)
+                                .accessible_disabled(library_disabled)
+                                .when(id != "flt-cat-toggle", |d| d.accessible_checked(active))
+                                .debug_selector(|| id.to_owned())
                                 .tooltip(move |_,cx|cx.new(|_|ButtonHint(name.into())).into())
                                 .on_click(cx.listener(move|s,_,_,cx|s.act(action,cx)))
                         };
-                        row().id("library-filters").gap(px(3.))
-                            .child(filter("flt-male","\u{e77b}","Male",q_female==Some(false),FilterGender(false)).child("M"))
-                            .child(filter("flt-female","\u{e77b}","Female",q_female==Some(true),FilterGender(true)).child("F"))
-                            .child(filter("flt-props","\u{e8ec}","Props",q_props==Some(true),FilterKind(true)))
-                            .child(
-                                filter(
-                                    "flt-cat-toggle",
-                                    "\u{e71c}",
-                                    "Filter by category",
-                                    q_slot.is_some() || self.slot_picker_open,
-                                    ToggleSlotPicker,
+                        let compact = library_width < 264.;
+                        row().id("library-filters").flex_wrap().gap_1()
+                            .child(filter("flt-male",if compact {"M"} else {"Male"},"Male",q_female==Some(false),FilterGender(false)))
+                            .child(filter("flt-female",if compact {"F"} else {"Female"},"Female",q_female==Some(true),FilterGender(true)))
+                            .child(filter("flt-clothing","Clothing","Clothing only",q_props==Some(false),FilterKind(false)))
+                            .child(filter("flt-props","Props","Props only",q_props==Some(true),FilterKind(true)))
+                            .child(row().flex_1().min_w(px(200.)).gap_1()
+                                .child(
+                                    filter(
+                                        "flt-cat-toggle",
+                                        "",
+                                        "Filter by category   Alt+Down · Arrows to browse · Enter to apply",
+                                        q_slot.is_some() || self.slot_picker_open,
+                                        ToggleSlotPicker,
+                                    )
+                                    .accessible_name(format!("Category filter, {}, {}", q_slot.map_or("all categories", slot_name),
+                                        if self.slot_picker_open { "expanded" } else { "collapsed" }))
+                                    .accessible_disabled(editing)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .justify_between()
+                                    .child(div().flex_1().min_w_0().truncate().child(if self.slot_picker_open {
+                                        format!("↕ {} categories", pack::SLOTS.len())
+                                    } else {
+                                        q_slot.map_or("Category", slot_name).to_owned()
+                                    }))
+                                    .child(ui::icon(if self.slot_picker_open { "\u{e70e}" } else { "\u{e70d}" })),
                                 )
-                                .flex_1()
-                                .min_w_0()
-                                .justify_between()
-                                .child(div().flex_1().min_w_0().truncate().child(q_slot.map_or("Category", slot_name)))
-                                .child(ui::icon(if self.slot_picker_open { "\u{e70e}" } else { "\u{e70d}" })),
-                            )
-                            .child(filter("flt-issues","\u{e7ba}","Garments with issues",self.issues_only,ToggleIssuesOnly)
-                                .when(total_issues>0,|d|d.text_color(rgb(ui::WARNING_TEXT))))
+                                .child(filter("flt-issues","Issues","Garments with issues",self.issues_only,ToggleIssuesOnly)
+                                    .accessible_name(format!("Garments with issues, {total_issues}"))
+                                    .accessible_disabled(editing)
+                                    .child(total_issues.to_string())
+                                    .when(total_issues>0,|d|d.text_color(rgb(ui::WARNING_TEXT)))))
                     })
-                    .when(self.slot_picker_open, |d| {
-                        let common_slots: [&'static str; 12] = [
-                            "jbib", "lowr", "feet", "hair", "berd", "uppr", "accs", "hand",
-                            "teef", "task", "p_head", "p_eyes",
-                        ];
-                        let dropdown_row = |id: ElementId, label: &'static str, selected: bool, action: Action| {
+                    .when_some(slot_menu, |d, (page, scroll)| {
+                        let options = category_options().enumerate().map(|(index, slot)| {
+                            let selected = q_slot == slot;
+                            let label = slot.map_or_else(|| "All categories".into(), |code| {
+                                format!("{} · {code}", slot_name(code))
+                            });
                             div()
-                                .id(id)
+                                .id(("slot-opt", index))
+                                .accessible_name(label.clone())
+                                .accessible_checked(selected)
+                                .accessible_focused(index == self.slot_cursor && library_focus && self.subfolder_draft.is_none())
+                                .accessible_disabled(editing)
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .gap_2()
                                 .px_2()
-                                .py(px(4.))
+                                .h(px(CATEGORY_ROW_HEIGHT))
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .text_xs()
@@ -10889,6 +11623,11 @@ impl Render for Studio {
                                     r.text_color(rgb(ui::TEXT_MUTED))
                                         .hover(|h| h.bg(rgb(ui::BG_CONTROL)).text_color(rgb(ui::TEXT_PRIMARY)))
                                 })
+                                .when(index == self.slot_cursor, |r| {
+                                    r.border_color(rgb(ui::FOCUS_RING))
+                                        .text_color(rgb(ui::TEXT_PRIMARY))
+                                        .debug_selector(|| "slot-focus".to_owned())
+                                })
                                 .child(
                                     div()
                                         .w(px(14.))
@@ -10899,44 +11638,34 @@ impl Render for Studio {
                                         .when(selected, |c| c.child(ui::icon("\u{e73e}"))),
                                 )
                                 .child(div().flex_1().truncate().child(label))
-                                .on_click(cx.listener(move |s, _, _, cx| s.act(action, cx)))
-                        };
-                        let mut menu = div()
+                                .on_click(cx.listener(move |s, _, _, cx| s.act(FilterSlot(slot), cx)))
+                        });
+                        d.child(div()
                             .id("slot-dropdown")
+                            .debug_selector(|| "slot-dropdown".to_owned())
+                            .max_h(px(page as f32 * CATEGORY_ROW_HEIGHT + 10.))
+                            .track_scroll(&scroll)
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(1.))
-                            .p_1()
+                            .p(px(4.))
                             .rounded_md()
                             .bg(rgb(ui::BG_CARD))
                             .border_1()
-                            .border_color(rgb(ui::BORDER_STRONG));
-                        menu = menu.child(dropdown_row(
-                            ElementId::Name("slot-opt-all".into()),
-                            "All categories",
-                            q_slot.is_none(),
-                            FilterSlot(None),
-                        ));
-                        for (slot_idx, slot) in common_slots.into_iter().enumerate() {
-                            menu = menu.child(dropdown_row(
-                                ("slot-opt", slot_idx).into(),
-                                slot_name(slot),
-                                q_slot == Some(slot),
-                                FilterSlot(Some(slot)),
-                            ));
-                        }
-                        d.child(menu)
+                            .border_color(rgb(ui::BORDER_STRONG))
+                            .children(options))
                     })
-                    .when(visible_count==0, |d| d.child(div().text_sm().child(format!("No matching garments · {q_text}")))
+                    .when(visible_count==0, |d| d.child(div().id("library-no-results").accessible_name("No matching garments").text_sm().child("No matching garments"))
                         .child(row().gap_1()
                             .when(!q_text.is_empty(),|r|r.child(ui::styled_button("clear-text","Clear text",ui::BtnStyle::Secondary)
-                                .on_click(cx.listener(|s,_,_,cx|{if let Some(q)=&mut s.query {q.change(String::clear);} cx.notify();}))))
-                            .child(btn("Reset all",ClearSearch,false))))
+                                .accessible_name("Clear search text")
+                                .on_click(cx.listener(|s,_,_,cx|{s.search_input.clear(); if let Some(q)=&mut s.query {q.change(String::clear);} cx.notify();}))))
+                            .child(btn("Reset all",ClearSearch,false).accessible_name("Reset all garment filters").accessible_disabled(library_disabled))))
                     .child(self.wardrobe_controls(cx))
                     .child(if grid {
                         let rows=visible.clone();
                         let count=visible_count;
-                        if count==0 {div().flex_1().text_xs().child("No matching garments").into_any_element()}else{
+                        if count==0 {div().flex_1().into_any_element()}else{
                         uniform_list("wardrobe-grid",count.div_ceil(columns),cx.processor(move |studio,range:std::ops::Range<usize>,window,cx|{
                             range.map(|k|{
                                 let start=k*columns;
@@ -10980,6 +11709,9 @@ impl Render for Studio {
                                                         let expanded = *expanded;
                                                         div()
                                                             .id(("cat-folder", k))
+                                                            .accessible_name(format!("{} folder, {count} garments, {}", slot_name(slot),
+                                                                if expanded { "expanded" } else { "collapsed" }))
+                                                            .accessible_disabled(editing)
                                                             .w_full()
                                                             .h(px(54.))
                                                             .py(px(6.))
@@ -11050,6 +11782,8 @@ impl Render for Studio {
                                                                             .child(
                                                                                 div()
                                                                                     .id(("new-sub", k))
+                                                                                    .accessible_name(format!("New subfolder in {}", slot_name(slot)))
+                                                                                    .accessible_disabled(editing)
                                                                                     .px(px(5.))
                                                                                     .py(px(1.))
                                                                                     .rounded(px(4.))
@@ -11060,7 +11794,7 @@ impl Render for Studio {
                                                                                     ))
                                                                                     .hover(|h| {
                                                                                         h.bg(rgb(
-                                                                                            ui::BORDER_STRONG,
+                                                                                            ui::strong_hover(),
                                                                                         ))
                                                                                         .text_color(rgb(
                                                                                             0xffffff,
@@ -11102,6 +11836,9 @@ impl Render for Studio {
                                                         let label = name.clone();
                                                         div()
                                                             .id(("sub-folder", k))
+                                                            .accessible_name(format!("{label} subfolder, {count} garments, {}",
+                                                                if expanded { "expanded" } else { "collapsed" }))
+                                                            .accessible_disabled(editing)
                                                             .w_full()
                                                             .h(px(54.))
                                                             .py(px(7.))
@@ -11177,9 +11914,7 @@ impl Render for Studio {
                                                         let j = *j;
                                                         let x = &studio.p.items[j];
                                                         let full = filename(&x.model);
-                                                        let title = if x.reserved_drawable {garment_title(x)} else {asset_leaf(&x.model)};
-                                                        let checked =
-                                                            studio.tools.selected.contains(&j);
+                                                        let title = garment_title(x);
                                                         let health = studio.item_health(j);
                                                         let tile = library_images::tile(false,
                                                             studio.browser_texture(j),
@@ -11193,6 +11928,9 @@ impl Render for Studio {
                                                             && !x.source_group.trim().is_empty();
                                                         row()
                                                             .id(("item", j))
+                                                            .accessible_name(studio.library_item_name(j, &title))
+                                                            .accessible_disabled(library_disabled)
+                                                            .accessible_focused(studio.library_item_focused(j))
                                                             .w_full()
                                                             .h(px(54.))
                                                             .min_w_0()
@@ -11218,21 +11956,7 @@ impl Render for Studio {
                                                                 s.bg(rgb(ui::ACCENT_SOFT))
                                                             })
                                                             .when(j != studio.index, |s| s.hover(|s| s.bg(rgb(ui::BG_CONTROL))))
-                                                            .child(
-                                                                div()
-                                                                    .id(("check-item", j))
-                                                                    .p(px(2.))
-                                                                    .child(ui::checkbox(checked))
-                                                                    .on_click(cx.listener(
-                                                                        move |s, _, _, cx| {
-                                                                            cx.stop_propagation();
-                                                                            s.act(
-                                                                                ToggleRowCheck(j),
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            )
+                                                            .child(studio.garment_mark(j, &title, cx))
                                                             .child(tile)
                                                             .child(
                                                                 col()
@@ -11316,10 +12040,7 @@ impl Render for Studio {
                                                                 MouseButton::Right,
                                                                 cx.listener(
                                                                     move |s, e: &MouseDownEvent, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        s.context_menu =
-                                                                            Some((MenuTarget::Garment(j), e.position));
-                                                                        cx.notify();
+                                                                        s.open_context(MenuTarget::Garment(j), e.position, cx);
                                                                     },
                                                                 ),
                                                             )
@@ -11402,11 +12123,13 @@ impl Render for Studio {
                                 .border_color(rgb(ui::BORDER_STRONG))
                                 .child(
                                     row()
+                                        .flex_wrap()
+                                        .gap_1()
                                         .justify_between()
                                         .child(ui::badge(
-                                            format!("{} selected", self.tools.selected.len()),
+                                            format!("{} marked", self.tools.selected.len()),
                                             ui::Tone::Accent,
-                                        ))
+                                        ).accessible_name(format!("{} garments marked", self.tools.selected.len())))
                                         .child(
                                             row()
                                                 .gap_1()
@@ -11416,12 +12139,15 @@ impl Render for Studio {
                                                         if self.tools.marked_rows.is_some() {
                                                             "Show all"
                                                         } else {
-                                                            "Filter"
+                                                            "Only marked"
                                                         },
                                                         ui::BtnStyle::Chip(
                                                             self.tools.marked_rows.is_some(),
                                                         ),
                                                     )
+                                                    .accessible_name("Show only marked garments")
+                                                    .accessible_checked(self.tools.marked_rows.is_some())
+                                                    .accessible_disabled(library_disabled)
                                                     .on_click(cx.listener(|s, _, _, cx| {
                                                         s.act(ReviewMarks, cx)
                                                     })),
@@ -11432,6 +12158,8 @@ impl Render for Studio {
                                                         "Clear",
                                                         ui::BtnStyle::Ghost,
                                                     )
+                                                    .accessible_name("Clear all garment marks")
+                                                    .accessible_disabled(library_disabled)
                                                     .on_click(cx.listener(|s, _, _, cx| {
                                                         s.act(Tool(tools::Tool::Clear), cx)
                                                     })),
@@ -11449,6 +12177,8 @@ impl Render for Studio {
                                                 "Flip gender",
                                                 ui::BtnStyle::Chip(false),
                                             )
+                                            .accessible_name(format!("Flip gender of {} marked garments", self.tools.selected.len()))
+                                            .accessible_disabled(library_disabled)
                                             .on_click(cx.listener(|s, _, _, cx| {
                                                 s.act(Tool(tools::Tool::Bulk), cx)
                                             })),
@@ -11459,6 +12189,8 @@ impl Render for Studio {
                                                 "Optimise",
                                                 ui::BtnStyle::Chip(false),
                                             )
+                                            .accessible_name(format!("Optimise {} marked garments", self.tools.selected.len()))
+                                            .accessible_disabled(library_disabled)
                                             .on_click(cx.listener(|s, _, _, cx| {
                                                 s.act(Tool(tools::Tool::BatchResources), cx)
                                             })),
@@ -11469,6 +12201,8 @@ impl Render for Studio {
                                                 "More batch…",
                                                 ui::BtnStyle::Chip(false),
                                             )
+                                            .accessible_name("More batch actions for marked garments")
+                                            .accessible_disabled(library_disabled)
                                             .on_click(cx.listener(|s, _, _, cx| {
                                                 s.act(Tool(tools::Tool::Page(5)), cx)
                                             })),
@@ -11477,19 +12211,25 @@ impl Render for Studio {
                         )
                     });
                 let paint = cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    if s.tools.comparing {
+                        return;
+                    }
+                    if s.tools.mesh_cursor.take().is_some() || s.tools.brush_cursor.take().is_some() {
+                        cx.notify();
+                    }
                     s.turntable = None;
                     s.orbit = Some(e.position);
                     s.paint(e.position, false, cx)
                 });
                 let orbit = cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                    if s.tools.dragging_wipe {
+                    if s.tools.dragging_wipe || s.tools.comparing || s.orbit.is_none() {
                         return;
                     }
                     if e.pressed_button == Some(MouseButton::Right) {
                         if let Some(last) = s.orbit.replace(e.position) {
                             let bounds = *s.tools.bounds.lock().unwrap();
                             let side = bounds.size.width.min(bounds.size.height);
-                            if side > px(0.) && !s.tools.comparing {
+                            if side > px(0.) {
                                 let delta = e.position - last;
                                 let previous = s.pan;
                                 s.pan[0] = (s.pan[0] + delta.x / side).clamp(-4., 4.);
@@ -11522,6 +12262,9 @@ impl Render for Studio {
                 let wheel = cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
                     let dy = f32::from(e.delta.pixel_delta(px(16.)).y);
                     cx.stop_propagation();
+                    if s.tools.comparing {
+                        return;
+                    }
                     let target = wheel_zoom(s.camera[2], dy, 8.);
                     if target == s.camera[2] {
                         return;
@@ -11536,40 +12279,16 @@ impl Render for Studio {
                 });
                 let inspect =
                     |s: &mut Self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                        if s.busy || s.tools.comparing || s.awaiting_selection_frame {
+                            return;
+                        }
                         if e.button == MouseButton::Right {
                             s.orbit = Some(e.position);
                             return;
                         }
-                        if s.busy || s.tools.comparing || s.awaiting_selection_frame {
-                            return;
-                        }
-                        let bounds = *s.tools.bounds.lock().unwrap();
-                        let size = s.displayed_size();
-                        let Some(point) = contained_point(bounds, e.position, size) else {
-                            return;
-                        };
-                        let camera = s.frame_camera;
-                        if let Some(hit) = s
-                            .view
-                            .as_ref()
-                            .and_then(|v| v.pick_viewport_mesh(camera, size, point))
-                        {
-                            if e.button == MouseButton::Middle
-                                && let Some(view) = &mut s.view
-                            {
-                                view.select_section(&hit);
-                                if s.tools.editor.is_none() {
-                                    s.tools.page = 1;
-                                }
-                            }
-                            s.message = format!(
-                                "Layer {} · triangle {} · UV {:.3?}",
-                                hit.layer + 1,
-                                hit.triangle,
-                                hit.uv
-                            );
-                            cx.notify();
-                        }
+                        s.tools.mesh_cursor = None;
+                        s.inspect_surface(e.position);
+                        cx.notify();
                     };
                 let pick = cx.listener(inspect);
                 let middle = cx.listener(inspect);
@@ -11578,13 +12297,17 @@ impl Render for Studio {
                     let first = self.texture / 28 * 28;
                     let mut grid = col().gap_1().child(
                         row()
-                            .child(Self::button("Previous", PreviousTexture, false, cx))
+                            .child(Self::button("Previous", PreviousTexture, false, cx)
+                                .accessible_name("Previous texture variation")
+                                .accessible_disabled(library_disabled))
                             .child(div().flex_1().text_center().child(format!(
                                 "{} / {}",
                                 self.texture + 1,
                                 count
                             )))
-                            .child(Self::button("Next", Texture, false, cx)),
+                            .child(Self::button("Next", Texture, false, cx)
+                                .accessible_name("Next texture variation")
+                                .accessible_disabled(library_disabled)),
                     );
                     for start in (first..count.min(first + 28)).step_by(7) {
                         let mut line = row().gap_1();
@@ -11595,10 +12318,12 @@ impl Render for Studio {
                                     &variations_cache,
                                     i,
                                     index,
+                                    active,
                                     self.thumbnail_epoch,
                                     window,
                                     cx,
                                 )
+                                .accessible_disabled(library_disabled)
                                 .w(px(34.))
                                 .h(px(50.))
                                 .flex()
@@ -11672,7 +12397,6 @@ impl Render for Studio {
                     )
                 });
                 let studio = cx.weak_entity();
-                let btn = |label, a| Self::button(label, a, false, cx);
                 let bounds = self.tools.bounds.clone();
                 let prior_size = self.panel_render_size;
                 let tab_change = std::mem::take(&mut self.tab_layout_changed);
@@ -11687,12 +12411,22 @@ impl Render for Studio {
                 let library_space = if self.library_collapsed {
                     0.
                 } else {
-                    self.library_width + 6.
+                    library_width + 6.
                 };
                 let canvas_width = f32::from(window.viewport_size().width)
                     - library_space
-                    - self.inspector_width
+                    - inspector_width
                     - 6.;
+                // The active flyout takes paging priority over the inspector.
+                let panel_scroll = (self.tools.comparison.is_none() && marked_view.is_none()
+                    && (self.tools.motion_panel || self.tools.view_panel)).then(|| {
+                    window.use_keyed_state(
+                        ("viewport-panel-scroll", usize::from(self.tools.motion_panel)),
+                        cx,
+                        |_, _| ScrollHandle::default(),
+                    ).read(cx).clone()
+                });
+                let btn = |label, a| Self::button(label, a, false, cx);
                 let outside_motion = self.tools.motion_panel
                     && !self.expanded
                     && !self.inspector_collapsed
@@ -11726,6 +12460,8 @@ impl Render for Studio {
                                         "▸ Library",
                                         ui::BtnStyle::Chip(false),
                                     )
+                                    .accessible_name("Show library")
+                                    .accessible_disabled(editing)
                                     .on_click(
                                         cx.listener(|s, _, _, cx| s.act(ToggleSidebar(true), cx)),
                                     ),
@@ -11739,13 +12475,24 @@ impl Render for Studio {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(ui::TEXT_PRIMARY))
                                     .id("preview-garment-title")
-                                    .child(garment_title(i))
+                                    .child(if self.tools.comparing {
+                                        format!("Pinned · {}", self.tools.pinned_label)
+                                    } else {
+                                        garment_title(i)
+                                    })
                                     .tooltip({
-                                        let full = filename(&i.model);
+                                        let full = if self.tools.comparing {
+                                            self.tools.pinned_label.clone()
+                                        } else {
+                                            filename(&i.model)
+                                        };
                                         move |_,cx| cx.new(|_| ButtonHint(full.clone().into())).into()
                                     }),
                             )
-                            .when(split || self.tools.pinned.is_some(), |r| {
+                            .when(self.tools.comparing, |r| {
+                                r.child(btn("Back to live", Tool(tools::Tool::ShowPinned)))
+                            })
+                            .when(!self.tools.comparing && (split || self.tools.pinned.is_some()), |r| {
                                 r.child(btn(
                                     if self.tools.wipe.is_some() { "End wipe" } else if split { "Single view" } else { "Side by side" },
                                     if self.tools.wipe.is_some() { Tool(tools::Tool::Wipe) } else { Tool(tools::Tool::SideBySide) },
@@ -11755,7 +12502,9 @@ impl Render for Studio {
                                 if self.expanded { "Restore" } else { "Expand" },
                                 Expand,
                             ))
-                            .child(btn(if self.uhd { "Save 4K" } else { "Save PNG" }, Snapshot))
+                            .when(!self.tools.comparing, |r| {
+                                r.child(btn(if self.uhd { "Save 4K" } else { "Save PNG" }, Snapshot))
+                            })
                             .when(split || self.tools.wipe.is_some(), |r| {
                                 r.child(btn("Save comparison", ComparisonPng))
                             })
@@ -11801,7 +12550,7 @@ impl Render for Studio {
                             .overflow_hidden()
                             .border_1()
                             .border_color(rgb(ui::BORDER_SUBTLE))
-                            .bg(rgb(self.renderer.backdrop.rgb()))
+                            .bg(gpui::rgb(self.renderer.backdrop.rgb()))
                             .when_some(
                                 self.tools.pinned_fit.clone().filter(|_| split),
                                 |d, still| {
@@ -11838,11 +12587,8 @@ impl Render for Studio {
                                         canvas(
                                             move |b, window, _| {
                                                 *bounds.lock().unwrap() = b;
-                                                if let Some(size) = panel_target(
-                                                    f32::from(b.size.width) * window.scale_factor(),
-                                                    f32::from(b.size.height)
-                                                        * window.scale_factor(),
-                                                ) && size != prior_size
+                                                if let Some(size) = panel_target(b.size, window.scale_factor())
+                                                    && size != prior_size
                                                 {
                                                     let owner = bounds.clone();
                                                     window.on_next_frame(move |_, cx| {
@@ -11903,6 +12649,16 @@ impl Render for Studio {
                                     .when_some(self.tools.wipe.zip(self.tools.pinned.clone()), |d, (x, pinned)| {
                                         d.child(self.wipe_overlay(x, pinned, cx))
                                     })
+                                    .when_some(self.tools.mesh_cursor, |d, p| d.child(viewport_overlay::mesh_target(p)))
+                                    .when_some(self.tools.brush_cursor.filter(|_| {
+                                        (self.tools.painting || self.tools.sampling)
+                                            && !self.tools.comparing && !self.awaiting_selection_frame
+                                    }), |d, [x,y]| {
+                                        d.child(div().absolute().left(relative(x)).top(relative(y))
+                                            .ml(px(-8.)).mt(px(-8.)).size(px(16.)).rounded_full()
+                                            .border_1().border_color(rgb(0))
+                                            .child(div().size_full().rounded_full().border_2().border_color(gpui::rgb(0xffffff))))
+                                    })
                                     .when(
                                         self.awaiting_selection_frame && !self.tools.comparing,
                                         |d| {
@@ -11911,7 +12667,7 @@ impl Render for Studio {
                                                     .absolute()
                                                     .top_2()
                                                     .right_2()
-                                                    .bg(rgba(0x161418cc))
+                                                    .bg(ui::viewport_label(0x161418cc))
                                                     .border_1()
                                                     .border_color(rgb(ui::BORDER_SUBTLE))
                                                     .rounded_md()
@@ -11987,7 +12743,7 @@ impl Render for Studio {
                                                     .px_3()
                                                     .py(px(6.))
                                                     .rounded_lg()
-                                                    .bg(rgba(0x161418d8))
+                                                    .bg(ui::viewport_label(0x161418d8))
                                                     .border_1()
                                                     .border_color(rgb(ui::BORDER_SUBTLE))
                                                     .flex()
@@ -12218,6 +12974,7 @@ impl Render for Studio {
                                         "Wireframe",
                                         ui::BtnStyle::Chip(self.tools.wire),
                                     )
+                                    .accessible_checked(self.tools.wire)
                                     .tooltip(|_, cx| cx.new(|_| ButtonHint("Overlay triangle edges to inspect mesh density and seams.".into())).into())
                                     .on_click(
                                         cx.listener(|s, _, _, cx| {
@@ -12254,7 +13011,15 @@ impl Render for Studio {
                                 )
                                 .child(Self::button("Camera and lighting", Tool(tools::Tool::OutfitSection(1)), self.tools.view_panel, cx))
                             }),
-                    ).when(self.tools.motion_panel && !outside_motion, |v|v.child(self.motion_controls(cx))).when(self.tools.view_panel, |v| v.child(self.view_controls(cx)));
+                    ).when_some(panel_scroll.as_ref(), |v, scroll| {
+                        if self.tools.view_panel {
+                            v.child(self.view_controls(cx).track_scroll(scroll))
+                        } else if !outside_motion {
+                            v.child(self.motion_controls(cx).track_scroll(scroll))
+                        } else {
+                            v
+                        }
+                    });
                 let viewport = if let Some(compare) = &self.tools.comparison {
                     let mut header = row()
                         .child(div().flex_1().child(
@@ -12715,6 +13480,7 @@ impl Render for Studio {
                     });
                 let left_handle = div()
                     .id("resize-left")
+                    .debug_selector(|| "resize-left".into())
                     .w(px(6.))
                     .flex_none()
                     .cursor_col_resize()
@@ -12722,13 +13488,14 @@ impl Render for Studio {
                     .hover(|d| d.bg(rgb(ui::BORDER_STRONG)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|s, e: &MouseDownEvent, _, _| {
+                        cx.listener(move |s, e: &MouseDownEvent, _, _| {
                             s.resizing_sidebar =
-                                Some((true, f32::from(e.position.x), s.library_width));
+                                Some((true, f32::from(e.position.x), library_width));
                         }),
                     );
                 let right_handle = div()
                     .id("resize-right")
+                    .debug_selector(|| "resize-right".into())
                     .w(px(6.))
                     .flex_none()
                     .cursor_col_resize()
@@ -12736,11 +13503,15 @@ impl Render for Studio {
                     .hover(|d| d.bg(rgb(ui::BORDER_STRONG)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|s, e: &MouseDownEvent, _, _| {
+                        cx.listener(move |s, e: &MouseDownEvent, _, _| {
                             s.resizing_sidebar =
-                                Some((false, f32::from(e.position.x), s.inspector_width));
+                                Some((false, f32::from(e.position.x), inspector_width));
                         }),
                     );
+                inspector_paging = panel_scroll.clone().or_else(|| {
+                    (!self.expanded && !self.inspector_collapsed && self.tools.comparison.is_none())
+                        .then(|| inspector_scroll.clone())
+                });
                 row()
                     .relative()
                     .items_stretch()
@@ -12757,19 +13528,32 @@ impl Render for Studio {
                             advanced,
                             texture_detail,
                             &inspector_scroll,
+                            window,
                             cx,
                         ))
                     })
-                    .when(outside_motion, |d| {
-                        let margin = ((self.inspector_width - 312.) / 2.).max(4.);
+                    .when_some(panel_scroll.as_ref().filter(|_| outside_motion), |d, scroll| {
+                        let margin = ((inspector_width - 312.) / 2.).max(4.);
                         d.child(
                             self.motion_controls(cx)
+                                .track_scroll(scroll)
                                 .right(px(margin))
-                                .w(px(self.inspector_width - 2. * margin)),
+                                .w(px(inspector_width - 2. * margin)),
                         )
                     })
             }
         };
+        // Let the shortcut recorder receive F7 while choosing a chord.
+        window.set_accessible_navigation_enabled(
+            !self.palette.as_ref().is_some_and(|p| shortcuts::assigning(&p.prefix)),
+        );
+        let (modal, modal_scroll) = self.modal(window, cx);
+        let command_rows = self.palette.as_ref().map(|p| self.window_commands(&p.query(), window.viewport_size().width.into())).unwrap_or_default();
+        #[cfg(windows)]
+        window.set_accessible_status(
+            self.accessible_status(modal_scroll.as_ref(), &command_rows),
+            "Tab moves between actions. F6 changes region. F7 explores visible controls. Use Tab or Shift+Tab, then Enter or Space. Escape leaves navigation. F1 lists commands.",
+        );
         col()
             .relative()
             .size_full()
@@ -12777,6 +13561,7 @@ impl Render for Studio {
             .font_family("Segoe UI")
             .font_features(FontFeatures(Arc::new(vec![("tnum".into(),1)])))
             .text_sm()
+            .line_height(relative(line_height))
             .text_color(rgb(ui::TEXT_PRIMARY))
             .bg(rgb(BASE))
             .track_focus(&self.focus)
@@ -12797,8 +13582,10 @@ impl Render for Studio {
                         }
                         let dx = f32::from(e.position.x) - start_x;
                         if left {
+                            s.inspector_width = inspector_width;
                             s.library_width = wardrobe::layouts::library_width(start_w + dx);
                         } else {
+                            s.library_width = library_width;
                             s.inspector_width = wardrobe::layouts::inspector_width(start_w - dx);
                         }
                         cx.notify();
@@ -12838,15 +13625,18 @@ impl Render for Studio {
                 }),
             )
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                if !s.busy && s.history_panel.is_none() && s.batch_review.is_none() && s.pack_review.is_none() && s.local_copies.is_none() && s.versions.is_none() && s.port_review.is_none() && s.changes.is_none() && s.shop_review.is_none() && s.review.is_none() && s.tools.editor.is_none() {
+                if !s.busy && !s.settings_modal && !s.build_wizard && s.context_menu.is_none()
+                    && s.file_menu.is_none() && s.texture_sizes.is_none() && s.tools.label.is_none()
+                    && s.details.is_none() && s.durty_picker.is_none() && s.palette.is_none()
+                    && s.history_panel.is_none() && s.batch_review.is_none() && s.pack_review.is_none() && s.local_copies.is_none() && s.versions.is_none() && s.port_review.is_none() && s.changes.is_none() && s.shop_review.is_none() && s.review.is_none() && s.tools.editor.is_none() {
                     s.dropped = paths.paths().to_vec();
                     s.act(Action::DropFiles, cx)
                 }
             }))
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
                 if s.texture_sizes.is_some() {
-                    if !e.is_held || matches!(e.keystroke.key.as_str(), "pageup" | "pagedown") {
-                        s.size_key(&e.keystroke.key, cx);
+                    if let Some(key) = import_scan::SizeReview::shortcut(e) {
+                        s.size_key(key, cx);
                     }
                     return;
                 }
@@ -12856,8 +13646,14 @@ impl Render for Studio {
                         return;
                     }
                 }
-                if e.keystroke.key == "f11" {
-                    window.toggle_fullscreen();
+                let key = &e.keystroke;
+                if key.key == "f11" && key.modifiers == Modifiers::default() {
+                    if !e.is_held {
+                        window.toggle_fullscreen();
+                    }
+                    return;
+                }
+                if e.is_held && matches!(key.key.as_str(), "escape" | "enter") {
                     return;
                 }
                 if s.busy {
@@ -12867,11 +13663,15 @@ impl Render for Studio {
                     return;
                 }
                 if s.history_panel.is_some() {
+                    if e.keystroke.modifiers == Modifiers::default() && let Some(scroll) = &modal_scroll {
+                        scroll.page(&e.keystroke.key, cx);
+                    }
                     if !e.is_held {
                         match (e.keystroke.modifiers == gpui::Modifiers::control(), e.keystroke.key.as_str()) {
                             (_, "escape") => s.act(CloseModals,cx),
                             (true, "z") if !s.undo.is_empty() => s.act(Undo,cx),
                             (true, "y") if !s.redo.is_empty() => s.act(Redo,cx),
+                            (_, "z") if key.modifiers == Modifiers::control_shift() && !s.redo.is_empty() => s.act(Redo,cx),
                             _ => {}
                         }
                     }
@@ -12890,94 +13690,40 @@ impl Render for Studio {
                     }
                     return;
                 }
-                if let Some(review)=s.pack_review.as_mut() {
-                    if !review.comparing_maps() && e.keystroke.key=="space" && !e.is_held && review.preview_first_map(cx) {
-                        return;
-                    }
+                if let Some(review) = s.pack_review.as_mut() {
+                    let key = e.keystroke.key.as_str();
                     if review.comparing_maps() {
-                        if !e.is_held { review.comparison_key(e.keystroke.key.as_str(),cx); }
+                        if !e.is_held && e.keystroke.modifiers == gpui::Modifiers::default() {
+                            review.comparison_key(key, cx);
+                        }
                         return;
                     }
-                    if e.keystroke.key=="escape" {if review.cancel_jump(){cx.notify();} else {s.act(PackDecision(false),cx);}}
-                    else if e.keystroke.modifiers==gpui::Modifiers::control() {
-                        match e.keystroke.key.as_str(){
-                            "f"=>review.find("",&s.p.items),
-                            "v" if !e.is_held=>if let Some(text)=cx.read_from_clipboard().and_then(|item|item.text()){review.find(text.trim(),&s.p.items);},
-                            _=>return
+                    if e.keystroke.modifiers == gpui::Modifiers::control() {
+                        match key {
+                            "f" => review.find("", &s.p.items),
+                            "v" if !e.is_held => if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                                review.find(text.trim(), &s.p.items);
+                            },
+                            "up" | "down" => review.move_row(key == "down"),
+                            "enter" if !e.is_held && review.confirm_key() => s.act(PackDecision(true), cx),
+                            _ => return,
                         }
-                        cx.notify();
-                    }
-                    else if let Some(key)=review_key(e,true){review.key(key,e.keystroke.key_char.as_deref(),&s.p.items);cx.notify();}
-                    return;
-                }
-                if let Some(entries)=&s.local_copies {
-                    if e.is_held {return;}
-                    match e.keystroke.key.as_str(){
-                        "escape"=>s.act(CloseModals,cx),
-                        "r"=>s.act(BrowseLocalCopies,cx),
-                        key=>if let Ok(n)=key.parse::<usize>() && (1..=entries.len()).contains(&n){
-                            s.act(RecoverLocal(n-1),cx);
-                        }
-                    }
-                    return;
-                }
-                if let Some(versions)=&s.versions {
-                    match e.keystroke.key.as_str(){
-                        "escape"=>s.act(CloseModals,cx),
-                        "r"=>s.act(BrowseVersions,cx),
-                        key=>if let Ok(n)=key.parse::<usize>() && (1..=versions.len()).contains(&n){
-                            s.act(if e.keystroke.modifiers.shift {RestoreVersion(n-1)} else {CompareVersion(n-1)},cx);
-                        }
-                    }
-                    return;
-                }
-                if let Some((slot, input)) = &mut s.subfolder_draft {
-                    let slot = *slot;
-                    match e.keystroke.key.as_str() {
-                        "escape" => {
-                            s.subfolder_draft = None;
-                            s.message = "Subfolder cancelled.".into();
-                        }
-                        "enter" => {
-                            let target_name = std::mem::take(&mut input.text);
-                            s.subfolder_draft = None;
-                            s.assign_subfolder(slot, &target_name);
-                        }
-                        _ => {
-                            input.handle_key(
-                                e,
-                                || cx.read_from_clipboard().and_then(|item| item.text()),
-                                |text| cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                            );
+                    } else if let Some(key) = review_key(e, true) {
+                        match key {
+                            "escape" => if !review.cancel_jump() { s.act(PackDecision(false), cx); },
+                            "space" if !e.is_held && review.activate_row(s.index, s.texture, cx) => return,
+                            _ => review.key(key, e.keystroke.key_char.as_deref(), &s.p.items),
                         }
                     }
                     cx.notify();
                     return;
                 }
-                if s.settings_modal {
-                    match e.keystroke.key.as_str() {
-                        "escape" | "enter" => s.act(CloseModals, cx),
-                        "tab" | "left" | "right" => {
-                            let backwards = e.keystroke.key == "left" || e.keystroke.modifiers.shift;
-                            s.settings_section = if s.path.is_none() {
-                                2 - s.settings_section
-                            } else {
-                                (s.settings_section + if backwards {2} else {1}) % 3
-                            };
-                            cx.notify();
-                        }
-                        _ => {}
-                    }
+                if s.local_copies.is_some() || s.versions.is_some() || s.settings_modal {
+                    s.modal_key(e, modal_scroll.as_ref(), window, cx);
                     return;
                 }
-                if s.file_menu.is_some() {
-                    match e.keystroke.key.as_str() {
-                        "escape" => s.file_menu=None,
-                        "left" => s.file_menu=Some(false),
-                        "right" => s.file_menu=Some(true),
-                        _ => return,
-                    }
-                    cx.notify();
+                if let Some(imports) = s.file_menu {
+                    s.file_key(imports, e, cx);
                     return;
                 }
                 if e.keystroke.key=="escape" && (s.tools.view_panel || s.tools.motion_panel) && s.palette.is_none() && !s.build_wizard && s.context_menu.is_none() {
@@ -12992,19 +13738,30 @@ impl Render for Studio {
                     s.act(CloseModals, cx);
                     return;
                 }
-                if s.context_menu.is_some() {
+                if let Some((target, _)) = s.context_menu {
+                    s.context_key(target, e, cx);
                     return;
                 }
                 if s.build_wizard {
-                    if !e.is_held && matches!(e.keystroke.key.as_str(), "down" | "up") {
+                    if matches!(e.keystroke.key.as_str(), "tab" | "space") {
+                        s.modal_key(e, modal_scroll.as_ref(), window, cx);
+                        return;
+                    }
+                    if e.keystroke.modifiers == Modifiers::default() && let Some(scroll) = &modal_scroll {
+                        scroll.page(&e.keystroke.key, cx);
+                    }
+                    if !e.is_held && matches!(review_key(e, false), Some("down" | "up")) {
                         let count = if s.p.addon { 5 } else { 2 };
                         let step = if e.keystroke.key == "up" { count-1 } else { 1 };
                         s.act(SelectBuildTarget((s.selected_build_target()+step)%count),cx);
+                        if let Some(scroll) = &modal_scroll {
+                            scroll.reveal(window, cx);
+                        }
                     }
-                    if e.keystroke.key == "enter" && !e.is_held && e.keystroke.modifiers.control {
+                    if e.keystroke.key == "enter" && !e.is_held && e.keystroke.modifiers == gpui::Modifiers::control() {
                         s.submit_build_dialog(cx);
                     }
-                    if e.keystroke.key == "f8" && !e.is_held {
+                    if review_key(e, false) == Some("f8") && !e.is_held {
                         s.build_wizard = false;
                         s.act(Tool(tools::Tool::Check),cx);
                     }
@@ -13051,10 +13808,13 @@ impl Render for Studio {
                     } else {
                         match review_key(e, true) {
                             Some("f2") => PortSort,
-                            Some("escape") => CancelPort,
+                            Some("escape") => review.back(),
                             Some("left" | "pageup") => PortPage(-1),
                             Some("right" | "pagedown") => PortPage(1),
-                            Some("enter") => PublishPort,
+                            Some("enter") => match review.enter() {
+                                Some(action) => action,
+                                None => return,
+                            },
                             Some(k) => {
                                 review.key(k, key.key_char.as_deref());
                                 cx.notify();
@@ -13073,14 +13833,45 @@ impl Render for Studio {
                     cx.notify();
                     return;
                 }
-                if let Some(viewer)=&mut s.changes {
-                    if let Some(action)=review_key(e, true).and_then(|key| viewer.key(key)) {
-                        s.act(action,cx);
+                if let Some(viewer) = &mut s.changes {
+                    let key = &e.keystroke;
+                    if key.modifiers == gpui::Modifiers::control() {
+                        match key.key.as_str() {
+                            "v" if !e.is_held => {
+                                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                                    viewer.append(text.trim());
+                                }
+                            }
+                            "backspace" => viewer.clear(),
+                            _ => return,
+                        }
+                    } else if let Some(k) = review_key(e, true) {
+                        let input = if k.chars().count() == 1 {
+                            key.key_char.as_deref().unwrap_or(k)
+                        } else {
+                            k
+                        };
+                        if let Some(action) = viewer.key(input) {
+                            s.act(action, cx);
+                        }
                     }
                     cx.notify();
                     return;
                 }
-                if s.quick.is_some() {
+                if !reviewing && !e.is_held && key.key == "f" && key.modifiers == Modifiers::alt()
+                    && s.tools.editor.is_none() && s.tools.label.is_none() && s.palette.is_none() {
+                    s.slot_picker_open = false;
+                    s.file_menu = Some(false);
+                    s.file_cursor = 0;
+                    cx.notify();
+                    return;
+                }
+                if s.quick.is_some() && s.palette.is_none()
+                    && !(key.key == "f1" && key.modifiers == Modifiers::default()
+                         || key.key == "k" && key.modifiers == Modifiers::control()) {
+                    if s.viewport_key(e, cx) {
+                        return;
+                    }
                     if let Some(action) = quick_look::shortcut(&e.keystroke) {
                         s.act(action, cx);
                     }
@@ -13096,13 +13887,29 @@ impl Render for Studio {
                     if matches!(key.key.as_str(), "enter" | "escape") && review_key(e, false).is_none() {
                         return;
                     }
-                    if review.search_key(key) {cx.notify();return;}
+                    if review.search_key(
+                        e,
+                        || cx.read_from_clipboard().and_then(|item| item.text()),
+                        |text| cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                    ) {
+                        cx.notify();
+                        return;
+                    }
                     if let Some(action) = review_key(e, false).and_then(|key| review.shortcut(key)) {
                         s.act(action, cx);
                     }
                     return;
                 }
-                if s.tools.comparison.is_some() && e.keystroke.key == "escape" {
+                if key.modifiers == Modifiers::alt()
+                    && matches!(key.key.as_str(), "pageup" | "pagedown" | "home" | "end")
+                    && s.palette.is_none() && s.tools.comparison.is_none()
+                    && !s.tools_menu_open && !s.slot_picker_open
+                    && let Some(handle) = &inspector_paging
+                {
+                    tools::scroll_page(handle, &key.key, cx);
+                    return;
+                }
+                if s.tools.comparison.is_some() && s.palette.is_none() && e.keystroke.key == "escape" {
                     s.act(Tool(tools::Tool::CloseComparison), cx);
                     return;
                 }
@@ -13161,75 +13968,80 @@ impl Render for Studio {
                     cx.notify();
                     return;
                 }
-                if let Some((mut q, mut selected)) = s.palette.take() {
-                    if shortcuts::handle_picker(&mut q, &e.keystroke.key, e.keystroke.modifiers) {
-                        s.palette = Some((q, 0));
-                        cx.notify();
-                        return;
-                    }
-                    if q.starts_with("Position ")
-                        || q.starts_with("Start at ")
-                        || q.starts_with("Price  $ ")
-                    {
-                        match e.keystroke.key.as_str() {
-                            "escape" => {
-                                cx.notify();
-                                return;
-                            }
-                            "enter" => {
-                                if let Some((_, a)) = s.commands(&q).first() {
-                                    s.act(*a, cx);
-                                    cx.notify();
-                                    return;
-                                }
-                            }
-                            "backspace" if q.len() > 9 => {
-                                q.pop();
-                            }
-                            k if k.len() == 1
-                                && k.as_bytes()[0].is_ascii_digit()
-                                && q.len() < 19 =>
-                            {
-                                q.push_str(k)
-                            }
-                            _ => {}
-                        }
-                        s.palette = Some((q, 0));
-                        cx.notify();
-                        return;
-                    }
-                    let commands = s.commands(&q);
-                    match e.keystroke.key.as_str() {
+                if let Some(mut palette) = s.palette.take() {
+                    let key = &e.keystroke;
+                    let assigning = shortcuts::assigning(&palette.prefix);
+                    let jump = palette.input.text.is_empty() || key.modifiers.control;
+                    match key.key.as_str() {
+                        "escape" | "enter" if review_key(e, false).is_none() => {}
                         "escape" => {
                             cx.notify();
                             return;
                         }
                         "enter" => {
-                            if let Some((_, a)) = commands.get(selected) {
-                                s.act(*a, cx);
+                            let action = s.window_commands(&palette.query(), window.viewport_size().width.into()).get(palette.selected).map(|r| r.1);
+                            if let Some(a) = action {
+                                s.act(a, cx);
                                 cx.notify();
                                 return;
                             }
                         }
-                        "up" => selected = selected.saturating_sub(1),
-                        "down" => selected = (selected + 1).min(commands.len().saturating_sub(1)),
-                        "backspace" => {
-                            if q != "Store > " && q!="Tags > " && q!="Clips > " && q!="Presets > " {
-                                q.pop();
+                        "up" => palette.selected = palette.selected.saturating_sub(1),
+                        "pageup" => {
+                            let step = shortcuts::Palette::rows(window.viewport_size().height);
+                            palette.selected = palette.selected.saturating_sub(step);
+                        }
+                        "home" if jump => palette.selected = 0,
+                        "down" | "pagedown" | "end" if key.key != "end" || jump => {
+                            let step = shortcuts::Palette::rows(window.viewport_size().height);
+                            let last = s.window_commands(&palette.query(), window.viewport_size().width.into()).len().saturating_sub(1);
+                            palette.selected = match key.key.as_str() {
+                                "down" => (palette.selected + 1).min(last),
+                                "pagedown" => (palette.selected + step).min(last),
+                                _ => last,
+                            };
+                        }
+                        k if assigning => {
+                            if shortcuts::handle_picker(&mut palette.prefix, k, key.modifiers) {
+                                palette.selected = 0;
                             }
-                            selected = 0
                         }
-                        "space" => {
-                            q.push(' ');
-                            selected = 0
+                        _ => {
+                            let before = palette.input.text.clone();
+                            palette.input.handle_key(
+                                e,
+                                || cx.read_from_clipboard().and_then(|item| item.text()),
+                                |text| cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                            );
+                            if palette.input.text != before {
+                                palette.selected = 0;
+                            }
                         }
-                        k if k.len() == 1 && q.len() < 60 => {
-                            q.push_str(k);
-                            selected = 0
-                        }
-                        _ => {}
                     }
-                    s.palette = Some((q, selected));
+                    s.palette = Some(palette);
+                    cx.notify();
+                    return;
+                }
+                if let Some((slot, input)) = &mut s.subfolder_draft {
+                    let slot = *slot;
+                    match e.keystroke.key.as_str() {
+                        "escape" => {
+                            s.subfolder_draft = None;
+                            s.message = "Subfolder cancelled.".into();
+                        }
+                        "enter" if key.modifiers == Modifiers::default() => {
+                            let target_name = std::mem::take(&mut input.text);
+                            s.subfolder_draft = None;
+                            s.assign_subfolder(slot, &target_name);
+                        }
+                        _ => {
+                            input.handle_key(
+                                e,
+                                || cx.read_from_clipboard().and_then(|item| item.text()),
+                                |text| cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                            );
+                        }
+                    }
                     cx.notify();
                     return;
                 }
@@ -13262,13 +14074,7 @@ impl Render for Studio {
                             if let Some(text) =
                                 cx.read_from_clipboard().and_then(|item| item.text())
                             {
-                                let value = text.trim().trim_start_matches('#');
-                                if value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit())
-                                {
-                                    *code = value.to_ascii_uppercase();
-                                } else {
-                                    s.message = "Paste a six-digit hex colour.".into();
-                                }
+                                s.replace_brush_hex(&text);
                             }
                         }
                         k if !key.modifiers.control
@@ -13284,7 +14090,11 @@ impl Render for Studio {
                     return;
                 }
                 if e.keystroke.key=="escape" && s.tools.editor.is_some() && !s.tools.sampling && s.tools.rename.is_none() {
-                    if s.tools.editor.as_ref().unwrap().layers().is_empty() {
+                    if s.tools.wipe.is_some() {
+                        s.act(Tool(tools::Tool::Wipe), cx);
+                    } else if s.tools.side_by_side {
+                        s.act(Tool(tools::Tool::SideBySide), cx);
+                    } else if s.tools.editor.as_ref().unwrap().layers().is_empty() {
                         s.act(Tool(tools::Tool::Cancel),cx);
                     } else {
                         s.tools.painting=false;
@@ -13298,126 +14108,22 @@ impl Render for Studio {
                     cx.notify();
                     return;
                 }
-                if let Some(name) = &mut s.tools.rename {
-                    match e.keystroke.key.as_str() {
-                        "escape" => s.tools.rename = None,
-                        "enter" => s.rename_layer(),
-                        "backspace" => {
-                            name.pop();
-                        }
-                        "space" => name.push(' '),
-                        k if k.len() == 1 && name.len() < 80 => name.push_str(k),
-                        _ => return,
-                    }
-                    cx.notify();
-                    return;
-                }
-                if let Some(name) = &mut s.tools.mask_name {
-                    match e.keystroke.key.as_str() {
-                        "escape" => s.tools.mask_name = None,
-                        "enter" => s.act(Tool(tools::Tool::MaskName), cx),
-                        "backspace" => {
-                            name.pop();
-                        }
-                        "-" if e.keystroke.modifiers.shift => name.push('_'),
-                        k if k.len() == 1 && name.len() < 96 => name.push_str(k),
-                        _ => return,
-                    }
-                    cx.notify();
-                    return;
-                }
-                if let Some((target,value))=&mut s.tools.collection_draft {
-                    let target=*target;
-                    match e.keystroke.key.as_str(){
-                        "escape"=>{s.tools.collection_draft=None;s.message="Collection edit cancelled.".into();}
-                        "enter"=>s.act(Tool(tools::Tool::CollectionName(target)),cx),
-                        "backspace"=>{value.pop();}
-                        "-" if e.keystroke.modifiers.shift && value.len()<48=>value.push('_'),
-                        k if k.len()==1 && (k.as_bytes()[0].is_ascii_alphanumeric() || k=="-" || k=="_") && value.len()<48=>value.push_str(k),
-                        _=>return,
-                    }
-                    cx.notify();
-                    return;
-                }
-                if let Some(value)=&mut s.tools.embedded_draft {
-                    match e.keystroke.key.as_str(){
-                        "escape"=>{s.tools.embedded_draft=None;s.message="Rename cancelled.".into();}
-                        "enter"=>s.act(Tool(tools::Tool::RenameEmbedded),cx),
-                        "backspace"=>{value.pop();}
-                        "-" if e.keystroke.modifiers.shift && value.len()<255=>value.push('_'),
-                        k if k.len()==1 && (k.as_bytes()[0].is_ascii_alphanumeric() || "-_.".contains(k)) && value.len()<255=>{
-                            if e.keystroke.modifiers.shift {value.push_str(&k.to_ascii_uppercase());} else {value.push_str(k);}
-                        }
-                        _=>return,
-                    }
-                    cx.notify();
-                    return;
-                }
-                if let Some(value)=&mut s.tools.order_draft {
-                    match e.keystroke.key.as_str(){
-                        "escape"=>s.tools.order_draft=None,
-                        "enter"=>s.act(Tool(tools::Tool::LoadOrder),cx),
-                        "backspace"=>{value.pop();}
-                        k if k.len()==1 && k.as_bytes()[0].is_ascii_digit() && value.len()<10=>value.push_str(k),
-                        _=>return,
-                    }
-                    cx.notify();
-                    return;
-                }
-                if let Some((_,_,fields,focus))=&mut s.tools.equip_edit {
-                    match e.keystroke.key.as_str() {
-                        "escape"=>s.tools.equip_edit=None,
-                        "enter"=>s.act(Tool(tools::Tool::ApplyEquip),cx),
-                        "tab"=>*focus=(*focus+if e.keystroke.modifiers.shift{3}else{1})%4,
-                        "backspace"=>{fields[*focus].pop();},
-                        "delete"=>fields[*focus].clear(),
-                        k=>{
-                            let ch=e.keystroke.key_char.as_deref().unwrap_or(k);
-                            if ch.len()==1 && fields[*focus].len()<128 && ch.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b)) {fields[*focus].push_str(ch);}
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-                if let Some(name) = &mut s.tools.cycle_name {
-                    match e.keystroke.key.as_str() {
-                        "escape" => s.tools.cycle_name = None,
-                        "enter" => s.act(Tool(tools::Tool::CustomCycle), cx),
-                        "backspace" => {
-                            name.pop();
-                        }
-                        "-" if e.keystroke.modifiers.shift => name.push('_'),
-                        k if k.len() == 1 && name.len() < 96 => name.push_str(k),
-                        _ => return,
-                    }
-                    cx.notify();
-                    return;
-                }
-                if let Some(tag) = &mut s.tools.tag {
-                    match e.keystroke.key.as_str() {
-                        "escape" => s.tools.cancel_tag(),
-                        "enter" => s.act(Tool(tools::Tool::SubmitTag), cx),
-                        "backspace" => {
-                            tag.pop();
-                        }
-                        "space" => tag.push(' '),
-                        k => {
-                            let ch = e.keystroke.key_char.as_deref().unwrap_or(k);
-                            if ch.chars().count() == 1 && !ch.chars().any(char::is_control) {
-                                tag.push_str(ch);
-                            }
-                        }
-                    }
-                    cx.notify();
+                if s.inline_edit_key(e, cx) {
                     return;
                 }
                 if s.p.items.is_empty() && s.tools.catalog.is_some() && e.keystroke.key=="escape"{s.tools.catalog=None;cx.notify();return;}
+                if s.tools.tattoo_open && s.tattoo_view_key(e, cx) {
+                    return;
+                }
                 if s.tools.tattoo_open && !e.keystroke.modifiers.control {
-                    match e.keystroke.key.as_str(){
+                    let Some(key) = review_key(e, false) else { return };
+                    match key {
+                        "z" => s.act(Tool(tools::Tool::TattooZone), cx),
+                        "x" => s.act(Tool(tools::Tool::TattooGender), cx),
                         "escape"=>s.act(Tool(tools::Tool::TattooPanel),cx),
                         "g" if !s.tools.tattoo.badge=>s.act(Tool(tools::Tool::TattooGroup),cx),
                         "c" if !s.tools.tattoo.badge=>s.act(Tool(tools::Tool::TattooFacing),cx),
-                        "u"=>if let Some(i)=s.p.tattoos.iter().position(|d|d.spec.identity()==s.tools.tattoo.identity()){
+                        "u"=>if let Some(i)=s.tools.tattoo.saved_index(&s.p.tattoos){
                             s.act(Tool(tools::Tool::TattooUpdate(i)),cx);
                         },
                         k if k.len()==1 && matches!(k.as_bytes()[0],b'1'..=b'9')=>{
@@ -13431,24 +14137,63 @@ impl Render for Studio {
                     }
                     return;
                 }
-                if s.keyboard_region.is_some() && s.query.as_ref().is_some_and(|q| q.editing)
+                let library_visible = !s.p.items.is_empty() && !s.expanded && !s.library_collapsed;
+                if library_visible && !s.build_wizard && s.context_menu.is_none()
+                    && s.tools.editor.is_none() && !s.tools.tattoo_open {
+                    if e.keystroke.modifiers == Modifiers::alt() && e.keystroke.key == "down" {
+                        if !e.is_held {
+                            s.act(ToggleSlotPicker, cx);
+                        }
+                        return;
+                    }
+                    if s.slot_picker_open {
+                        if matches!(e.keystroke.key.as_str(), "tab" | "f1" | "f6" | "f8") || e.keystroke.modifiers.control {
+                            s.slot_picker_open = false;
+                            cx.notify();
+                        } else {
+                            let last = pack::SLOTS.len();
+                            let cursor = s.slot_cursor;
+                            let page = category_page(window.viewport_size().height);
+                            match review_key(e, false) {
+                                Some("up") => s.slot_cursor = cursor.saturating_sub(1),
+                                Some("down") => s.slot_cursor = (cursor + 1).min(last),
+                                Some("pageup") => s.slot_cursor = cursor.saturating_sub(page),
+                                Some("pagedown") => s.slot_cursor = (cursor + page).min(last),
+                                Some("home") => s.slot_cursor = 0,
+                                Some("end") => s.slot_cursor = last,
+                                Some("escape") => s.slot_picker_open = false,
+                                Some("enter" | "space") => {
+                                    if let Some(slot) = category_options().nth(cursor) {
+                                        s.act(FilterSlot(slot), cx);
+                                    }
+                                }
+                                _ => return,
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                if library_visible && s.keyboard_region.is_some() && s.query.as_ref().is_some_and(|q| q.editing)
                     && !e.keystroke.modifiers.control && e.keystroke.key.chars().count() == 1 {
                     s.keyboard_region = None;
                 }
                 if !s.p.items.is_empty() && s.tools.editor.is_none() && !s.tools.tattoo_open
                     && !s.build_wizard && s.context_menu.is_none() && s.workspace_key(e,cx) {
+                    s.tools.mesh_cursor = None;
                     return;
                 }
-                if !matches!(e.keystroke.key.as_str(), "up" | "down" | "f1" | "f8")
+                if library_visible && s.tools.editor.is_none() && !matches!(e.keystroke.key.as_str(), "up" | "down" | "f1" | "f8")
                     && !(e.keystroke.modifiers.control
                         && matches!(e.keystroke.key.as_str(), "k" | "f" | "w" | "s" | "z" | "y"))
-                    && s.query.as_ref().is_some_and(|q| q.editing || e.keystroke.key == "escape")
+                    && s.query.as_ref().is_some_and(|q| q.editing)
                 {
                     match e.keystroke.key.as_str() {
-                        "escape" => {
+                        "escape" if s.wardrobe.mode == wardrobe::Mode::Compare => {
                             s.query = None;
                             s.search_input.clear();
                         }
+                        "escape" => s.act(ClearSearch, cx),
                         "enter" => {
                             if let Some(j) = s.library_step(None, true) {
                                 s.act(Select(j), cx);
@@ -13464,8 +14209,9 @@ impl Render for Studio {
                                     || cx.read_from_clipboard().and_then(|item| item.text()),
                                     |text| cx.write_to_clipboard(ClipboardItem::new_string(text)),
                                 ) {
-                                    let updated = s.search_input.text.clone();
-                                    q.change(|text| *text = updated);
+                                    if q.text != s.search_input.text {
+                                        q.change(|text| text.clone_from(&s.search_input.text));
+                                    }
                                 } else {
                                     return;
                                 }
@@ -13475,18 +14221,11 @@ impl Render for Studio {
                     cx.notify();
                     return;
                 }
-                if s.start_key(e,cx) {
-                    if e.keystroke.key == "tab" && let Some(i) = s.start_focus {
-                        if s.path.is_none() && i >= commands_index {
-                            // Commands and Settings are fixed in the header.
-                        } else if s.path.is_none() && i >= start::START.len() && s.recents.is_empty() {
-                            start_scroll.scroll_to_bottom();
-                        } else if (s.path.is_none() && i >= start::START.len()) || (s.path.is_some() && i >= s.setup_mode_count()) {
-                            anchor.scroll_to(window,cx);
-                        } else {
-                            start_scroll.set_offset(point(px(0.),px(0.)));
-                        }
-                    }
+                if s.start_key(e, &start_scroll, cx) {
+                    return;
+                }
+                if !s.p.items.is_empty() && !s.tools.tattoo_open && !s.build_wizard
+                    && s.context_menu.is_none() && s.tools.rename.is_none() && s.viewport_key(e,cx) {
                     return;
                 }
                 if !s.p.items.is_empty() && s.tools.editor.is_none() && !s.tools.tattoo_open
@@ -13495,10 +14234,17 @@ impl Render for Studio {
                     s.act(action,cx);
                     return;
                 }
-                let a = match (e.keystroke.modifiers.control, e.keystroke.key.as_str()) {
+                let mods = e.keystroke.modifiers;
+                let name = e.keystroke.key.as_str();
+                if mods.alt || mods.platform || mods.function
+                    || (mods.shift && !matches!((mods.control, name),
+                        (true, "s" | "tab" | "z") | (false, "space" | "f8" | "f10" | "left" | "right")))
+                    || (e.is_held && (mods.control || !matches!(name, "left" | "right" | "up" | "down" | "pageup" | "pagedown" | "space" | "f8"))) {
+                    return;
+                }
+                let a = match (mods.control, name) {
                     (false, "f1") | (true, "k") if s.tools.editor.is_none() => {
-                        s.palette = Some(Default::default());
-                        cx.notify();
+                        s.act(Commands, cx);
                         return;
                     }
 
@@ -13519,7 +14265,8 @@ impl Render for Studio {
                         })
                         % (s.tabs.len() + 1)),
                     (false, "escape") if s.wardrobe.mode == wardrobe::Mode::Compare => Browser(wardrobe::Change::CloseComparison),
-                    (false, "escape") if s.tools.marked_rows.is_some() => ClearSearch,
+                    (false, "escape") if s.tools.marked_rows.is_some() || (library_visible
+                        && (s.query.is_some() || s.issues_only || s.wardrobe.has_filter())) => ClearSearch,
                     (true, "w") => CloseTab,
                     (true, "a") if !s.p.items.is_empty() => Tool(tools::Tool::MarkMatches),
                     (true, "f") => Search,
@@ -13531,6 +14278,8 @@ impl Render for Studio {
                     (true, "s") => Save,
                     (true, "i") => Import,
                     (true, "b") => Build,
+                    (true, "z") if mods.shift && s.tools.editor.is_some() => Tool(tools::Tool::Layer(tools::LayerAction::Redo)),
+                    (true, "z") if mods.shift => Redo,
                     (true, "z") if s.tools.editor.is_some() => Tool(tools::Tool::UndoPaint),
                     (true, "y") if s.tools.editor.is_some() => {
                         Tool(tools::Tool::Layer(tools::LayerAction::Redo))
@@ -13549,7 +14298,7 @@ impl Render for Studio {
                             _ => {
                                 let height = scroll.0.borrow().last_item_size
                                     .map_or(0., |size| f32::from(size.item.height));
-                                s.library_page(height, key == "pagedown")
+                                s.library_page(height, library_width, key == "pagedown")
                             }
                         };
                         if let Some(j) = target && j != s.index {
@@ -13565,6 +14314,14 @@ impl Render for Studio {
                         Turntable
                     }
                     (false, "escape") if s.turntable.is_some() => Turntable,
+                    (false, key @ ("left" | "right"))
+                        if e.keystroke.modifiers == gpui::Modifiers::shift() && s.tools.wipe.is_some() =>
+                    {
+                        let step = if key == "left" { -0.05 } else { 0.05 };
+                        s.tools.wipe = s.tools.wipe.map(|x| (x + step).clamp(0.01, 0.99));
+                        cx.notify();
+                        return;
+                    }
                     (false, "left") => Left,
                     (false, "right") => Right,
                     (false, "space") if e.keystroke.modifiers.shift => PreviousTexture,
@@ -13578,6 +14335,7 @@ impl Render for Studio {
                         Tool(s.tools.issue_action(e.keystroke.modifiers.shift))
                     }
                     (false, "f5") => Refresh,
+                    (false, "escape") if s.tools.comparing => Tool(tools::Tool::ShowPinned),
                     (false, "escape") if s.tools.wipe.is_some() => Tool(tools::Tool::Wipe),
                     (false, "escape") if s.tools.side_by_side => Tool(tools::Tool::SideBySide),
                     (false, "escape") if s.expanded => Expand,
@@ -13587,24 +14345,31 @@ impl Render for Studio {
                         return;
                     }
                     (false, "escape") if s.tools_menu_open => ToggleToolsMenu,
+                    (false, "f10") if e.keystroke.modifiers == gpui::Modifiers::shift() && !s.p.items.is_empty() && s.tools.editor.is_none() => {
+                        if !e.is_held {
+                            s.open_context(MenuTarget::Garment(s.index), point(px(24.), px(96.)), cx);
+                        }
+                        return;
+                    }
                     (false, "f10") if !s.p.items.is_empty() => Expand,
                     _ => return,
                 };
                 s.act(a, cx)
             }))
             .child(bar)
-            .when(!self.busy && !self.p.items.is_empty() && self.tools.editor.is_none() && !self.tools.tattoo_open && self.quick.is_none(), |d| {
+            .when(!reviewing && !editing && !self.busy && !self.p.items.is_empty() && !self.tools.tattoo_open && self.quick.is_none(), |d| {
                 d.when_some(self.keyboard_region, |d,(region,index)| {
                     let (name, actions) = self.region_actions(region);
                     d.child(row().id("workspace-keyboard").flex_wrap().bg(rgb(ui::BG_CARD)).px_3().py_1().gap_2()
                         .child(name)
-                        .children(actions.into_iter().enumerate().map(|(i,(label,action))| {
+                        .children(actions.iter().copied().enumerate().map(|(i,(label,action))| {
                             start::highlight(Self::button(label,action,false,cx), i == index)
                         }))
-                        .child(note("F6 region   Tab action   Enter run   Esc close")))
+                        .child(note("F6 region   F7 controls   Tab move   Enter run   Esc close"))
+                        .when(region == 1, |bar| bar.child(note("Ctrl+arrows pan · Ctrl+Shift+arrows orbit · +/− zoom"))))
                 })
             })
-            .when(self.tools_menu_open && self.path.is_some() && !self.busy, |d| {
+            .when(!reviewing && !editing && self.tools_menu_open && self.path.is_some() && !self.busy, |d| {
                 d.child(
                     row()
                         .flex_wrap()
@@ -13653,19 +14418,19 @@ impl Render for Studio {
             .when(
                 self.path.is_some()
                     && !self.tabs.is_empty()
-                    && self.port_review.is_none()
-                    && self.changes.is_none()
-                    && self.shop_review.is_none()
-                    && self.review.is_none()
-                    && self.details.is_none(),
+                    && !reviewing,
                 |d| {
                     let mut strip = row().id("projects").overflow_x_scroll().flex_1().min_w_0();
                     for (index, tab) in self.documents().enumerate() {
                         let Some(path) = &tab.path else { continue };
                         let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                        let unsaved = tab.needs_close_prompt(false);
                         strip = strip.child(
                             div()
                                 .id(("project", index))
+                                .accessible_name(format!("Project tab, {}{}{}", path.display(),
+                                    if index == self.active { ", active" } else { "" },
+                                    if unsaved { ", unsaved" } else { "" }))
                                 .flex_none()
                                 .cursor_pointer()
                                 .rounded_md()
@@ -13684,7 +14449,7 @@ impl Render for Studio {
                                 }))
                                 .hover(|d| d.bg(rgb(ui::BG_CONTROL_HOVER)))
                                 .flex().items_center().gap_1().child(ui::icon("\u{e8a5}"))
-                                    .child(format!("{}{}", name, if tab.dirty { " •" } else { "" }))
+                                    .child(format!("{}{}", name, if unsaved { " •" } else { "" }))
                                 .on_mouse_down(MouseButton::Right,cx.listener(move |s,e: &MouseDownEvent,_,cx| {
                                     s.open_context(MenuTarget::Project(index), e.position, cx);
                                 }))
@@ -13709,7 +14474,7 @@ impl Render for Studio {
                 self.tools
                     .output
                     .as_ref()
-                    .filter(|_| !self.busy && self.details.is_none() && self.port_review.is_none() && self.changes.is_none() && self.shop_review.is_none()),
+                    .filter(|_| !self.busy && !reviewing),
                 |d, output| {
                     let ensure_cmd = self.ensure_command();
                     let label = if output.path.file_name().is_some_and(|name| name == pack_optimise::REPORT_FILE) {
@@ -13758,38 +14523,81 @@ impl Render for Studio {
                     .when(
                         (n > 0 || !self.p.makeup.is_empty() || !self.p.tattoos.is_empty())
                             && !self.busy
-                            && self.port_review.is_none() && self.changes.is_none() && self.shop_review.is_none()
+                            && !reviewing
                             && self.tools.editor.is_none()
                             && !self.tools.tattoo_open
-                            && self.details.is_none()
                             && !self.expanded,
                         |bar| {
                             let total = self.tools.visible_issue_count();
                                 let ready=matches!(self.tools.issue_action(false),tools::Tool::StepIssue(_));
                                 bar.child(ui::styled_button_enabled("issue-prev","Prev",ui::BtnStyle::Ghost,ready)
+                                    .accessible_name("Previous issue")
                                     .when(ready,|b|b.on_click(cx.listener(|s,_,_,cx|s.act(Tool(tools::Tool::StepIssue(true)),cx)))))
                                 .child(div().w(px(108.)).text_center().text_color(rgb(MUTED)).child(match self.tools.issue_cursor {
                                     Some(id)=>format!("{} / {total}",self.tools.issue_position(id)+1),
                                     None=>format!("{total} issue{}",if total==1{""}else{"s"}),
                                 }))
                                 .child(ui::styled_button_enabled("issue-next","Next",ui::BtnStyle::Ghost,ready)
+                                    .accessible_name("Next issue")
                                     .when(ready,|b|b.on_click(cx.listener(|s,_,_,cx|s.act(Tool(tools::Tool::StepIssue(false)),cx)))))
                         },
                     )
+                    .when(self.tools.editor.is_some() && !self.busy, |bar| {
+                        if let Some(name) = &self.tools.rename {
+                            return bar.child("Layer name").child(name.render("Type a name", true, cx, |s| s.tools.rename.as_mut())
+                                .id("layer-name-input")
+                                .accessible_name("Layer name")
+                                .accessible_value(name.text.clone())
+                                .accessible_focused(true)
+                                .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                                    if let Some(input) = &mut s.tools.rename {
+                                        let value = text.trim_end_matches(['\r', '\n']);
+                                        if value.len() <= 80 && !value.chars().any(char::is_control) {
+                                            input.set_text(value);
+                                        } else {
+                                            s.message = "Layer names allow up to 80 bytes and no control characters.".into();
+                                        }
+                                        cx.notify();
+                                    }
+                                })))
+                                .child("Enter applies · Esc cancels");
+                        }
+                        if let Some(hex) = &self.tools.hex {
+                            return bar.child(div().id("brush-colour-input")
+                                .accessible_name("Brush colour, six hexadecimal digits")
+                                .accessible_value(hex.clone())
+                                .accessible_focused(true)
+                                .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                                    s.replace_brush_hex(text);
+                                    cx.notify();
+                                }))
+                                .child(format!("Brush colour #{hex} · Enter applies · Esc cancels")));
+                        }
+                        bar.child(div().min_w_0().truncate().child(if self.tools.sampling {
+                            "Arrows move · Alt moves faster · Space picks colour · Esc cancels"
+                        } else if self.tools.painting && self.tools.wipe.is_some() {
+                            "Arrows move · Space dabs · Shift+Left/Right adjust wipe · Esc ends wipe"
+                        } else if self.tools.painting {
+                            "Arrows move · Alt moves faster · Space dabs · Shift+arrows draw · [ ] size · Ctrl+Enter applies to a copy"
+                        } else {
+                            "B paint · E restore · I pick · C colour · Ctrl+S save layers · Ctrl+Enter apply to copy · Ctrl+Delete discard…"
+                        }))
+                    })
                     .child(div().flex_1())
-                    .when(n > 0 && !self.busy && self.tools.editor.is_none() && !self.tools.tattoo_open && self.keyboard_region.is_none() && self.quick.is_none(), |bar| {
-                        bar.child(ui::styled_button("keyboard-controls","↑ ↓ garments    F8 issues    Ctrl+K commands    F6 shortcuts",ui::BtnStyle::Ghost)
+                    .when(n > 0 && !reviewing && !self.busy && self.tools.editor.is_none() && !self.tools.tattoo_open && self.keyboard_region.is_none() && self.quick.is_none(), |bar| {
+                        bar.child(ui::styled_button("keyboard-controls","↑ ↓ garments   F8 issues   Ctrl+K commands   F6 regions   F7 controls",ui::BtnStyle::Ghost)
+                            .accessible_name("F6 changes region. F7 explores visible controls. Arrow keys select garments. F8 checks issues. Ctrl+K opens Commands.")
                             .on_click(cx.listener(|s,_,_,cx| {s.keyboard_region=Some((0,0));cx.notify();})))
                     })
                     .when(
                         self.frame.is_some() && !self.busy && self.quick.is_none()
-                            && self.port_review.is_none() && self.changes.is_none() && self.shop_review.is_none()
-                            && self.details.is_none() && !self.tools.tattoo_open
+                            && !reviewing && !self.tools.tattoo_open
                             && !self.tools.comparing && !self.frame_status.label.is_empty(),
                         |bar| {
                             let detail = self.frame_rate.detail(&self.frame_status.detail);
                             let label = self.frame_rate.label(&self.frame_status.label);
                             bar.child(div().id("preview-renderer").flex_none().w(px(158.))
+                                .accessible_name(format!("Preview renderer, {}", FrameStatus::backend(&self.renderer).0))
                                 .text_right().pr_2().text_xs().text_color(rgb(self.frame_status.color))
                                 .child(label)
                                 .tooltip(move |_, cx| cx.new(|_| ButtonHint(detail.clone())).into()))
@@ -13811,18 +14619,25 @@ impl Render for Studio {
                 let full=SharedString::from(self.notice.0.clone());
                 d.child(div().id("notice").absolute().right_2().bottom(px(72.)).max_w(relative(0.55))
                     .px_2().py_1().text_xs().bg(rgb(ui::BG_CONTROL)).border_1().border_color(rgb(ui::BORDER_STRONG))
+                    .accessible_name(format!("Dismiss notice. {full}"))
                     .cursor_pointer().truncate().child(full.clone())
                     .tooltip(move|_,cx|cx.new(|_|ButtonHint(full.clone())).into())
                     .on_click(cx.listener(|s,_,_,cx|{s.notice.1=false;cx.notify();})))
             })
             .when_some(self.file_menu.filter(|_| !self.busy), |d, imports| d.child(self.file_dropdown(imports,cx)))
-            .when_some(self.palette.as_ref(), |d, (q, selected)| {
-                let commands = self.commands(q);
+            .when_some(self.palette.as_ref(), |d, palette| {
+                let q = &palette.query();
+                let commands = command_rows;
+                let count = commands.len();
+                let rows = shortcuts::Palette::rows(window.viewport_size().height);
+                let selected = palette.selected.min(count.saturating_sub(1));
+                let first = selected / rows * rows;
                 let moving = q.starts_with("Position ") || q.starts_with("Start at ");
                 let block = q.starts_with("Start at ");
                 let price = q.starts_with("Price  $ ");
-                let hint = if shortcuts::assigning(q) {
-                    "Ctrl / Ctrl+Shift + letter or F-key · Tab for Ctrl · Enter to assign"
+                let assigning = shortcuts::assigning(q);
+                let hint = if assigning {
+                    "Ctrl or Ctrl+Shift and a letter or F-key · Tab for Ctrl · Backspace to go back · Enter to assign"
                 } else if price {
                     "Enter to save · Esc to cancel"
                 } else if q.starts_with("Clips > ") {
@@ -13838,49 +14653,55 @@ impl Render for Studio {
                 } else {
                     "↑ ↓ · Enter to run · Esc to close"
                 };
-                let prompt_input = ui::TextInput::new(q.clone());
                 let mut list = col().gap(px(2.)).p_2();
                 if commands.is_empty() {
+                    let message = if price {
+                        "Enter a whole amount from 0 to 2147483647".to_owned()
+                    } else if block {
+                        format!(
+                            "Enter the first position from 1 to {}",
+                            self.p.items.len().saturating_sub(self.tools.selected.len())
+                                + 1
+                        )
+                    } else if moving {
+                        format!("Enter a project position from 1 to {}", self.p.items.len())
+                    } else if q.starts_with("Clips > ") {
+                        "No matching clips".to_owned()
+                    } else if q == "Presets > " {
+                        "No saved presets for this character. Use Motion → Save preset.".to_owned()
+                    } else if q.starts_with("Presets > ") {
+                        "No matching presets".to_owned()
+                    } else if shortcuts::assigning(q) {
+                        shortcuts::unavailable(q)
+                    } else {
+                        "No matching commands".to_owned()
+                    };
                     list = list.child(
                         div()
+                            .id("empty-commands")
+                            .accessible_name(message.clone())
+                            .accessible_focused(assigning)
                             .px_3()
                             .py_2()
                             .text_xs()
                             .text_color(rgb(ui::TEXT_MUTED))
-                            .child(if price {
-                                "Enter a whole amount from 0 to 2147483647".to_owned()
-                            } else if block {
-                                format!(
-                                    "Enter the first position from 1 to {}",
-                                    self.p.items.len().saturating_sub(self.tools.selected.len())
-                                        + 1
-                                )
-                            } else if moving {
-                                format!("Enter a project position from 1 to {}", self.p.items.len())
-                            } else if q.starts_with("Clips > ") {
-                                "No matching clips".to_owned()
-                            } else if q == "Presets > " {
-                                "No saved presets for this character. Use Motion → Save preset.".to_owned()
-                            } else if q.starts_with("Presets > ") {
-                                "No matching presets".to_owned()
-                            } else if shortcuts::assigning(q) {
-                                shortcuts::unavailable(q)
-                            } else {
-                                "No matching commands".to_owned()
-                            }),
+                            .child(message),
                     );
                 } else {
                     for (index, (label, a)) in commands
                         .into_iter()
                         .enumerate()
-                        .skip(selected.saturating_sub(5))
-                        .take(10)
+                        .skip(first)
+                        .take(rows)
                     {
-                        let active = index == *selected;
+                        let active = index == selected;
                         let checked = matches!(a, Action::ToggleRestriction(tag) if self.p.items[self.index].restrictions(self.texture).is_ok_and(|v| v.iter().any(|x| x.eq_ignore_ascii_case(tag))));
                         list = list.child(
                             div()
                                 .id(("command", index))
+                                .accessible_name(label.to_owned())
+                                .accessible_focused(active)
+                                .when(matches!(a, Action::ToggleRestriction(_)), |row| row.accessible_checked(checked))
                                 .cursor_pointer()
 
                                 .px_3()
@@ -13893,7 +14714,7 @@ impl Render for Studio {
                                 }))
                                 .border_1()
                                 .border_color(rgb(if active {
-                                    ui::BG_CONTROL_HOVER
+                                    ui::FOCUS_RING
                                 } else {
                                     ui::BG_PANEL
                                 }))
@@ -13916,6 +14737,8 @@ impl Render for Studio {
                 d.child(
                     div()
                         .id("palette-backdrop")
+                        .accessible_scope()
+                        .occlude()
                         .absolute()
                         .inset_0()
                         .bg(rgba(0x09090999))
@@ -13944,6 +14767,18 @@ impl Render for Studio {
                                 .flex()
                                 .flex_col()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let dy = f32::from(e.delta.pixel_delta(px(16.)).y);
+                                    if let Some(p) = &mut s.palette && dy != 0. {
+                                        p.selected = if dy > 0. {
+                                            p.selected.saturating_sub(1)
+                                        } else {
+                                            (p.selected + 1).min(count.saturating_sub(1))
+                                        };
+                                        cx.notify();
+                                    }
+                                }))
                                 .child(
                                     row()
                                         .px_4()
@@ -13952,31 +14787,56 @@ impl Render for Studio {
                                         .bg(rgb(ui::BG_INPUT))
                                         .border_b_1()
                                         .border_color(rgb(ui::BORDER_SUBTLE))
-                                        .child(prompt_input.render("Type a command…", true))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_xs()
-                                                .text_color(rgb(ui::TEXT_DIM))
-                                                .child(hint),
-                                        ),
+                                        .when(!palette.prefix.is_empty(), |r| {
+                                            r.child(div().text_xs().child(palette.prefix.clone()))
+                                        })
+                                        .when(!assigning, |r| {
+                                            let placeholder = if moving || price { "Enter a number…" } else { "Type to search…" };
+                                            let name = if price { "Price" } else if block { "First position" }
+                                                else if moving { "Project position" } else { "Command search" };
+                                            r.child(palette.input.render(placeholder, true, cx, |s| s.palette.as_mut().map(|p| &mut p.input))
+                                                .id("command-input")
+                                                .accessible_name(name)
+                                                .accessible_value(palette.input.text.clone())
+                                                .accessible_typing(true)
+                                                .accessible_focused(count == 0)
+                                                .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                                                    if let Some(p) = &mut s.palette
+                                                        && !shortcuts::assigning(&p.prefix)
+                                                    {
+                                                        p.input.clear();
+                                                        p.input.insert_str(text);
+                                                        p.selected = 0;
+                                                        cx.notify();
+                                                    }
+                                                })))
+                                                .child(div().flex_none().text_xs().text_color(rgb(ui::TEXT_MUTED)).accessible_name(hint).child(hint))
+                                        }),
                                 )
-                                .child(list),
+                                .when(assigning, |card| card.child(note(hint).accessible_name(hint).text_xs().px_4().pt_2()))
+                                .child(list)
+                                .when(count > rows, |card| {
+                                    let page = |id, label, index: Option<usize>| {
+                                        ui::styled_button_enabled(id, label, ui::BtnStyle::Ghost, index.is_some())
+                                            .when_some(index, |button, index| button.on_click(cx.listener(move |s, _, _, cx| {
+                                                if let Some(p) = &mut s.palette {
+                                                    p.selected = index;
+                                                    cx.notify();
+                                                }
+                                            })))
+                                    };
+                                    card.child(row().px_3().pb_2()
+                                        .child(page("commands-prev", "Previous", first.checked_sub(rows)))
+                                        .child(note(format!("{}–{} of {} · PgUp / PgDn", first + 1, (first + rows).min(count), count)).text_xs().flex_1().text_center())
+                                        .child(page("commands-next", "Next", (first + rows < count).then_some(first + rows))))
+                                }),
                         ),
                 )
             })
             .when_some(self.context_menu, |d, (idx, pos)| {
-                d.child(self.context_menu_overlay(idx, pos, window.viewport_size(), cx))
+                d.child(self.context_menu_overlay(idx, pos, window, cx))
             })
-            .when(self.build_wizard && !self.busy, |d| {
-                d.child(self.build_wizard_modal(cx))
-            })
-            .when(self.settings_modal && !self.busy, |d| {
-                d.child(self.settings_dialog(cx))
-            })
-            .when_some(self.local_copies.as_ref().filter(|_|!self.busy),|d,v|d.child(self.local_copies_dialog(v,cx)))
-            .when_some(self.history_panel.as_ref().filter(|_|!self.busy), |d,rows|d.child(self.history_dialog(rows,cx)))
-            .when_some(self.versions.as_ref().filter(|_|!self.busy),|d,v|d.child(self.versions_dialog(v,cx)))
+            .children(modal)
             .when_some(self.batch_review.as_deref().filter(|_|!self.busy), |d,r|d.child(r.overlay(self,window.viewport_size(),cx)))
             .when_some(self.pack_review.as_deref().filter(|_|!self.busy), |d,r|d.child(r.overlay(self,window.viewport_size(),cx)))
             .when_some(self.texture_sizes.as_ref(), |d,(_,review)|d.child(review.overlay(window.viewport_size(),cx)))
@@ -14027,6 +14887,13 @@ fn main() -> Result<()> {
     preview::worker::shutdown();
     result
 }
+fn studio_window_bounds(work_area: Bounds<Pixels>) -> Bounds<Pixels> {
+    // GPUI takes client dimensions. Leave room for native borders and the title bar.
+    let available = work_area.size - size(px(20.), px(48.));
+    let preferred = size(px(1260.), px(820.));
+    Bounds::centered_at(work_area.center(), preferred.min(&available))
+}
+
 fn run_ui() {
     Application::new().run(|cx| {
         cx.on_window_closed(|cx| {
@@ -14037,11 +14904,9 @@ fn run_ui() {
         .detach();
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1260.), px(820.)),
-                    cx,
-                ))),
+                window_bounds: cx.primary_display().map(|display| {
+                    WindowBounds::Windowed(studio_window_bounds(display.visible_bounds()))
+                }),
                 window_min_size: Some(size(px(1000.), px(640.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("vClothTool".into()),
@@ -14051,6 +14916,7 @@ fn run_ui() {
             },
             |w, cx| {
                 let editor = cx.new(|cx| {
+                    ui::track_text_scale(w, cx);
                     let mut s = Studio::new(cx);
                     let requested = std::env::args_os().nth(1).map(PathBuf::from);
                     if let Some(dir) = session_file().map(|p| p.with_file_name("sessions")) {
@@ -14442,8 +15308,8 @@ mod headless_project;
 
 #[cfg(test)]
 mod desktop_test {
-    use super::{Action, ItemSection, Studio, pack, project, tools::Tool};
-    use gpui::{AppContext, Application, WindowOptions};
+    use super::{Action, ItemSection, Studio, pack, project, tools::Tool, ui};
+    use gpui::{AppContext, Application, ScrollHandle, UniformListScrollHandle, WindowOptions};
 
     #[cfg(feature = "ui-tests")]
     #[gpui::test]
@@ -14570,7 +15436,11 @@ mod desktop_test {
             s.path = Some("library.vcloth".into());
             s.p.items = vec![pack::Item::default(); 3];
             s.tools.selected.extend([0, 1, 2]);
+            s.p.items[1].textures.push("clean.ytd".into());
+            s.issues_only = true;
+            assert_eq!(s.filtered_rows().unwrap().as_slice(), [0, 2]);
             s.review_marks();
+            assert_eq!(s.filtered_rows().unwrap().as_slice(), [0, 1, 2]);
             s.run(Action::ToggleRowCheck(1)).unwrap();
             assert_eq!(s.filtered_rows().unwrap().as_slice(), [0, 2]);
             s.run(Action::ToggleRowCheck(0)).unwrap();
@@ -14859,6 +15729,252 @@ mod desktop_test {
 
     #[cfg(all(feature = "ui-tests", debug_assertions))]
     #[gpui::test]
+    fn library_search_requires_visible_input_and_reuses_rows_on_caret_moves(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.set_project(dir.path().join("library.vcloth"), true).unwrap();
+            s
+        });
+        view.simulate_keystrokes("ctrl-f tab");
+        editor.update(view, |s, _| {
+            assert!(s.query.is_none() && s.start_focus.is_some());
+            s.start_focus = None;
+            s.p.items.push(pack::Item {
+                model: "coat.ydd".into(),
+                slot: "jbib".into(),
+                gender: "female".into(),
+                ..Default::default()
+            });
+            s.library_collapsed = true;
+            s.expanded = true;
+        });
+        view.simulate_keystrokes("ctrl-f c o");
+        let rows = editor.update(view, |s, _| {
+            assert!(!s.library_collapsed && !s.expanded);
+            assert_eq!(s.query.as_ref().unwrap().text, "co");
+            s.filtered_rows().unwrap()
+        });
+        view.simulate_keystrokes("left shift-right");
+        editor.update(view, |s, _| {
+            assert!(std::sync::Arc::ptr_eq(&rows, &s.filtered_rows().unwrap()));
+            assert_eq!(s.search_input.selection(), Some((1, 2)));
+            s.run(Action::ToggleSlotPicker).unwrap();
+            assert!(s.slot_picker_open);
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| {
+            assert!(!s.slot_picker_open);
+            assert_eq!(s.query.as_ref().unwrap().text, "co");
+            s.run(Action::ToggleIssuesOnly).unwrap();
+            s.tools.selected.insert(0);
+            s.change_browser(super::wardrobe::Change::Layout(super::wardrobe::Mode::Compare));
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| {
+            assert!(s.wardrobe.mode == super::wardrobe::Mode::List);
+            assert!(s.issues_only);
+            assert_eq!(s.query.as_ref().unwrap().text, "co");
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| {
+            assert!(s.query.is_none() && !s.issues_only);
+            assert!(s.tools.selected.contains(&0));
+        });
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn accessible_search_updates_rows_and_keyboard_caret(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.set_project(dir.path().join("search.vcloth"), true).unwrap();
+            for model in ["coat.ydd", "café.ydd"] {
+                s.p.items.push(pack::Item {
+                    model: model.into(),
+                    slot: "jbib".into(),
+                    gender: "female".into(),
+                    ..Default::default()
+                });
+            }
+            s
+        });
+        view.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+        view.run_until_parked();
+        let search = |window: &mut gpui::Window, _: &mut gpui::App| {
+            window.accessible_controls().into_iter()
+                .find(|control| control.name.as_str() == "Search garments").unwrap()
+        };
+        let field = view.update(search);
+        assert!(field.writable);
+        view.simulate_event(gpui::AccessibleRequest {
+            selection: None,
+            id: field.id,
+            focus: false,
+            value: Some("ca\r\nfé".into()),
+        });
+        let field = view.update(search);
+        assert!(field.focused);
+        assert_eq!(field.value.unwrap().as_str(), "café");
+        editor.update(view, |s, _| {
+            assert_eq!(s.filtered_rows().unwrap().as_slice(), [1]);
+            assert_eq!(s.search_input.cursor, "café".len());
+            assert!(!s.library_item_focused(0));
+        });
+        view.simulate_keystrokes("backspace");
+        assert_eq!(view.update(search).value.unwrap().as_str(), "caf");
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, cx| s.act(Action::StartSubfolder("jbib"), cx));
+        view.run_until_parked();
+        let draft = view.update(|window, _| {
+            window.accessible_controls().into_iter()
+                .find(|control| control.focused && control.writable).unwrap()
+        });
+        assert_eq!(draft.name.as_str(), "New subfolder in Tops");
+        let blocked = view.update(search);
+        assert!(blocked.disabled);
+        view.simulate_event(gpui::AccessibleRequest {
+            id: blocked.id, focus: true, selection: None, value: None,
+        });
+        view.simulate_event(gpui::AccessibleRequest {
+            id: blocked.id, focus: false, selection: None, value: Some("wrong field".into()),
+        });
+        editor.update(view, |s, _| {
+            assert!(s.subfolder_draft.as_ref().unwrap().1.text.is_empty());
+            assert!(!s.query.as_ref().is_some_and(|q| q.editing));
+        });
+        view.simulate_event(gpui::AccessibleRequest {
+            selection: None,
+            id: draft.id,
+            focus: false,
+            value: Some("é".repeat(50).into()),
+        });
+        editor.update(view, |s, _| {
+            assert_eq!(s.subfolder_draft.as_ref().unwrap().1.text, "é".repeat(48));
+            assert!(s.p.items[0].source_group.is_empty());
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| assert!(s.subfolder_draft.is_none()));
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn library_filter_controls_fit_resized_sidebars(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        let dir = tempfile::tempdir().unwrap();
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.set_project(dir.path().join("filters.vcloth"), true).unwrap();
+            s.p.items.push(pack::Item {
+                model: "watch.ydd".into(),
+                slot: "p_lwrist".into(),
+                gender: "male".into(),
+                ..Default::default()
+            });
+            s
+        });
+        view.simulate_resize(size(px(1280.), px(720.)));
+        for width in [220., 278., 560.] {
+            editor.update(view, |s, cx| {
+                s.library_width = width;
+                s.slot_picker_open = false;
+                cx.notify();
+            });
+            view.run_until_parked();
+            for id in ["flt-male", "flt-female", "flt-clothing", "flt-props", "flt-cat-toggle", "flt-issues"] {
+                let b = view.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+                assert!(b.left() >= px(0.) && b.right() <= px(width) && b.size.width > px(0.),
+                    "{id} at {width}: {b:?}");
+            }
+            let button = view.debug_bounds("flt-cat-toggle").unwrap();
+            view.simulate_click(button.center(), gpui::Modifiers::default());
+            view.run_until_parked();
+            let menu = view.debug_bounds("slot-dropdown").unwrap();
+            assert!(menu.top() >= button.bottom() && menu.bottom() <= px(720.)
+                && menu.size.height > px(30.) && menu.size.height <= px(203.), "{menu:?}");
+            view.simulate_keystrokes("end");
+            view.run_until_parked();
+            let focus = view.debug_bounds("slot-focus").unwrap();
+            assert!(focus.top() >= menu.top() && focus.bottom() <= menu.bottom(), "{focus:?} in {menu:?}");
+            view.simulate_keystrokes("escape");
+            editor.update(view, |s, _| {
+                assert!(!s.slot_picker_open);
+                assert!(s.query.is_none());
+            });
+        }
+        view.simulate_keystrokes("alt-down f1");
+        editor.update(view, |s, _| assert!(s.palette.is_some() && !s.slot_picker_open));
+        view.simulate_keystrokes("escape alt-down alt-f");
+        editor.update(view, |s, _| assert!(s.file_menu.is_some() && !s.slot_picker_open));
+        view.simulate_keystrokes("escape alt-down end space");
+        editor.update(view, |s, _| {
+            assert!(!s.slot_picker_open);
+            assert_eq!(s.query.as_ref().unwrap().slot, Some("p_ph_r_hand"));
+        });
+        view.simulate_keystrokes("alt-down");
+        editor.update(view, |s, _| assert_eq!(s.slot_cursor, pack::SLOTS.len()));
+        view.simulate_keystrokes("home pagedown pageup down down up enter");
+        editor.update(view, |s, _| {
+            assert!(!s.slot_picker_open);
+            assert_eq!(s.query.as_ref().unwrap().slot, Some("jbib"));
+        });
+        editor.update(view, |s, cx| {
+            s.inspector_width = 580.;
+            s.slot_picker_open = false;
+            cx.notify();
+        });
+        for (width, height) in [(940., 472.), (1000., 640.), (1920., 640.)] {
+            view.simulate_resize(size(px(width), px(height)));
+            view.run_until_parked();
+            let left = view.debug_bounds("resize-left").unwrap();
+            let right = view.debug_bounds("resize-right").unwrap();
+            assert!(right.left() - left.right() >= px(340.));
+            assert!(left.left() >= px(220.) && right.right() <= px(width - 260.));
+            if width == 1920. {
+                assert_eq!(left.left(), px(560.));
+                assert_eq!(right.right(), px(width - 580.));
+            }
+        }
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn category_filter_closes_picker_and_replaces_conflicting_kind(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Studio::blank(cx.focus_handle());
+            s.set_project(dir.path().join("categories.vcloth"), true).unwrap();
+            for slot in pack::SLOTS {
+                s.p.items.push(pack::Item {
+                    slot: slot.into(),
+                    gender: "female".into(),
+                    ..Default::default()
+                });
+            }
+            s.run(Action::FilterGender(true)).unwrap();
+            s.run(Action::FilterKind(false)).unwrap();
+            assert_eq!(s.filtered_rows().unwrap().len(), 12);
+            s.run(Action::ToggleSlotPicker).unwrap();
+            assert!(s.slot_picker_open);
+            s.run(Action::FilterSlot(Some("p_ears"))).unwrap();
+            assert!(!s.slot_picker_open);
+            assert_eq!(s.filtered_rows().unwrap().as_slice(), [14]);
+            s.run(Action::FilterKind(false)).unwrap();
+            assert_eq!(s.filtered_rows().unwrap().len(), 12);
+            let query = s.query.as_ref().unwrap();
+            assert_eq!(query.female, Some(true));
+            assert_eq!(query.slot, None);
+        });
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
     fn issue_shortcuts_work_during_library_search(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (editor, view) = cx.add_window_view(|window, cx| {
@@ -14891,6 +16007,166 @@ mod desktop_test {
             assert_eq!(s.query.as_ref().unwrap().text, "co");
             assert_eq!(s.tools.issue_cursor, Some(0));
         });
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn keyboard_panel_widths_respect_visible_space_and_hidden_panels(cx: &mut gpui::TestAppContext) {
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.path = Some("resize.vcloth".into());
+            assert!(s.commands("resize sidebar").is_empty());
+            s.p.items.push(pack::Item {
+                model: "coat.ydd".into(), slot: "jbib".into(), gender: "female".into(),
+                ..Default::default()
+            });
+            s
+        });
+        view.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(720.)));
+        view.simulate_keystrokes("ctrl-k w i d e n space l i b enter");
+        editor.update(view, |s, _| {
+            assert_eq!((s.library_width, s.inspector_width), (302., 356.));
+            assert!(s.message.contains("302"));
+            assert_eq!(s.commands("resize sidebar").len(), 4);
+            assert!(s.window_commands("widen", 900.).is_empty());
+            assert!(s.undo.is_empty());
+        });
+        view.simulate_resize(gpui::size(gpui::px(900.), gpui::px(640.)));
+        view.simulate_keystrokes("ctrl-k n a r r o w space i n s enter");
+        editor.update(view, |s, _| {
+            assert_eq!(s.library_width + s.inspector_width, 900. - 352. - 24.);
+            s.library_collapsed = true;
+            assert!(s.commands("resize library").is_empty());
+            s.inspector_width = 260.;
+            assert!(s.commands("narrow inspector").is_empty());
+            assert_eq!(s.commands("widen inspector").len(), 1);
+            s.expanded = true;
+            assert!(s.commands("resize sidebar").is_empty());
+        });
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn keyboard_routes_file_menu_and_dialogs_before_folder_input(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s
+        });
+        view.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(640.)));
+        view.simulate_keystrokes("alt-f end enter");
+        view.run_until_parked();
+        let bounds = view.debug_bounds("Durty folder…").unwrap();
+        assert!(bounds.bottom() <= gpui::px(640.));
+        let import = view.debug_bounds("third-party").unwrap();
+        let first = view.debug_bounds("Clothing ZIPs, RPFs or project ZIP…").unwrap();
+        assert!(first.left() >= import.right() && first.top() <= import.bottom());
+        view.simulate_keystrokes("shift-tab");
+        editor.update(view, |s, _| {
+            assert_eq!(s.file_menu, Some(true));
+            assert_eq!(s.file_cursor, s.file_rows(true).len() - 1);
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| {
+            assert_eq!(s.file_menu, Some(false));
+            assert!(s.file_rows(false)[s.file_cursor].1.is_none());
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, cx| {
+            assert!(s.file_menu.is_none());
+            s.set_project(dir.path().join("keys.vcloth"), true).unwrap();
+            s.p.items.push(pack::Item {
+                model: "coat.ydd".into(), slot: "jbib".into(), gender: "female".into(),
+                ..Default::default()
+            });
+            s.inspector_collapsed = true;
+            cx.notify();
+        });
+        view.simulate_keystrokes("ctrl-4 f6 ctrl-k");
+        editor.update(view, |s, _| {
+            assert!(!s.inspector_collapsed);
+            assert_eq!(s.tools.page, 3);
+            assert!(s.keyboard_region.is_none() && s.palette.is_some());
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, cx| s.act(Action::StartSubfolder("jbib"), cx));
+        view.simulate_keystrokes("s e t alt-f right escape escape ctrl-enter");
+        editor.update(view, |s, cx| {
+            assert_eq!(s.subfolder_draft.as_ref().unwrap().1.text, "set");
+            s.act(Action::OpenBuildWizard, cx);
+        });
+        view.simulate_keystrokes("enter escape");
+        editor.update(view, |s, cx| {
+            assert!(!s.build_wizard && s.p.items[0].source_group.is_empty());
+            s.act(Action::Commands, cx);
+        });
+        view.simulate_keystrokes("escape enter");
+        editor.update(view, |s, _| assert_eq!(s.p.items[0].source_group, "set"));
+        view.simulate_keystrokes("ctrl-z");
+        editor.update(view, |s, _| assert!(s.p.items[0].source_group.is_empty()));
+        view.simulate_keystrokes("ctrl-shift-z");
+        editor.update(view, |s, _| assert_eq!(s.p.items[0].source_group, "set"));
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn inline_fields_ignore_shortcuts_and_validate_pastes(cx: &mut gpui::TestAppContext) {
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.tools.order_draft = Some("1".into());
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("23x".into()));
+            s
+        });
+        view.simulate_keystrokes("ctrl-v ctrl-enter");
+        editor.update(view, |s, cx| {
+            assert_eq!(s.tools.order_draft.as_deref(), Some("1"));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("23\r\n".into()));
+        });
+        view.simulate_keystrokes("ctrl-v");
+        editor.update(view, |s, cx| {
+            assert_eq!(s.tools.order_draft.as_deref(), Some("123"));
+            s.tools.order_draft = None;
+            s.tools.tag = Some(ui::TextInput::new("Summer "));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("Café".into()));
+        });
+        view.simulate_keystrokes("ctrl-s ctrl-c ctrl-v");
+        editor.update(view, |s, _| assert_eq!(s.tools.tag.as_ref().unwrap().text, "Summer Café"));
+        view.simulate_keystrokes("ctrl-shift-left ctrl-x home ctrl-v space end backspace");
+        editor.update(view, |s, _| assert_eq!(s.tools.tag.as_ref().unwrap().text, "Café Summer"));
+        view.simulate_keystrokes("home shift-right ctrl-c end ctrl-v");
+        editor.update(view, |s, _| assert_eq!(s.tools.tag.as_ref().unwrap().text, "Café SummerC"));
+        view.simulate_keystrokes("left delete");
+        editor.update(view, |s, _| assert_eq!(s.tools.tag.as_ref().unwrap().text, "Café Summer"));
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| assert!(s.tools.tag.is_none()));
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn inline_layer_rename_preserves_selection_on_invalid_paste(cx: &mut gpui::TestAppContext) {
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.tools.rename = Some(ui::TextInput::new("a".repeat(78) + "é"));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("abc".into()));
+            s
+        });
+        view.simulate_keystrokes("shift-left ctrl-v");
+        editor.update(view, |s, cx| {
+            let input = s.tools.rename.as_ref().unwrap();
+            assert!(input.text.ends_with('é'));
+            assert_eq!(input.selection(), Some((78, 80)));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("bc".into()));
+        });
+        view.simulate_keystrokes("ctrl-v");
+        editor.update(view, |s, _| assert_eq!(s.tools.rename.as_ref().unwrap().text, "a".repeat(78) + "bc"));
+        view.simulate_keystrokes("ctrl-a n e w");
+        editor.update(view, |s, _| assert_eq!(s.tools.rename.as_ref().unwrap().text, "new"));
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| assert!(s.tools.rename.is_none()));
     }
 
     #[cfg(all(feature = "ui-tests", debug_assertions))]
@@ -15024,6 +16300,84 @@ mod desktop_test {
                 assert!(!s.tools_menu_open);
             });
         }
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn undo_redo_status_and_empty_stacks_preserve_preview(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Studio::blank(cx.focus_handle());
+            s.set_project(dir.path().join("one.vcloth"), true).unwrap();
+            s.run(Action::ToggleDraftAutosave).unwrap();
+            s.run(Action::Undo).unwrap();
+            assert!(!s.p.disable_draft_autosave && s.message.contains("Ctrl+Y"));
+            s.run(Action::Redo).unwrap();
+            assert!(s.p.disable_draft_autosave && s.message.contains("autosave is off"));
+            s.undo.clear();
+            s.p.items.push(pack::Item {
+                textures: vec!["a.ytd".into(), "b.ytd".into()],
+                ..Default::default()
+            });
+            s.texture = 1;
+            for action in [Action::Undo, Action::Redo] {
+                s.run(action).unwrap();
+                assert_eq!(s.texture, 1);
+                assert!(s.message.starts_with("Nothing to"));
+            }
+        });
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn unsaved_makeup_is_independent_of_project_save_and_follows_its_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Studio::blank(cx.focus_handle());
+            s.set_project(dir.path().join("first.vcloth"), true).unwrap();
+            s.tools.makeup_layers.push(crate::extras::MakeupLayer::new(
+                "Brows".into(), image::RgbaImage::new(4, 4)
+            ));
+            s.tools.makeup_dirty = true;
+            s.run(Action::Save).unwrap();
+            assert!(!s.dirty && s.needs_close_prompt(false));
+            s.reload_project(None).unwrap();
+            assert!(s.needs_close_prompt(false));
+            s.set_project(dir.path().join("second.vcloth"), true).unwrap();
+            assert!(!s.needs_close_prompt(false));
+            assert!(s.needs_close_prompt(true));
+            s.switch_tab(0);
+            assert_eq!(s.tools.makeup_layers[0].name, "Brows");
+            assert!(s.needs_close_prompt(false));
+        });
+    }
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn missing_project_reuses_unsaved_tab_or_reports_how_to_reopen(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Studio::blank(cx.focus_handle());
+            let first = dir.path().join("one.vcloth");
+            s.set_project(first.clone(), true).unwrap();
+            s.edit();
+            s.p.details.author = "Unsaved".into();
+            std::fs::remove_file(&first).unwrap();
+            s.set_project(dir.path().join("two.vcloth"), true).unwrap();
+            assert!(s.set_project(first.clone(), true).is_err());
+            s.set_project(first.clone(), false).unwrap();
+            assert_eq!(s.active, 0);
+            assert_eq!(s.tabs.len(), 1);
+            assert!(s.dirty);
+            assert_eq!(s.p.details.author, "Unsaved");
+            assert!(!first.exists());
+
+            let missing = dir.path().join("moved.vcloth");
+            let error = s.set_project(missing, false).unwrap_err().to_string();
+            assert!(error.contains("use Open") && error.contains("moved.vcloth"));
+            assert!(s.dirty);
+            assert_eq!(s.tabs.len(), 1);
+        });
     }
 
     #[cfg(all(feature = "ui-tests", debug_assertions))]
@@ -15339,6 +16693,9 @@ mod desktop_test {
                 assert!(s.tools.reviewing_duplicates());
                 assert_eq!(s.filtered_rows().unwrap().as_slice(), [1, 3]);
             }
+            s.tool(Tool::MarkMatches).unwrap();
+            assert!(s.tools.reviewing_duplicates());
+            assert_eq!(s.tools.selected.iter().copied().collect::<Vec<_>>(), [1, 3]);
             s.run(super::Action::ClearSearch).unwrap();
             assert!(s.filtered_rows().is_none() && s.tools.selected.is_empty());
             assert!(!s.tools.reviewing_duplicates());
@@ -15705,7 +17062,9 @@ mod desktop_test {
             assert_eq!(s.p.catalog_groups, ["Unused", "New"]);
             s.tool(Tool::GroupCatalog).unwrap();
             s.tool(Tool::RenameTag(1)).unwrap();
-            s.tools.tag = Some("Weekend".into());
+            let name = s.tools.tag.as_mut().unwrap();
+            assert_eq!(name.selection(), Some((0, name.text.len())));
+            name.insert_str("Weekend");
             s.tool(Tool::SubmitTag).unwrap();
             s.tool(Tool::UseName(1)).unwrap();
             s.tool(Tool::SubmitTag).unwrap();
@@ -16090,7 +17449,9 @@ mod desktop_test {
             let file = temp.path().join("choices.vcloth");
             s.set_project(file.clone(), true).unwrap();
             assert!(s.p.tattoo_outputs.all());
-            drop(s.tattoo_panel(cx));
+            let form = ScrollHandle::default();
+            let designs = UniformListScrollHandle::default();
+            drop(s.tattoo_panel(&form, &designs, cx));
             let esx = crate::tattoo::Output::Esx;
             s.run(Action::Tool(Tool::DesignOutput(Some(esx)))).unwrap();
             assert!(s.p.tattoo_outputs.all());
@@ -16103,7 +17464,7 @@ mod desktop_test {
                     .0
                     .contains(&esx)
             );
-            drop(s.tattoo_panel(cx));
+            drop(s.tattoo_panel(&form, &designs, cx));
             s.run(Action::Tool(Tool::DesignOutput(None))).unwrap();
             assert!(s.tools.tattoo.companion_formats.is_none());
             for (output, _) in crate::tattoo::OUTPUTS {
@@ -16298,7 +17659,7 @@ mod desktop_test {
                                 assert!(filtered.tool(Tool::OptimizeOne(99)).is_err());
                                 assert_eq!(filtered.tools.selected.iter().copied().collect::<Vec<_>>(),[0]);
                                 filtered.tool(Tool::SetGroupOne(2)).unwrap();
-                                filtered.tools.tag=Some("Single".into());
+                                filtered.tools.tag=Some(ui::TextInput::new("Single"));
                                 filtered.index=1;
                                 filtered.tool(Tool::SubmitTag).unwrap();
                                 assert_eq!(filtered.p.items[2].source_group,"Single");
@@ -16308,12 +17669,12 @@ mod desktop_test {
                                 filtered.tool(Tool::SetGroupOne(2)).unwrap();
                                 filtered.tools.cancel_tag();
                                 filtered.tool(Tool::SetGroup).unwrap();
-                                filtered.tools.tag=Some("Marked".into());
+                                filtered.tools.tag=Some(ui::TextInput::new("Marked"));
                                 filtered.tool(Tool::SubmitTag).unwrap();
                                 assert_eq!(filtered.p.items[0].source_group,"Marked");
                                 assert_eq!(filtered.p.items[2].source_group,"Single");
                                 filtered.tool(Tool::SetGroupOne(2)).unwrap();
-                                filtered.tools.tag=Some("Stale".into());
+                                filtered.tools.tag=Some(ui::TextInput::new("Stale"));
                                 filtered.draft_revision+=1;
                                 assert!(filtered.tool(Tool::SubmitTag).is_err());
                                 assert_eq!(filtered.p.items[2].source_group,"Single");
@@ -17026,7 +18387,7 @@ mod desktop_test {
                         ] {
                             s.run(a).unwrap();
                         }
-                        s.tools.tag = Some("fit".into());
+                        s.tools.tag = Some(ui::TextInput::new("fit"));
                         s.run(Action::Tool(Tool::SubmitTag)).unwrap();
                         assert!(s.frame.is_some(), "{}", s.diagnostic);
                         s.run(Action::Save).unwrap();
@@ -17046,7 +18407,7 @@ mod desktop_test {
                         s.run(Action::Tool(Tool::FindTag(0))).unwrap();
                         assert!(s.p.items.iter().all(|i|s.matches_query(i)));
                         s.run(Action::Tool(Tool::RenameTag(0))).unwrap();
-                        s.tools.tag=Some("Weekend".into());
+                        s.tools.tag=Some(ui::TextInput::new("Weekend"));
                         s.run(Action::Tool(Tool::SubmitTag)).unwrap();
                         assert!(s.p.items.iter().all(|i|i.tags==["Weekend"]));
                         s.run(Action::Undo).unwrap();
@@ -17056,7 +18417,7 @@ mod desktop_test {
                         s.run(Action::Tool(Tool::MarkMatches)).unwrap();
                         assert_eq!(s.tools.selected.len(),2);
                         s.run(Action::Tool(Tool::RemoveTag)).unwrap();
-                        s.tools.tag=Some("fit".into());
+                        s.tools.tag=Some(ui::TextInput::new("fit"));
                         s.run(Action::Tool(Tool::SubmitTag)).unwrap();
                         assert!(s.p.items.iter().all(|i|i.tags.is_empty()));
                         s.run(Action::Undo).unwrap();
@@ -17172,8 +18533,10 @@ mod desktop_test {
                             .as_mut()
                             .unwrap()
                             .paint([0.3, 0.4], 8, [255, 0, 0, 255]);
-                        s.tools.rename = Some("Test brush".into());
-                        s.rename_layer();
+                        s.run(Action::Tool(Tool::Layer(LayerAction::Rename))).unwrap();
+                        s.tools.rename.as_mut().unwrap().insert_str("Test brush");
+                        assert!(s.run(Action::Tool(Tool::Layer(LayerAction::Remove))).is_err());
+                        s.run(Action::Tool(Tool::Layer(LayerAction::Rename))).unwrap();
                         for a in [
                             LayerAction::Opacity(-25),
                             LayerAction::Toggle,

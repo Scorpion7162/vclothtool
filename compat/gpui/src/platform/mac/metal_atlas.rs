@@ -59,7 +59,9 @@ impl PlatformAtlas for MetalAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
-        let Some(id) = lock.tiles_by_key.get(key).map(|v| v.texture_id) else {
+        // A page can outlive a tile. Retire each key exactly once so a
+        // duplicate removal cannot decrement another tile's reference.
+        let Some(id) = lock.tiles_by_key.remove(key).map(|v| v.texture_id) else {
             return;
         };
 
@@ -69,11 +71,7 @@ impl PlatformAtlas for MetalAtlas {
             AtlasTextureKind::Subpixel => unreachable!(),
         };
 
-        let Some(texture_slot) = textures
-            .textures
-            .iter_mut()
-            .find(|texture| texture.as_ref().is_some_and(|v| v.id == id))
-        else {
+        let Some(texture_slot) = textures.textures.get_mut(id.index as usize) else {
             return;
         };
 
@@ -82,7 +80,6 @@ impl PlatformAtlas for MetalAtlas {
 
             if texture.is_unreferenced() {
                 textures.free_list.push(id.index as usize);
-                lock.tiles_by_key.remove(key);
             } else {
                 *texture_slot = Some(texture);
             }

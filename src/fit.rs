@@ -423,6 +423,18 @@ mod tests {
     }
 
     #[test]
+    fn in_place_percentiles_match_sorted_samples_across_repeated_queries() {
+        let mut samples: Vec<f64> = (0..257).map(|i| ((i * 43) % 101) as f64).collect();
+        let mut ordered = samples.clone();
+        ordered.sort_by(f64::total_cmp);
+        for q in [0.95_f64, 0.05, 0.99, 0.01, 0.5, 1.0, 0.0] {
+            let index = ((samples.len() - 1) as f64 * q).round() as usize;
+            assert_eq!(super::solve::quantile(&mut samples, q), ordered[index]);
+        }
+        assert_eq!(super::solve::quantile(&mut [], 0.95), 0.0);
+    }
+
+    #[test]
     fn bvh_matches_brute_force_and_barycentrics_sum_to_one() {
         // Randomized small mesh including skinny triangles (§10).
         let mut positions = Vec::new();
@@ -1178,6 +1190,8 @@ mod tests {
         assert_eq!(report.failed, 1);
         assert_eq!(published.len(), 50);
         assert_eq!(report.items[50].status, BatchStatus::Failed);
+        let error = report.require_complete(published.len()).unwrap_err().to_string();
+        assert!(error.contains("Item 51 · corrupt.ydd · Truncated YDD header"), "{error}");
         assert!(report.items[50].staged_files.is_empty());
         assert!(!out_dir.join("item-50").exists());
     }

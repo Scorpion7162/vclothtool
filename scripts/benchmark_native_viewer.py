@@ -2,6 +2,8 @@
 
 Run after cargo test --no-run. Pass TEST_BINARY PREVIOUS_WORKER CURRENT_WORKER.
 The client uses the same synthetic mesh and timer for all three paths.
+For equal-path comparisons use --direct-pairs OLD_TEST OLD_WORKER NEW_TEST NEW_WORKER.
+Pass the same test twice to isolate worker changes.
 """
 import os
 from pathlib import Path
@@ -36,6 +38,23 @@ def measure(test, worker, fixture, direct):
     return {size: (ms(median), ms(p95)) for size, median, p95 in rows}
 
 
+def direct_pairs(old_test, old_worker, new_test, new_worker):
+    # Alternate order to reduce bias from startup, driver caches and clock changes.
+    modes = [("before", old_test, old_worker), ("after", new_test, new_worker)]
+    runs = {}
+    with tempfile.TemporaryDirectory() as folder:
+        fixture = Path(folder) / "grid.vcl"
+        fixture.write_bytes(bench(None, b"VCL6"))
+        for mode, test, worker in (modes + modes[::-1]) * 5:
+            for size, pair in measure(test, worker, fixture, True).items():
+                runs.setdefault((size, mode), []).append(pair)
+    print("size,mode,median_ms,p95_ms")
+    for (size, mode), samples in sorted(runs.items()):
+        medians, tails = zip(*samples)
+        print(size, mode, f"{statistics.median(medians):.5f}",
+              f"{statistics.median(tails):.5f}", sep=",")
+
+
 def main(test, previous, current):
     modes = [("previous", previous, False), ("direct", current, True),
              ("fallback", current, False)]
@@ -56,4 +75,7 @@ def main(test, previous, current):
 
 
 if __name__ == "__main__":
-    main(*map(Path, sys.argv[1:]))
+    if sys.argv[1:2] == ["--direct-pairs"]:
+        direct_pairs(*map(Path, sys.argv[2:]))
+    else:
+        main(*map(Path, sys.argv[1:]))

@@ -139,17 +139,17 @@ pub(super) fn apply(
     warnings: &mut Vec<String>,
 ) -> Result<usize> {
     let lookup = super::Drawables::new(items);
-    indexed(doc, items, &lookup, root, warnings)
+    indexed(doc, items, &lookup, root, &Default::default(), warnings)
 }
 pub(super) fn indexed(
     doc: &Document<'_>,
     items: &mut [Item],
     lookup: &super::Drawables,
     root: &Path,
+    assets: &std::cell::OnceCell<Result<Assets>>,
     warnings: &mut Vec<String>,
 ) -> Result<usize> {
     let mut staged = BTreeMap::new();
-    let mut assets = None;
     for node in doc.descendants().filter(|n| n.has_tag_name("fpsPropModel")) {
         let model = node.text().unwrap_or_default().trim();
         if model.is_empty() {
@@ -183,12 +183,11 @@ pub(super) fn indexed(
                 Ok(pos.attribute(key).context("Missing mask offset")?.parse()?)
             };
             let offset = [axis("x")?, axis("y")?, axis("z")?];
-            if assets.is_none() {
-                assets = Some(Assets::read(root)?);
-            }
+            // A failed stream scan also applies to every mask in this resource.
             let custom = assets
+                .get_or_init(|| Assets::read(root))
                 .as_ref()
-                .context("Missing stream index")?
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?
                 .custom(model)?;
             ensure!(
                 items[target].first_person_mask.is_none() && !staged.contains_key(&target),

@@ -14,6 +14,20 @@ pub(super) struct Comparison {
     error: Option<String>,
 }
 
+impl Comparison {
+    fn adjust_split(&mut self, key: &str) -> bool {
+        self.split = match key {
+            "home" => 0.,
+            "end" => 1.,
+            "up" => (self.split + 0.1).min(1.),
+            "down" => (self.split - 0.1).max(0.),
+            _ => return false,
+        };
+        self.difference = false;
+        true
+    }
+}
+
 fn decode(path: &Path, index: usize, digest: [u8; 32]) -> anyhow::Result<RgbaImage> {
     let name = path
         .to_str()
@@ -75,6 +89,39 @@ impl Review {
         self.comparison.as_ref()?.frames.as_ref()
     }
 
+    pub(super) fn comparison_accessibility(&self) -> Option<String> {
+        let c = self.comparison.as_ref()?;
+        let (file, map) = self.maps[self.index(c.position)];
+        let source = &self.report.files[file];
+        let map = &source.maps[map];
+        let split;
+        let state = if let Some(error) = &c.error {
+            error.as_str()
+        } else if c.frames.is_none() {
+            "Loading"
+        } else if c.difference {
+            "Difference"
+        } else {
+            split = format!(
+                "Original {:.0} percent. Up and Down move the divider",
+                c.split * 100.
+            );
+            &split
+        };
+        let decision = if self.choices.kept.contains(&file) {
+            "Keep original"
+        } else {
+            "Optimise"
+        };
+        Some(format!(
+            "Compare {}. {}. Original {}. Optimised {}. {state}. {decision}. K toggles this file. D toggles difference. Escape returns.",
+            asset_leaf(&source.source),
+            map.name,
+            dims(map.before),
+            dims(map.after)
+        ))
+    }
+
     pub(crate) fn comparing_maps(&self) -> bool {
         self.comparison.is_some()
     }
@@ -97,6 +144,9 @@ impl Review {
         self.searching = false;
         self.jump = None;
         self.page = position / ROWS;
+        if self.keyboard_row.is_some() {
+            self.keyboard_row = Some(position % ROWS);
+        }
         self.comparison = Some(Comparison {
             request: request.clone(),
             position,
@@ -140,14 +190,6 @@ impl Review {
         cx.notify();
     }
 
-    pub(crate) fn preview_first_map(&mut self, cx: &mut Context<Studio>) -> bool {
-        if self.tab != 0 || self.searching || self.jump.is_some() || self.count() == 0 {
-            return false;
-        }
-        self.compare(self.page * ROWS, cx);
-        true
-    }
-
     pub(crate) fn comparison_key(&mut self, key: &str, cx: &mut Context<Studio>) {
         let Some(c) = &mut self.comparison else {
             return;
@@ -164,14 +206,7 @@ impl Review {
                 }
             }
             "d" => c.difference = !c.difference,
-            "home" => {
-                c.split = 0.;
-                c.difference = false;
-            }
-            "end" => {
-                c.split = 1.;
-                c.difference = false;
-            }
+            _ if c.adjust_split(key) => {}
             _ => return,
         }
         cx.notify();
@@ -280,6 +315,9 @@ impl Review {
         } else {
             preview
         };
+        let viewer = viewer
+            .accessible_name(self.comparison_accessibility().unwrap_or_default())
+            .accessible_focused(true);
         let header = div()
             .flex()
             .items_center()
@@ -338,18 +376,15 @@ impl Review {
                 !self.pending(),
             ))
             .child(div().flex_1())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(ui::TEXT_DIM))
-                    .child(if c.difference && map.before != map.after {
-                        "Scaled RGBA ×4"
-                    } else if c.difference {
-                        "Native RGBA"
-                    } else {
-                        "Drag to compare"
-                    }),
-            )
+            .child(div().text_xs().text_color(rgb(ui::TEXT_DIM)).child(
+                if c.difference && map.before != map.after {
+                    "Scaled RGBA ×4"
+                } else if c.difference {
+                    "Native RGBA"
+                } else {
+                    "Drag or ↑ ↓ to compare"
+                },
+            ))
             .child(button(
                 "d",
                 if c.difference {
@@ -362,6 +397,7 @@ impl Review {
         div()
             .absolute()
             .inset_0()
+            .accessible_scope()
             .occlude()
             .bg(rgba(0x00000099))
             .flex()
@@ -399,6 +435,32 @@ impl Review {
 mod tests {
     use super::{comparison_maps, heat};
     use image::RgbaImage;
+
+    #[test]
+    fn keyboard_divider_moves_both_ways_and_respects_edges() {
+        let mut comparison = super::Comparison {
+            request: super::Arc::new(()),
+            position: 0,
+            split: 0.5,
+            difference: true,
+            frames: None,
+            error: None,
+        };
+        assert!(!comparison.adjust_split("left"));
+        assert!(comparison.difference);
+        assert!(comparison.adjust_split("up"));
+        assert!(!comparison.difference);
+        assert!(comparison.split > 0.5);
+        comparison.adjust_split("end");
+        comparison.adjust_split("up");
+        assert_eq!(comparison.split, 1.);
+        comparison.adjust_split("down");
+        assert!(comparison.split < 1.);
+        comparison.adjust_split("home");
+        comparison.adjust_split("down");
+        assert_eq!(comparison.split, 0.);
+    }
+
     #[test]
     fn native_difference_preserves_a_single_alpha_change_beyond_preview_resolution() {
         let a = RgbaImage::new(4096, 4);

@@ -262,11 +262,14 @@ impl BatchReport {
                 && published > 0
                 && published == self.passed + self.review
                 && published + self.skipped == self.items.len(),
-            "Batch fit stopped: {published} fitted, {} awaiting review, {} failed, {} skipped, {} cancelled",
+            "Batch fit stopped: {published} fitted, {} awaiting review, {} failed, {} skipped, {} cancelled.{}",
             (self.passed + self.review).saturating_sub(published),
             self.failed,
             self.skipped,
             self.cancelled,
+            self.items.iter().find(|row| row.status == BatchStatus::Failed)
+                .and_then(|row| row.error.as_ref().map(|err| format!(" Item {} · {err}", row.item_index + 1)))
+                .unwrap_or_default(),
         );
         Ok(())
     }
@@ -291,6 +294,7 @@ pub(super) fn review_staged_files(
     }
     ensure!(staged.len() == reports.len(), "Incomplete staged fit");
     for (part, ((file, _), report)) in staged.iter().zip(reports).enumerate() {
+        crate::progress::checkpoint()?;
         if report.verdict == Verdict::Review && !review(part, file.as_ref(), report) {
             return Ok(false);
         }
@@ -322,7 +326,14 @@ pub(crate) fn run_batch(
     let mut published_paths = Vec::new();
     let (mut passed, mut review, mut failed, mut skipped, mut cancelled) = (0, 0, 0, 0, 0);
 
-    for &(item_idx, item) in items {
+    for (position, &(item_idx, item)) in items.iter().enumerate() {
+        crate::progress::checkpoint()?;
+        crate::progress::report(format_args!(
+            "Fitting garment {} of {} · {}",
+            position + 1,
+            items.len(),
+            crate::filename(&item.model)
+        ));
         let label = format!("{}_{}_{}", item.gender, item.slot, item.index);
         if cancel.load(Ordering::Acquire) {
             cancelled += 1;
@@ -362,6 +373,7 @@ pub(crate) fn run_batch(
         let mut item_err: Option<String> = None;
 
         for (fi, file_str) in files.iter().enumerate() {
+            crate::progress::checkpoint()?;
             if cancel.load(Ordering::Acquire) {
                 break;
             }
@@ -400,13 +412,14 @@ pub(crate) fn run_batch(
                     staged_full.push(out_name);
                 }
                 Err(e) => {
-                    item_err = Some(e.to_string());
+                    item_err = Some(format!("{orig_name} · {e}"));
                     break;
                 }
             }
         }
 
         // Review only fully staged items, and only the final, reopened reports.
+        crate::progress::checkpoint()?;
         let needs_review = item_reports.iter().any(|r| r.verdict == Verdict::Review);
         let approved = item_err.is_none()
             && !cancel.load(Ordering::Acquire)
@@ -417,6 +430,7 @@ pub(crate) fn run_batch(
                     !cancel.load(Ordering::Acquire) && review_file(item_idx, part, path, report)
                 },
             )?;
+        crate::progress::checkpoint()?;
         let withheld = if cancel.load(Ordering::Acquire) {
             cancelled += 1;
             Some((BatchStatus::Cancelled, "Cancelled".to_owned()))

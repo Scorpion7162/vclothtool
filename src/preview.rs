@@ -71,6 +71,7 @@ struct Projection<'a> {
     shadow: Option<(&'a mut Option<GroundShadow>, Option<shadow::Feet>)>,
     bounds: Option<&'a orbit_bounds::OrbitBounds>,
     points: &'a [Vec3],
+    posed_framing: bool,
     depth_bounds: Option<(Vec3, Vec3)>,
     bones: &'a [[Vec3; 2]],
 }
@@ -400,7 +401,7 @@ impl Clone for Texture {
 }
 
 // Legacy resource pages and vertex declarations adapted from vweapons-core.
-fn page_size(flags: u32) -> u64 {
+pub(crate) fn page_size(flags: u32) -> u64 {
     let page_fields = [
         (27, 1),
         (26, 1),
@@ -459,6 +460,7 @@ pub(crate) struct AuditedResource {
     pub size: u64,
     pub hash: Option<[u8; 32]>,
     pub resource: Result<(Resource, [u8; 16])>,
+    pub warning: Option<String>,
 }
 
 pub(crate) struct HashingReader<R> {
@@ -495,6 +497,7 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
+pub(crate) const MAX_RESOURCE_BYTES: u64 = 256 << 20;
 pub(crate) struct Resource(pub(crate) Vec<u8>, pub(crate) usize);
 impl Resource {
     pub(crate) fn open(path: &Path) -> Result<Self> {
@@ -528,7 +531,7 @@ impl Resource {
         });
         let system = page_size(u32::from_le_bytes(header[8..12].try_into()?));
         let size = system + page_size(u32::from_le_bytes(header[12..].try_into()?));
-        ensure!(system >= 64 && size <= 256 << 20, "Invalid resource size");
+        ensure!(system >= 64 && size <= MAX_RESOURCE_BYTES, "Invalid resource size");
         // Keep the streaming decoder's diagnostics for invalid input. Limit
         // eager allocation for small files claiming huge decompressed sizes.
         if let Some(bytes) = buffered.filter(|_| size <= 32 << 20) {
@@ -566,15 +569,18 @@ impl Resource {
             &header[..4] == b"RSC7" && file_size > 16,
             "Invalid Legacy RSC7 header or missing payload"
         );
+        crate::audit::check_legacy_kind(&header, ext)?;
         if ext == "yld" {
             return Ok(AuditedResource {
                 size: file_size,
                 hash: None,
                 resource: Err(anyhow::anyhow!("yld not decoded")),
+                warning: None,
             });
         }
         drop(header_time);
         let decoded = Self::inflate_audit(&mut hasher, None, header, ext);
+        let warning = crate::audit::check_legacy_decode(&header, &decoded, &mut hasher)?;
         let _t = crate::profile::span("digest.finish");
         let hash = if decoded.is_ok() {
             std::io::copy(&mut hasher, &mut std::io::sink())?;
@@ -586,6 +592,7 @@ impl Resource {
             size: file_size,
             hash,
             resource: decoded,
+            warning,
         })
     }
     fn read_pages(path: &Path, system_only: bool) -> Result<(Self, [u8; 16])> {
@@ -596,7 +603,7 @@ impl Resource {
         ensure!(&header[..4] == b"RSC7", "Expected a Legacy RSC7 asset");
         let system = page_size(u32::from_le_bytes(header[8..12].try_into()?));
         let size = system + page_size(u32::from_le_bytes(header[12..].try_into()?));
-        ensure!(system >= 64 && size <= 256 << 20, "Invalid resource size");
+        ensure!(system >= 64 && size <= MAX_RESOURCE_BYTES, "Invalid resource size");
         let expected = if system_only { system } else { size };
         let mut data = Vec::with_capacity(expected as usize);
         let pages = flate2::read::DeflateDecoder::new(std::io::BufReader::new(file))
@@ -901,9 +908,13 @@ impl Texture {
         [r as u8, g as u8, b as u8, exact[3]]
     }
     fn sample(&self, uv: Vec2) -> [u8; 4] {
-        let offset = 4
-            * ((uv.y.rem_euclid(1.) * self.h as f32) as usize % self.h * self.w
-                + (uv.x.rem_euclid(1.) * self.w as f32) as usize % self.w);
+        // The fractional part can round to 1 for tiny negative coordinates.
+        let wrapped = uv - uv.floor();
+        let index = |value: f32, size: usize| {
+            let i = (value * size as f32) as usize;
+            if i >= size { i % size } else { i }
+        };
+        let offset = 4 * (index(wrapped.y, self.h) * self.w + index(wrapped.x, self.w));
         self.data[offset..offset + 4].try_into().unwrap()
     }
 }
@@ -2149,12 +2160,13 @@ impl Preview {
         // address reuse from identifying a different outfit as the resident scene.
         #[derive(Default)]
         struct OrbitPose {
+            posed_framing: bool,
             bounds: Option<orbit_bounds::OrbitBounds>,
-            points: Vec<Vec3>,
+            contacts: std::sync::OnceLock<Option<shadow::Feet>>,
             bones: Vec<[Vec3; 2]>,
             depth_bounds: Option<(Vec3, Vec3)>,
         }
-        let build = || -> Result<_> {
+        let build = |need_pose: bool| -> Result<_> {
             let mut builder = gpu_frame::Builder::for_scene(self, size, limit, budget);
             builder.object_space = true;
             builder.reserve_triangles(self.visible_layers().map(|p| p.triangles.len()).sum());
@@ -2171,10 +2183,24 @@ impl Preview {
             } else {
                 None
             };
+            // A posed resident frame is immutable, just like a static mesh.
+            // Move its existing points into the same exact block accelerator.
+            let posed_framing = !builder.pose_points.is_empty();
+            let bounds = if !need_pose {
+                // A worker can request a reupload of an already cached pose.
+                None
+            } else if builder.pose_points.is_empty() {
+                orbit_bounds::OrbitBounds::new(self)
+            } else {
+                Some(orbit_bounds::OrbitBounds::build(std::mem::take(
+                    &mut builder.pose_points,
+                )))
+            };
             let pose = Arc::new(OrbitPose {
-                bounds: None,
+                posed_framing,
+                bounds,
                 depth_bounds,
-                points: std::mem::take(&mut builder.pose_points),
+                contacts: Default::default(),
                 bones: std::mem::take(&mut builder.bones),
             });
             let environment = builder.environment.take();
@@ -2210,7 +2236,7 @@ impl Preview {
             } else {
                 let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let pose = if self.show_skeleton || self.pose_phase.is_some() {
-                    let (frame, pose) = match build() {
+                    let (frame, pose) = match build(true) {
                         Ok(pair) => pair,
                         Err(e) => return Some(Err(e)),
                     };
@@ -2240,9 +2266,10 @@ impl Preview {
             camera,
             size,
             Projection {
-                shadow: shadow.map(|out| (out, self.shadow_feet())),
+                shadow: shadow.map(|out| (out, *pose.contacts.get_or_init(|| self.shadow_feet()))),
                 bounds: pose.bounds.as_ref(),
-                points: &pose.points,
+                points: &[],
+                posed_framing: pose.posed_framing,
                 depth_bounds: pose.depth_bounds,
                 bones: &pose.bones,
             },
@@ -2254,7 +2281,7 @@ impl Preview {
                     transform,
                     || match ready {
                         Some(frame) => Ok(frame),
-                        None => build().map(|(frame, _)| frame),
+                        None => build(false).map(|(frame, _)| frame),
                     },
                 )
             },
@@ -2270,6 +2297,7 @@ impl Preview {
             shadow,
             bounds,
             points,
+            posed_framing,
             depth_bounds,
             bones,
         }: Projection<'_>,
@@ -2327,14 +2355,18 @@ impl Preview {
                 })
             })
         };
+        // A cached pose can have its own bounds without a separate point
+        // slice. Keep the floor in bind space for both delivery paths.
+        let grid_fit = || {
+            if posed_framing {
+                self.camera_fit(rotation, screen, zoom)
+            } else {
+                fit
+            }
+        };
         if worker::presenting() {
             if let GpuOutput::BgraWithFloor(pinned) = output {
-                let grid = if points.is_empty() {
-                    fit
-                } else {
-                    self.camera_fit(rotation, screen, zoom)
-                };
-                worker::overlay(self.floor_lines((rotation, center), grid, pinned), true);
+                worker::overlay(self.floor_lines((rotation, center), grid_fit(), pinned), true);
             }
             worker::overlay(projected(), false);
         }
@@ -2353,17 +2385,11 @@ impl Preview {
                 }
             }
             if let GpuOutput::BgraWithFloor(pinned) = output {
-                // The reference grid stays in bind space when playback moves the mesh.
-                let grid_fit = if points.is_empty() {
-                    fit
-                } else {
-                    self.camera_fit(rotation, screen, zoom)
-                };
                 self.paint_floor(
                     &mut pixels,
                     screen,
                     (rotation, center),
-                    grid_fit,
+                    grid_fit(),
                     pinned,
                     [156, 133, 103, 150],
                 );
@@ -2918,13 +2944,11 @@ impl Preview {
                 [1.; 3]
             };
             // Bound retained snapshots to four layers of 64K vertices each.
-            // Compare the actual arrays so edits and allocator reuse cannot hit stale data.
+            // Compare the vertices so edits and allocator reuse cannot hit stale data.
             struct PickLayer {
                 key: (Mat3, Vec3, f32, Vec2, f32, f32),
                 vertices: Vec<[f32; 5]>,
-                normals: Vec<[f32; 3]>,
                 projected: Vec<Vec3>,
-                rotated: Vec<Vec3>,
                 bounds: (Vec2, Vec2),
             }
             thread_local! {
@@ -2942,7 +2966,6 @@ impl Preview {
                 && pick.is_some()
                 && layer < 4
                 && part.vertices.len() <= 65536
-                && part.normals.len() <= 65536
             {
                 Some(PICK.with_borrow_mut(|slots| {
                     let key = (
@@ -2957,7 +2980,6 @@ impl Preview {
                     if let Some(entry) = slot.as_ref()
                         && entry.key == key
                         && entry.vertices == part.vertices
-                        && entry.normals == part.normals
                     {
                         return entry.clone();
                     }
@@ -2969,9 +2991,7 @@ impl Preview {
                     let entry = std::rc::Rc::new(PickLayer {
                         key,
                         vertices: part.vertices.clone(),
-                        normals: part.normals.clone(),
                         projected,
-                        rotated: rotate_normals(),
                         bounds,
                     });
                     *slot = Some(entry.clone());
@@ -2988,10 +3008,13 @@ impl Preview {
                 {
                     continue;
                 }
-                (Vec::new(), &entry.projected, &entry.rotated, Vec::new())
+                (Vec::new(), &entry.projected, &[][..], Vec::new())
             } else if simple {
-                owned = (project_layer(), rotate_normals());
-                (Vec::new(), &owned.0, &owned.1, Vec::new())
+                owned = (
+                    project_layer(),
+                    if pick.is_some() { Vec::new() } else { rotate_normals() },
+                );
+                (Vec::new(), &owned.0, owned.1.as_slice(), Vec::new())
             } else {
                 let (globals, mut points, mut normals, matrices) =
                     poses.next().unwrap_or_else(|| prepare(part));
@@ -3017,11 +3040,13 @@ impl Preview {
                 for point in &mut points {
                     *point = project(*point);
                 }
-                for normal in &mut normals {
-                    *normal = rotation * *normal;
+                if pick.is_none() {
+                    for normal in &mut normals {
+                        *normal = rotation * *normal;
+                    }
                 }
                 owned = (points, normals);
-                (globals, &owned.0, &owned.1, matrices)
+                (globals, &owned.0, owned.1.as_slice(), matrices)
             };
             if self.show_skeleton && pick.is_none() {
                 for (rig, transforms) in part.rigs.iter().zip(&globals) {
@@ -3070,14 +3095,11 @@ impl Preview {
                 if !object_space && (hi.x <= lo.x || hi.y <= lo.y) {
                     continue;
                 }
-                let (lo, hi) = if let Some(pt) = pick {
-                    if pt.cmplt(lo).any() || pt.cmpge(hi).any() {
-                        continue;
-                    }
-                    (pt.floor(), pt.floor() + 1.)
-                } else {
-                    (lo, hi)
-                };
+                if let Some(pt) = pick
+                    && (pt.cmplt(lo).any() || pt.cmpge(hi).any())
+                {
+                    continue;
+                }
                 let surface = part.surfaces.get(triangle).copied().unwrap_or_default();
                 let map = |index: Option<usize>| index.map(|i| &part.materials[i].texture);
                 let texture = part.diffuse_map(surface);
@@ -3091,7 +3113,8 @@ impl Preview {
                 // Crossing and missing-map colours are diagnostic, even on
                 // black-tinted garments or under strongly coloured lighting.
                 let tint = if missing { [1.; 3] } else { tint };
-                let advanced = !missing
+                let advanced = pick.is_none()
+                    && !missing
                     && self.mode == RenderMode::Lit
                     && self.material_maps_enabled
                     && !part.texture_override;
@@ -3146,6 +3169,37 @@ impl Preview {
                 } else {
                     uv
                 };
+                let barycentric = |pixel: Vec2| {
+                    let d = pixel - a.truncate();
+                    let u = d.perp_dot(ac.truncate()) / area;
+                    let v = ab.truncate().perp_dot(d) / area;
+                    [1. - u - v, u, v]
+                };
+                // Picking needs only frontmost coverage, never filtered RGB or lighting.
+                if let Some(pt) = pick {
+                    let [w, u, v] = barycentric(pt);
+                    if u.min(v).min(w) < 0. {
+                        continue;
+                    }
+                    let z = a.z * w + b.z * u + c.z * v;
+                    if z >= depth[0] {
+                        continue;
+                    }
+                    let tex_coord = uv[0] * w + uv[1] * u + uv[2] * v;
+                    if texture.is_some_and(|t| t.sample(tex_coord)[3] < 32) {
+                        continue;
+                    }
+                    depth[0] = z;
+                    hit = Some(ViewportHit::Mesh(MeshHit {
+                        layer,
+                        triangle,
+                        vertices: *tri,
+                        barycentric: [w, u, v],
+                        uv: ids.iter().all(|&i| part.has_uv.get(i) == Some(&true))
+                            .then_some(tex_coord.to_array()),
+                    }));
+                    continue;
+                }
                 let to_view = |v: Vec3| Vec3::new(v.x, v.z, -v.y);
                 let face = to_view(ab.cross(ac)).normalize_or_zero();
                 let side = if !object_space && face.y > 0. {
@@ -3154,14 +3208,14 @@ impl Preview {
                     1.
                 };
                 let normals = ids.map(|i| normals[i].try_normalize().unwrap_or(face) * side);
-                let authored = if normal_map.is_some() && pick.is_none()
+                let authored = if normal_map.is_some()
                     && rows.is_none() && part.hair_compression == 0.
                 {
                     part.authored_basis(ids, rotation, &matrices)
                 } else {
                     None
                 };
-                let basis = if normal_map.is_some() && pick.is_none() {
+                let basis = if normal_map.is_some() {
                     authored.or_else(|| {
                         materials::TangentBasis::new(
                             uv[1] - uv[0],
@@ -3273,19 +3327,20 @@ impl Preview {
                 // Orthographic projection gives a constant UV footprint over
                 // each triangle. Picking always inspects the source texel.
                 let [diffuse, bump, gloss] = mip_cache.filters(
-                    [texture, normal_map, specular_map], uv, ab.truncate(), ac.truncate(), area, pick.is_some()
+                    [texture, normal_map, specular_map], uv, ab.truncate(), ac.truncate(), area, false
                 );
+                let edge_scale = self.wireframe.then(|| [
+                    ac.truncate().length_recip(),
+                    ab.truncate().length_recip(),
+                    (c - b).truncate().length_recip(),
+                ]);
                 for y in lo.y as usize..hi.y as usize {
                     for x in lo.x as usize..hi.x as usize {
-                        let pixel = pick.unwrap_or(Vec2::new(x as f32 + 0.5, y as f32 + 0.5));
-                        let d = pixel - a.truncate();
-                        let u = d.perp_dot(ac.truncate()) / area;
-                        let v = ab.truncate().perp_dot(d) / area;
-                        let w = 1. - u - v;
+                        let [w, u, v] = barycentric(Vec2::new(x as f32 + 0.5, y as f32 + 0.5));
                         if u.min(v).min(w) < 0. {
                             continue;
                         }
-                        let idx = if pick.is_some() { 0 } else { y * width + x };
+                        let idx = y * width + x;
                         let z = a.z * w + b.z * u + c.z * v;
                         if z >= depth[idx] {
                             continue;
@@ -3297,19 +3352,6 @@ impl Preview {
                             continue;
                         }
                         depth[idx] = z;
-                        if pick.is_some() {
-                            hit = Some(ViewportHit::Mesh(MeshHit {
-                                layer,
-                                triangle,
-                                vertices: *tri,
-                                barycentric: [w, u, v],
-                                uv: ids
-                                    .iter()
-                                    .all(|&i| part.has_uv.get(i) == Some(&true))
-                                    .then_some(tex_coord.to_array()),
-                            }));
-                            continue;
-                        }
                         let intensity = if pixel_light {
                             let interpolated = normals[0] * w + normals[1] * u + normals[2] * v;
                             let normal = interpolated.try_normalize().unwrap_or(face * side);
@@ -3354,10 +3396,10 @@ impl Preview {
                         } else {
                             color = Self::tinted(tint, color);
                         }
-                        if self.wireframe {
-                            let edge = (u * ac.truncate().length_recip())
-                                .min(v * ab.truncate().length_recip())
-                                .min(w * (c - b).truncate().length_recip())
+                        if let Some([su, sv, sw]) = edge_scale {
+                            let edge = (u * su)
+                                .min(v * sv)
+                                .min(w * sw)
                                 * area.abs();
                             if edge < 1.12 {
                                 let t = (edge - 0.12).clamp(0., 1.);
@@ -4697,6 +4739,27 @@ mod tests {
 
         preview.lighting = lighting::Lighting::default();
         assert_eq!(preview.render_viewport(camera, [64, 64]), studio);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_pick_observes_current_cutout_without_shading() -> Result<()> {
+        let mut scene = viewport_triangle();
+        let mut back = viewport_triangle();
+        for vertex in &mut back.vertices {
+            vertex[1] += 0.5;
+        }
+        scene.append(back)?;
+        let pick = |scene: &Preview| {
+            scene.pick_mesh(0., 0., 1., [0.5, 0.5]).unwrap().layer
+        };
+        assert_eq!(pick(&scene), 0);
+        for (alpha, expected) in [(31, 1), (32, 0)] {
+            scene.texture = Preview::image_texture(image::RgbaImage::from_pixel(
+                1, 1, image::Rgba([0, 0, 0, alpha]),
+            ));
+            assert_eq!(pick(&scene), expected);
+        }
         Ok(())
     }
 

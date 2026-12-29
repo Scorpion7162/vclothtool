@@ -84,7 +84,101 @@ impl<T: 'static> DragMoveEvent<T> {
     }
 }
 
+fn record_text_run(
+    control: &mut crate::AccessibleControl,
+    layout: &crate::TextLayout,
+    range: std::ops::Range<usize>,
+    keep_end: bool,
+    clip: Bounds<Pixels>,
+) {
+    let Some(value) = control.value.as_ref() else {
+        return;
+    };
+    let Some(source) = value.get(range.clone()) else {
+        return;
+    };
+    if control.multiline {
+        if range == (0..value.len()) && layout.text() == source {
+            layout.record_wrapped_text(control, clip);
+        }
+        return;
+    }
+    let Some(line) = layout.line_layout_for_index(0) else {
+        return;
+    };
+    // Only expose bytes that were actually drawn, excluding synthetic ellipses.
+    let shown = layout.text();
+    let (start, skip, visible) = if shown == source {
+        (range.start, 0, source)
+    } else if keep_end {
+        let Some(suffix) = shown.strip_prefix('…').filter(|s| source.ends_with(*s)) else {
+            return;
+        };
+        (range.end - suffix.len(), shown.len() - suffix.len(), suffix)
+    } else {
+        let Some(prefix) = shown.strip_suffix('…').filter(|s| source.starts_with(*s)) else {
+            return;
+        };
+        (range.start, 0, prefix)
+    };
+    let origin = layout.bounds().left();
+    let line = &line.unwrapped_layout;
+    let positions = &mut control.text_positions;
+    let mut clipped_start = None;
+    let mut first_visible = None;
+    for (offset, x) in line
+        .runs
+        .iter()
+        .flat_map(|r| &r.glyphs)
+        .map(|g| (g.index, g.position.x))
+        .chain([(line.len, line.width)])
+    {
+        let Some(byte) = offset.checked_sub(skip) else {
+            continue;
+        };
+        if !visible.is_char_boundary(byte) {
+            continue;
+        }
+        let x = origin + x;
+        let byte = start + byte;
+        // Retain only the two outer boundaries of partially clipped glyphs.
+        if x <= clip.left() {
+            clipped_start = Some(byte);
+            continue;
+        }
+        first_visible.get_or_insert(clipped_start.unwrap_or(byte));
+        if let Some(first) = clipped_start.take()
+            && positions.last().is_none_or(|p| p.0 != first)
+        {
+            positions.push((first, clip.left()));
+        }
+        if positions.last().is_none_or(|p| p.0 != byte) {
+            positions.push((byte, x.min(clip.right())));
+        }
+        if x >= clip.right() {
+            break;
+        }
+    }
+    // A long selection may be shortened between two otherwise visible runs.
+    if let Some(first) = first_visible
+        && let Some(&(last, _)) = positions.last()
+        && first < last
+    {
+        if let Some(previous) = control.visible_text.last_mut()
+            && previous.end == first
+        {
+            previous.end = last;
+        } else {
+            control.visible_text.push(first..last);
+        }
+    }
+}
+
 impl Interactivity {
+    fn accessible_entry(&mut self) -> &mut crate::AccessibleElement {
+        self.accessibility.get_or_insert_default()
+    }
+
     /// Create an `Interactivity`, capturing the caller location in debug mode.
     #[cfg(any(feature = "inspector", debug_assertions))]
     #[track_caller]
@@ -642,6 +736,99 @@ impl Interactivity {
 pub trait InteractiveElement: Sized {
     /// Retrieve the interactivity state associated with this element
     fn interactivity(&mut self) -> &mut Interactivity;
+
+    /// Expose this element and its primary click action to assistive technology.
+    fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.interactivity().accessible_entry().control.name = name.into();
+        self
+    }
+
+    /// Mark this control as the current keyboard choice in a custom navigator.
+    fn accessible_focused(mut self, focused: bool) -> Self {
+        self.interactivity().accessible_entry().control.focused = focused;
+        self
+    }
+
+    /// Keep an unavailable control discoverable but prevent its activation.
+    fn accessible_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().accessible_entry().control.disabled = disabled;
+        self
+    }
+
+    /// Limit assistive navigation to this overlay and later painted controls.
+    #[track_caller]
+    fn accessible_scope(mut self) -> Self {
+        self.interactivity().accessible_scope = Some(std::panic::Location::caller());
+        self
+    }
+
+    /// Expose the state of a toggle.
+    fn accessible_checked(mut self, checked: bool) -> Self {
+        self.interactivity().accessible_entry().control.checked = Some(checked);
+        self
+    }
+
+    /// Handle a replacement value from assistive technology for an editable field.
+    fn on_accessible_value(
+        mut self,
+        listener: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().accessible_entry().set_value = Some(Rc::new(listener));
+        self
+    }
+
+    /// Report an editor's anchor and caret in UTF-8 bytes, including an empty selection.
+    fn accessible_selection(mut self, anchor: usize, caret: usize) -> Self {
+        self.interactivity().accessible_entry().control.selection = Some((anchor, caret));
+        self
+    }
+
+    /// Apply a selection requested by assistive technology without replacing text.
+    fn on_accessible_selection(
+        mut self,
+        listener: impl Fn(&(usize, usize), &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().accessible_entry().set_selection = Some(Rc::new(listener));
+        self
+    }
+
+    /// Reveal ranges of a wrapped field without changing focus or selection.
+    fn accessible_text_scroll(mut self, scroll: ScrollHandle, end_of_row: bool) -> Self {
+        let entry = self.interactivity().accessible_entry();
+        entry.text_scroll = Some(scroll);
+        entry.control.caret_at_row_end = end_of_row;
+        self
+    }
+
+    /// Report glyph positions for a byte range of the enclosing editor.
+    /// Attach to the div containing the laid-out text. Set keep_end for leading ellipsis.
+    fn accessible_text_run(
+        mut self,
+        layout: crate::TextLayout,
+        range: std::ops::Range<usize>,
+        keep_end: bool,
+    ) -> Self {
+        self.interactivity().accessible_entry().text_run = Some((layout, range, keep_end));
+        self
+    }
+
+    /// Accept typing while focus is announced on a search result.
+    fn accessible_typing(mut self, typing: bool) -> Self {
+        self.interactivity().accessible_entry().control.typing = typing;
+        self
+    }
+
+    /// Permit multi-line input on an editable control.
+    fn accessible_multiline(mut self, multiline: bool) -> Self {
+        self.interactivity().accessible_entry().control.multiline = multiline;
+        self
+    }
+
+    /// Expose the current contents of a text field.
+    fn accessible_value(mut self, value: impl Into<SharedString>) -> Self {
+        self.interactivity().accessible_entry().control.value = Some(value.into());
+        self
+    }
 
     /// Assign this element to a group of elements that can be styled together
     fn group(mut self, group: impl Into<SharedString>) -> Self {
@@ -1650,6 +1837,8 @@ pub struct Interactivity {
     pub(crate) action_listeners: Vec<(TypeId, ActionListener)>,
     pub(crate) drop_listeners: Vec<(TypeId, DropListener)>,
     pub(crate) can_drop_predicate: Option<CanDropPredicate>,
+    pub(crate) accessibility: Option<Box<crate::AccessibleElement>>,
+    pub(crate) accessible_scope: Option<&'static std::panic::Location<'static>>,
     pub(crate) click_listeners: Vec<ClickListener>,
     pub(crate) aux_click_listeners: Vec<ClickListener>,
     pub(crate) drag_listener: Option<(Arc<dyn Any>, DragListener)>,
@@ -1911,6 +2100,91 @@ impl Interactivity {
         }
     }
 
+    fn paint_accessibility(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let clipped = bounds.intersect(&window.content_mask().bounds);
+        if clipped.is_empty() || window.element_opacity() <= 0. {
+            // An overflowing child must never attach to an editor outside this subtree.
+            window.next_frame.accessible_editor = None;
+            return;
+        }
+        let mut hash = DefaultHasher::new();
+        global_id.hash(&mut hash);
+        if let Some(location) = self.accessible_scope {
+            window.next_frame.accessible_editor = None;
+            let mut scope = hash.clone();
+            location.file().hash(&mut scope);
+            location.line().hash(&mut scope);
+            window
+                .next_frame
+                .accessible_elements
+                .push(crate::AccessiblePaint::Scope(scope.finish()));
+        }
+        let Some(mut entry) = self.accessibility.take() else {
+            return;
+        };
+        let frame = &mut window.next_frame;
+        let run = entry.text_run.take();
+        if entry.control.name.is_empty() {
+            if let Some(i) = frame.accessible_editor
+                && let crate::AccessiblePaint::Control(parent) = &mut frame.accessible_elements[i]
+            {
+                let clipped = clipped.intersect(&parent.control.bounds);
+                if clipped.is_empty() {
+                    return;
+                }
+                if let Some(selection) = entry.control.selection {
+                    parent.control.selection = Some(selection);
+                    if parent.control.value.as_ref().is_some_and(|v| v.is_empty()) {
+                        parent.control.text_positions = vec![(0, clipped.left())];
+                    }
+                }
+                if entry.set_selection.is_some() {
+                    parent.set_selection = entry.set_selection;
+                }
+                if let Some((layout, range, keep_end)) = run {
+                    record_text_run(&mut parent.control, &layout, range, keep_end, clipped);
+                    if let Some(scroll) = entry.text_scroll {
+                        parent.control.caret_at_row_end = entry.control.caret_at_row_end;
+                        parent.text_scroll = Some(scroll);
+                        parent.wrapped_layout = Some(layout);
+                    }
+                }
+            }
+            return;
+        }
+        let control = &mut entry.control;
+        frame.accessible_editor = control
+            .value
+            .as_ref()
+            .map(|_| frame.accessible_elements.len());
+        if control.selection.is_some() && control.value.as_ref().is_some_and(|v| v.is_empty()) {
+            control.text_positions.push((0, clipped.left()));
+        }
+        if let Some((layout, range, keep_end)) = run {
+            record_text_run(control, &layout, range, keep_end, clipped);
+        }
+        control.name.hash(&mut hash);
+        entry.local_id = hash.finish();
+        control.bounds = clipped;
+        control.invokable = !self.click_listeners.is_empty();
+        control.focused |= self
+            .tracked_focus_handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window));
+        control.writable = entry.set_value.is_some();
+        entry.clicks.extend(self.click_listeners.iter().cloned());
+        window
+            .next_frame
+            .accessible_elements
+            .push(crate::AccessiblePaint::Control(*entry));
+    }
+
     /// Paint this element according to this interactivity state's configured styles
     /// and bind the element's mouse and keyboard events.
     ///
@@ -1961,6 +2235,10 @@ impl Interactivity {
                 }
 
                 window.with_element_opacity(style.opacity, |window| {
+                    let editor = window.next_frame.accessible_editor;
+                    if self.accessible_scope.is_some() || self.accessibility.is_some() {
+                        self.paint_accessibility(global_id, bounds, window);
+                    }
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
                             window.with_content_mask(
@@ -2023,6 +2301,7 @@ impl Interactivity {
                             );
                         });
                     });
+                    window.next_frame.accessible_editor = editor;
                 });
 
                 ((), element_state)

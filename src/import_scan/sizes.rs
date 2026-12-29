@@ -21,6 +21,7 @@ impl Approval {
             if path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("ytd"))
+                || images.contains_key(path)
             {
                 continue;
             }
@@ -36,7 +37,9 @@ impl Approval {
         } else {
             target.selected_entry
         };
-        let dimensions = texture::TextureEditor::open_entry(template, entry)?.dimensions();
+        let dimensions = texture::TextureEditor::open_entry(template, entry)
+            .with_context(|| format!("Reading template {}", template.display()))?
+            .dimensions();
         Ok(images
             .values()
             .any(|&size| size != dimensions)
@@ -65,6 +68,21 @@ pub(crate) struct SizeReview {
 }
 
 impl SizeReview {
+    pub(crate) fn shortcut(event: &KeyDownEvent) -> Option<&str> {
+        let key = event.keystroke.key.as_str();
+        (event.keystroke.modifiers == gpui::Modifiers::default()
+            && (!event.is_held || matches!(key, "pageup" | "pagedown" | "left" | "right")))
+        .then_some(key)
+    }
+
+    fn toggle(&mut self, row: usize) {
+        if let Some(&i) = self.mismatches.get(self.page * PAGE + row)
+            && !self.skipped.insert(i)
+        {
+            self.skipped.remove(&i);
+        }
+    }
+
     pub(super) fn new(
         target: VariationTarget,
         paths: Vec<PathBuf>,
@@ -104,6 +122,55 @@ impl SizeReview {
             .convert_checked(&paths, Some(&self.template), None, Some(&self.approval))
     }
 
+    fn effect(&self, i: usize) -> &'static str {
+        let (x, y) = self.approval.images[&self.paths[i]];
+        let (w, h) = self.approval.dimensions;
+        if self.skipped.contains(&i) {
+            "Skip"
+        } else if u64::from(x) * u64::from(h) != u64::from(y) * u64::from(w) {
+            "Stretch"
+        } else if x > w {
+            "Reduce"
+        } else {
+            "Enlarge"
+        }
+    }
+
+    pub(crate) fn accessibility(&self) -> String {
+        let (w, h) = self.approval.dimensions;
+        let mut parts = vec![format!(
+            "Review texture sizes. Template {w} by {h}. Page {} of {}. Number keys toggle rows",
+            self.page + 1,
+            self.mismatches.len().div_ceil(PAGE)
+        )];
+        for (row, &i) in self
+            .mismatches
+            .iter()
+            .skip(self.page * PAGE)
+            .take(PAGE)
+            .enumerate()
+        {
+            let path = &self.paths[i];
+            let (x, y) = self.approval.images[path];
+            parts.push(format!(
+                "{} {}. {x} by {y}. {}",
+                row + 1,
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                self.effect(i)
+            ));
+        }
+        if self.skipped.len() < self.mismatches.len() {
+            parts.push(format!(
+                "R resizes {} selected",
+                self.mismatches.len() - self.skipped.len()
+            ));
+        }
+        if self.paths.len() > self.mismatches.len() {
+            parts.push("S skips mismatches".into());
+        }
+        parts.join(". ")
+    }
+
     pub(crate) fn overlay(&self, viewport: Size<Pixels>, cx: &Context<Studio>) -> Div {
         let (w, h) = self.approval.dimensions;
         let pages = self.mismatches.len().div_ceil(PAGE);
@@ -116,10 +183,16 @@ impl SizeReview {
                 })
         };
         let mut table = col().gap_0().flex_1().min_h_0();
-        for &i in self.mismatches.iter().skip(self.page * PAGE).take(PAGE) {
+        for (row_index, &i) in self
+            .mismatches
+            .iter()
+            .skip(self.page * PAGE)
+            .take(PAGE)
+            .enumerate()
+        {
             let path = &self.paths[i];
             let (x, y) = self.approval.images[path];
-            let stretch = u64::from(x) * u64::from(h) != u64::from(y) * u64::from(w);
+            let effect = self.effect(i);
             let skip = self.skipped.contains(&i);
             let full = SharedString::from(path.display().to_string());
             table = table.child(
@@ -129,6 +202,7 @@ impl SizeReview {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgb(ui::BORDER_SUBTLE))
+                    .child(ui::kbd((row_index + 1).to_string()))
                     .child(
                         div()
                             .id(("image-name", i))
@@ -147,20 +221,12 @@ impl SizeReview {
                     .child(
                         div()
                             .w(px(88.))
-                            .text_color(rgb(if stretch && !skip {
+                            .text_color(rgb(if effect == "Stretch" {
                                 ui::WARNING_TEXT
                             } else {
                                 MUTED
                             }))
-                            .child(if skip {
-                                "Skip"
-                            } else if stretch {
-                                "Stretch"
-                            } else if x > w {
-                                "Reduce"
-                            } else {
-                                "Enlarge"
-                            }),
+                            .child(effect),
                     )
                     .child(
                         ui::styled_button(
@@ -168,13 +234,16 @@ impl SizeReview {
                             if skip { "Include" } else { "Skip" },
                             ui::BtnStyle::Secondary,
                         )
+                        .accessible_name(format!(
+                            "Include {}. {x} by {y}. {effect}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ))
+                        .accessible_checked(!skip)
                         .w(px(66.))
                         .justify_center()
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if let Some((_, r)) = &mut s.texture_sizes {
-                                if !r.skipped.insert(i) {
-                                    r.skipped.remove(&i);
-                                }
+                                r.toggle(row_index);
                                 cx.notify();
                             }
                         })),
@@ -227,7 +296,7 @@ impl SizeReview {
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("Stretch changes the aspect ratio. Original files stay unchanged."),
+                    .child("1–8 toggle rows. PgUp/PgDn change pages. Stretch changes proportions. Originals stay unchanged."),
             )
             .child(
                 row()
@@ -241,6 +310,7 @@ impl SizeReview {
         div()
             .absolute()
             .inset_0()
+            .accessible_scope()
             .occlude()
             .bg(rgba(0x00000099))
             .child(
@@ -256,12 +326,71 @@ impl SizeReview {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{Approval, HashSet, KeyDownEvent, PathBuf, SizeReview, VariationTarget};
+
+    #[test]
+    fn size_review_shortcuts_ignore_modified_and_repeated_edits() {
+        let accepts = |name, is_held| {
+            SizeReview::shortcut(&KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(name).unwrap(),
+                is_held,
+                prefer_character_input: false,
+            })
+            .is_some()
+        };
+        for key in ["ctrl-s", "ctrl-r", "alt-s", "shift-r", "ctrl-1"] {
+            assert!(!accepts(key, false));
+        }
+        for key in ["s", "r", "1", "8", "escape"] {
+            assert!(accepts(key, false));
+            assert!(!accepts(key, true));
+        }
+        assert!(accepts("pagedown", true));
+    }
+
+    #[test]
+    fn size_review_row_keys_follow_filtered_page_indices() {
+        let mut review = SizeReview::new(
+            VariationTarget {
+                row: 0,
+                texture: 0,
+                selected_entry: 0,
+                item: Default::default(),
+                addon: true,
+                fill: false,
+            },
+            (0..10).map(|i| PathBuf::from(format!("{i}.png"))).collect(),
+            "template.ytd".into(),
+            Approval {
+                dimensions: (16, 16),
+                images: (1..10)
+                    .map(|i| (PathBuf::from(format!("{i}.png")), (32, 32)))
+                    .collect(),
+            },
+        );
+        review.toggle(7);
+        review.page = 1;
+        review.toggle(0);
+        review.toggle(7);
+        assert_eq!(review.skipped, HashSet::from([8, 9]));
+        let summary = review.accessibility();
+        assert!(summary.contains("1 9.png. 32 by 32. Skip") && !summary.contains("8.png"));
+        review.toggle(0);
+        assert_eq!(review.skipped, HashSet::from([8]));
+    }
+}
+
 impl Studio {
     pub(crate) fn size_key(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some((_, review)) = &mut self.texture_sizes else {
             return;
         };
         match key {
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+                review.toggle(usize::from(key.as_bytes()[0] - b'1'))
+            }
             "pageup" | "left" => review.page = review.page.saturating_sub(1),
             "pagedown" | "right" => {
                 review.page = (review.page + 1).min((review.mismatches.len() - 1) / PAGE)

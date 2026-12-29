@@ -189,24 +189,65 @@ pub(crate) fn rename_tag(items: &mut [Item], old: &str, new: &str) -> Result<usi
 /// Append copies so existing export IDs stay stable. Switch identities and
 /// links belong to the original pair, even if the mesh files are shared.
 pub fn duplicate(items: &[Item], source: usize) -> Result<Item> {
-    let mut copy = items
+    let item = items
         .get(source)
-        .ok_or_else(|| anyhow::anyhow!("Select a garment first."))?
-        .clone();
-    copy.index = items
+        .ok_or_else(|| anyhow::anyhow!("Select a garment first."))?;
+    let index = items
         .iter()
         .filter(|i| {
-            i.gender == copy.gender && i.slot == copy.slot && i.collection == copy.collection
+            i.gender == item.gender && i.slot == item.slot && i.collection == item.collection
         })
         .map(|i| i.index)
         .max()
         .unwrap_or_default()
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("Drawable index overflow"))?;
+    Ok(duplicate_at(item, index))
+}
+
+pub(crate) fn duplicate_at(item: &Item, index: u32) -> Item {
+    let mut copy = item.clone();
+    copy.index = index;
     copy.shop_entries.clear(); // Shop identifiers must remain unique.
     copy.tags
         .retain(|tag| !tag.starts_with("conditional-id:") && !tag.starts_with("conditional-on:"));
-    Ok(copy)
+    copy
+}
+
+pub(crate) fn renumber(items: &mut [Item]) -> usize {
+    let mut counts = std::collections::HashMap::new();
+    let mut changed = 0;
+    for item in items {
+        let next = counts.entry((&item.gender, &item.slot)).or_insert(0);
+        changed += usize::from(item.index != *next);
+        item.index = *next;
+        *next += 1;
+    }
+    changed
+}
+
+/// Stage just the selected rows in selection order for the desktop editor.
+pub(crate) fn edit_selected(
+    items: &[Item],
+    indices: &BTreeSet<usize>,
+    operation: Operation,
+    value: &str,
+) -> Result<(Vec<Item>, usize)> {
+    ensure!(
+        indices.last().is_some_and(|&i| i < items.len()),
+        "Select garments first."
+    );
+    let rows = indices.iter().map(|&i| items[i].clone()).collect();
+    let (rows, count, _) = edit_rows(
+        rows,
+        indices,
+        [(operation, value)],
+        false,
+        BehaviorEdit::default(),
+        None,
+        Some(items),
+    )?;
+    Ok((rows, count))
 }
 
 pub fn edit(
@@ -250,10 +291,11 @@ impl Fitting {
         };
         ensure!(
             item.slot == slot,
-            "Garment {} is {}. Mark only {} items for this fit.",
+            "Row {} is in {} ({}). Mark only {} ({slot}) to copy this fit. Nothing changed.",
             index + 1,
+            crate::slot_name(&item.slot),
             item.slot,
-            slot
+            crate::slot_name(slot)
         );
         match self {
             Self::HeelHeight(v) => item.set_heel_height(v)?,
@@ -394,19 +436,32 @@ impl BehaviorEdit<'_> {
 /// Consume a private revision so failed validation cannot publish partial edits.
 /// Each selected item is visited once, regardless of how many tags change.
 pub(crate) fn edit_batch_with_behavior<'a>(
-    mut items: Vec<Item>,
+    items: Vec<Item>,
     indices: &BTreeSet<usize>,
     operations: impl IntoIterator<Item = (Operation, &'a str)>,
     split: bool,
     behavior: BehaviorEdit,
     shop: Option<&pack::shop::ShopEdit>,
 ) -> Result<(Vec<Item>, usize, usize)> {
+    edit_rows(items, indices, operations, split, behavior, shop, None)
+}
+
+fn edit_rows<'a>(
+    mut items: Vec<Item>,
+    indices: &BTreeSet<usize>,
+    operations: impl IntoIterator<Item = (Operation, &'a str)>,
+    split: bool,
+    behavior: BehaviorEdit,
+    shop: Option<&pack::shop::ShopEdit>,
+    original: Option<&[Item]>,
+) -> Result<(Vec<Item>, usize, usize)> {
+    debug_assert!(original.is_none() || (!split && items.len() == indices.len()));
     behavior.validate()?;
     if let Some(edit) = shop {
         edit.validate()?;
     }
     ensure!(
-        indices.last().is_some_and(|i| *i < items.len()),
+        indices.last().is_some_and(|i| *i < original.unwrap_or(&items).len()),
         "Select garments first."
     );
     let mut ops = Vec::new();
@@ -447,8 +502,8 @@ pub(crate) fn edit_batch_with_behavior<'a>(
         "Supply a bulk edit"
     );
     let mut changed = 0;
-    for &idx in indices {
-        let item = &mut items[idx];
+    for (position, &idx) in indices.iter().enumerate() {
+        let item = &mut items[if original.is_some() { position } else { idx }];
         // Removing and re-adding can restore the exact original tags.
         let before = (behavior.fitting.is_some() || (adds && removes)).then(|| item.tags.clone());
         let len = item.tags.len();
@@ -547,7 +602,16 @@ pub(crate) fn edit_batch_with_behavior<'a>(
         }
     }
     if flips || category.is_some() {
-        pack::conditional_switches(&items)?;
+        if let Some(original) = original {
+            // Conditional switches can link a changed row to an unselected one.
+            let mut view: Vec<_> = original.iter().collect();
+            for (&idx, item) in indices.iter().zip(&items) {
+                view[idx] = item;
+            }
+            pack::conditional_switches(&view)?;
+        } else {
+            pack::conditional_switches(&items)?;
+        }
     }
     let added = if split {
         split_overflow(&mut items, indices)?
@@ -671,6 +735,19 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn mixed_fit_reports_the_project_row_and_both_categories() {
+        let mut items = vec![Item::default(); 5];
+        items[1].slot = "p_head".into();
+        items[4].slot = "berd".into();
+        let error = Fitting::HairScale(Some(0.6))
+            .changes(&items, &[1, 4].into())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Row 5") && error.contains("Masks (berd)") && error.contains("Hats (p_head)"));
+        assert!(items[1].tags.is_empty());
+    }
+
+    #[test]
     fn copies_preserve_variations_and_leave_switches_on_originals() -> Result<()> {
         let mut items = vec![
             Item {
@@ -712,6 +789,22 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn selected_edits_keep_sparse_order_and_unchanged_rows() -> Result<()> {
+        let mut items = vec![Item::default(); 5];
+        items[1].tags.push("red".into());
+        items[4].index = 4;
+        let (rows, count) = edit_selected(&items, &[1, 4].into(), Operation::Add, "red")?;
+        assert_eq!(count, 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tags, ["red"]);
+        assert_eq!(rows[1].index, 4);
+        assert_eq!(rows[1].tags, ["red"]);
+        assert!(items[4].tags.is_empty());
+        assert!(edit_selected(&items, &[5].into(), Operation::Add, "red").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn flip_requires_linked_pair() -> Result<()> {
         let mut items = vec![
             Item {
@@ -727,6 +820,7 @@ mod tests {
             },
         ];
         pack::set_conditional_switch(&mut items, 0, 1, 1, true)?;
+        assert!(edit_selected(&items, &[0].into(), Operation::Flip, "").is_err());
         assert!(edit(&items, &BTreeSet::from([0]), Operation::Flip, "").is_err());
         let (changed, n) = edit(&items, &BTreeSet::from([0, 1]), Operation::Flip, "")?;
         assert_eq!(n, 2);

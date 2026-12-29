@@ -135,10 +135,15 @@ fn split_inventory(
         let destination = parent.join(&sibling);
         fs::create_dir(&destination)?;
         fs::write(destination.join("fxmanifest.lua"), MANIFEST)?;
+        let mut created = std::collections::HashSet::new();
         for relative in files {
             crate::progress::checkpoint()?;
             let target = destination.join(&relative);
-            fs::create_dir_all(target.parent().context("Missing stream directory")?)?;
+            let parent = target.parent().context("Missing stream directory")?;
+            if !created.contains(parent) {
+                fs::create_dir_all(parent)?;
+                created.insert(parent.to_owned());
+            }
             fs::rename(resource.join(relative), target)?;
         }
         names.push(sibling);

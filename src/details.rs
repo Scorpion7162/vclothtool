@@ -46,19 +46,104 @@ fn cap_bytes(text: &str) -> Result<Option<u64>> {
 }
 
 pub(super) struct Draft {
-    fields: [String; 5],
+    fields: [ui::TextInput; 5],
     tattoo: Option<usize>,
     field: usize,
-    cursor: usize,
-    selected: bool,
+    notes: NotesLayout,
+}
+
+#[derive(Default)]
+struct NotesLayout {
+    layout: Option<Entity<std::cell::RefCell<TextLayout>>>,
+    end_of_row: bool,
+    preferred_x: Option<Pixels>,
+}
+
+// A soft wrap shares one byte offset between the previous row's end and the next row's start.
+fn notes_origin(layout: &TextLayout, cursor: usize, end_of_row: bool) -> Option<Point<Pixels>> {
+    let mut p = layout.position_for_index(cursor)?;
+    if !end_of_row && cursor < layout.len() && p.x > layout.bounds().left() {
+        let start = point(layout.bounds().left(), p.y + layout.line_height() * 1.5);
+        if layout.index_for_position(start).unwrap_or_else(|i| i) == cursor {
+            p.x = start.x;
+            p.y += layout.line_height();
+        }
+    }
+    Some(p)
+}
+
+impl NotesLayout {
+    fn navigate(&mut self, input: &mut ui::TextInput, key: &str, shift: bool, cx: &App) {
+        let Some(layout) = &self.layout else { return };
+        let layout = layout.read(cx).borrow();
+        let Some(mut p) = notes_origin(&layout, input.cursor, self.end_of_row) else {
+            return;
+        };
+        let h = layout.line_height();
+        p.y += h * 0.5;
+        match key {
+            "home" => p.x = layout.bounds().left(),
+            "end" => p.x = layout.bounds().right() + px(1.),
+            _ => {
+                p.x = *self.preferred_x.get_or_insert(p.x);
+                p.y += if key == "up" { -h } else { h };
+            }
+        }
+        let hit = layout.index_for_position(p);
+        self.end_of_row = hit.is_err();
+        let cursor = hit.unwrap_or_else(|i| i);
+        let anchor = if shift {
+            input.anchor.unwrap_or(input.cursor)
+        } else {
+            cursor
+        };
+        input.select(anchor, cursor);
+    }
 }
 
 impl Draft {
+    fn labels(&self) -> &'static [&'static str] {
+        if self.tattoo.is_some() {
+            &[
+                "Preset name",
+                "Collection (blank for automatic)",
+                "Shop ID (blank for automatic)",
+                "Price",
+            ]
+        } else {
+            &[
+                "Title",
+                "Author",
+                "Version",
+                "Notes",
+                "FiveM resource size cap (MB, blank for no cap)",
+            ]
+        }
+    }
+
+    pub(super) fn accessibility(&self, message: &str) -> String {
+        format!(
+            "{} details. {}. {}. {}{message}",
+            if self.tattoo.is_some() {
+                "Tattoo"
+            } else {
+                "Project"
+            },
+            self.labels()[self.field],
+            self.text(self.field),
+            if self.fields[self.field].selection().is_some() {
+                "Selection active. "
+            } else {
+                ""
+            }
+        )
+    }
+
     pub(super) fn text(&self, field: usize) -> &str {
-        &self.fields[field]
+        &self.fields[field].text
     }
     fn project_values(&self) -> Details {
-        let [title, author, version, notes, _] = self.fields.clone();
+        let [title, author, version, notes, _] = self.fields.each_ref().map(|f| f.text.clone());
         Details {
             title,
             author,
@@ -67,7 +152,7 @@ impl Draft {
         }
     }
     fn tattoo_values(&self, original: &tattoo::TattooSpec) -> Result<tattoo::TattooSpec> {
-        let [name, collection, id, cost, _] = &self.fields;
+        let [name, collection, id, cost, _] = self.fields.each_ref().map(|f| &f.text);
         anyhow::ensure!(!name.is_empty(), "Enter a preset name.");
         let mut spec = original.clone();
         spec.name = name.clone();
@@ -87,29 +172,39 @@ impl Draft {
         Ok(spec)
     }
     fn focus(&mut self, field: usize) {
+        self.notes.end_of_row = false;
+        self.notes.preferred_x = None;
+        self.fields[self.field].anchor = None;
         self.field = field;
-        self.cursor = self.text(field).len();
-        self.selected = false;
+        let input = &mut self.fields[field];
+        input.select(input.text.len(), input.text.len());
     }
+
+    fn select_all(&mut self) {
+        let input = &mut self.fields[self.field];
+        input.select(0, input.text.len());
+    }
+
+    fn edit(&mut self, input: &str, back: bool, delete: bool) -> String {
+        match self.insert(input, back, delete) {
+            Ok(()) => "Tab changes field · Ctrl+Enter applies".into(),
+            Err(e) => e.to_string(),
+        }
+    }
+
     fn insert(&mut self, input: &str, back: bool, delete: bool) -> Result<()> {
-        let text = self.text(self.field);
-        let start = if self.selected {
-            0
-        } else if back {
-            text[..self.cursor]
-                .char_indices()
-                .next_back()
-                .map_or(0, |(i, _)| i)
-        } else {
-            self.cursor
-        };
-        let end = if self.selected {
-            text.len()
-        } else if delete {
-            self.cursor + text[self.cursor..].chars().next().map_or(0, char::len_utf8)
-        } else {
-            self.cursor
-        };
+        let field = &self.fields[self.field];
+        let text = &field.text;
+        let (start, end) = field.selection().unwrap_or_else(|| {
+            let mut start = field.cursor;
+            let mut end = start;
+            if back {
+                start = ui::previous_grapheme(text, start);
+            } else if delete {
+                end = ui::next_grapheme(text, end);
+            }
+            (start, end)
+        });
         let mut next = text.to_owned();
         next.replace_range(start..end, input);
         if self.tattoo.is_some() {
@@ -136,15 +231,21 @@ impl Draft {
                 "Use digits and up to six decimal places for MB."
             );
         }
-        let prev = std::mem::replace(&mut self.fields[self.field], next);
+        let prev = std::mem::replace(&mut self.fields[self.field].text, next);
         if self.tattoo.is_none()
             && let Err(e) = self.project_values().validate()
         {
-            self.fields[self.field] = prev;
+            self.fields[self.field].text = prev;
             return Err(e);
         }
-        self.cursor = start + input.len();
-        self.selected = false;
+        let field = &mut self.fields[self.field];
+        let mut cursor = start + input.len();
+        if ui::floor_grapheme(&field.text, cursor) != cursor {
+            cursor = ui::next_grapheme(&field.text, cursor);
+        }
+        field.select(cursor, cursor);
+        self.notes.end_of_row = false;
+        self.notes.preferred_x = None;
         Ok(())
     }
     fn for_project(project: &project::Project, focus_cap: bool) -> Self {
@@ -158,14 +259,16 @@ impl Draft {
                     .resource_size_cap_bytes
                     .map(cap_mb)
                     .unwrap_or_default(),
-            ],
+            ]
+            .map(ui::TextInput::new),
             tattoo: None,
             field: 0,
-            cursor: 0,
-            selected: false,
+            notes: NotesLayout::default(),
         };
         draft.focus(if focus_cap { CAP_FIELD } else { 0 });
-        draft.selected = focus_cap;
+        if focus_cap {
+            draft.select_all();
+        }
         draft
     }
 }
@@ -183,19 +286,21 @@ impl Studio {
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("Select a saved tattoo."))?
             .spec;
-        self.details = Some(Draft {
+        let mut draft = Draft {
             fields: [
                 spec.name.clone(),
                 spec.collection.clone().unwrap_or_default(),
                 spec.shop_id.map(|id| id.to_string()).unwrap_or_default(),
                 spec.cost.to_string(),
                 String::new(),
-            ],
+            ]
+            .map(ui::TextInput::new),
             tattoo: Some(index),
             field: 0,
-            cursor: spec.name.len(),
-            selected: true,
-        });
+            notes: NotesLayout::default(),
+        };
+        draft.select_all();
+        self.details = Some(draft);
         self.message = "Tab changes field · Ctrl+Enter applies".into();
         Ok(())
     }
@@ -256,9 +361,12 @@ impl Studio {
         let Some(draft) = self.details.as_mut() else {
             return;
         };
-        let text = draft.text(draft.field);
-        let field_count = if draft.tattoo.is_some() { 4 } else { 5 };
+        let field = &draft.fields[draft.field];
+        let field_count = draft.labels().len();
         let mut paste = String::new();
+        if !matches!(k.key.as_str(), "up" | "down") {
+            draft.notes.preferred_x = None;
+        }
         let input = match k.key.as_str() {
             "escape" => {
                 self.act(Action::FinishDetails(false), cx);
@@ -285,11 +393,14 @@ impl Studio {
                 None
             }
             "a" if ctrl => {
-                draft.selected = true;
+                draft.select_all();
                 None
             }
-            "c" | "x" if ctrl && draft.selected => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            "c" | "x" if ctrl => {
+                let Some((start, end)) = field.selection() else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(field.text[start..end].to_owned()));
                 (k.key == "x").then_some("")
             }
             "v" if ctrl => {
@@ -299,23 +410,17 @@ impl Studio {
                 paste.push_str(&value.replace("\r\n", "\n").replace('\r', "\n"));
                 Some(paste.as_str())
             }
+            "up" | "down" | "home" | "end"
+                if draft.field == 3 && draft.tattoo.is_none() && !ctrl && !k.modifiers.alt =>
+            {
+                draft
+                    .notes
+                    .navigate(&mut draft.fields[3], &k.key, k.modifiers.shift, cx);
+                None
+            }
             "left" | "right" | "home" | "end" => {
-                draft.cursor = match k.key.as_str() {
-                    "home" => 0,
-                    "end" => text.len(),
-                    "left" => text[..draft.cursor]
-                        .char_indices()
-                        .next_back()
-                        .map_or(0, |(i, _)| i),
-                    _ => {
-                        draft.cursor
-                            + text[draft.cursor..]
-                                .chars()
-                                .next()
-                                .map_or(0, char::len_utf8)
-                    }
-                };
-                draft.selected = false;
+                draft.notes.end_of_row = false;
+                draft.fields[draft.field].handle_key(event, || None, |_| {});
                 None
             }
             _ if ctrl || k.modifiers.alt => return,
@@ -328,35 +433,163 @@ impl Studio {
                 .or_else(|| (key.chars().count() == 1).then_some(key)),
         };
         if let Some(value) = input {
-            self.message = match draft.insert(value, k.key == "backspace", k.key == "delete") {
-                Ok(()) => "Tab changes field · Ctrl+Enter applies".into(),
-                Err(e) => e.to_string(),
-            };
+            self.message = draft.edit(value, k.key == "backspace", k.key == "delete");
         }
         cx.notify();
     }
 
-    pub(super) fn details_panel(&self, cx: &mut Context<Self>) -> Div {
-        let draft = self.details.as_ref().unwrap();
-        let ink = draft.tattoo.is_some();
-        let labels: &[&str] = if ink {
-            &[
-                "Preset name",
-                "Collection (blank for automatic)",
-                "Shop ID (blank for automatic)",
-                "Price",
-            ]
-        } else {
-            &[
-                "Title",
-                "Author",
-                "Version",
-                "Notes",
-                "FiveM resource size cap (MB, blank for no cap)",
-            ]
+    fn notes_input(
+        input: &ui::TextInput,
+        notes: &mut NotesLayout,
+        active: bool,
+        scroll: ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cursor = input.cursor;
+        let selected = input.selection().filter(|_| active);
+        let text = StyledText::new(input.text.clone()).with_highlights(selected.map(|(a, b)| {
+            (
+                a..b,
+                HighlightStyle {
+                    color: Some(ui::on_accent().into()),
+                    background_color: Some(rgb(ui::ACCENT).into()),
+                    ..Default::default()
+                },
+            )
+        }));
+        let layout = text.layout().clone();
+        let state = window.use_state(cx, |_, _| std::cell::RefCell::new(TextLayout::default()));
+        state.read(cx).replace(layout.clone());
+        notes.layout = Some(state);
+        let end_of_row = notes.end_of_row;
+        let last = window.use_state(cx, |_, _| std::cell::Cell::new(None));
+        let current =
+            active.then_some((cursor, end_of_row, input.text.len(), window.viewport_size()));
+        let reveal = last.read(cx).replace(current) != current;
+        let hit = {
+            let layout = layout.clone();
+            move |point| match layout.index_for_position(point) {
+                Ok(index) => (index, false),
+                Err(index) => (index, point.x > layout.bounds().left()),
+            }
         };
+        let down = hit.clone();
+        let release = hit.clone();
+        fn dragging(s: &mut Studio) -> Option<&mut Draft> {
+            let draft = s.details.as_mut()?;
+            (draft.tattoo.is_none() && draft.field == 3 && draft.fields[3].dragging)
+                .then_some(draft)
+        }
+        div()
+            .relative()
+            .min_h(px(76.))
+            .accessible_selection(input.anchor.unwrap_or(cursor), cursor)
+            .accessible_text_run(layout.clone(), 0..input.text.len(), false)
+            .accessible_text_scroll(scroll.clone(), end_of_row)
+            .child(text)
+            .when(active, |d| {
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            let Some(origin) = notes_origin(&layout, cursor, end_of_row) else {
+                                return;
+                            };
+                            let caret = Bounds::new(origin, size(px(2.), layout.line_height()));
+                            if selected.is_none() {
+                                window.paint_quad(fill(caret, rgb(ui::ACCENT_BORDER)));
+                            }
+                            // Follow the caret on edits without resetting manual scroll on repaint.
+                            if reveal {
+                                let viewport = scroll.bounds();
+                                let delta = (viewport.top() - caret.top()).max(px(0.))
+                                    + (viewport.bottom() - caret.bottom()).min(px(0.));
+                                if delta != px(0.) {
+                                    scroll.set_offset(scroll.offset() + point(px(0.), delta));
+                                    window.request_animation_frame();
+                                }
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    let Some(draft) = s.details.as_mut().filter(|d| d.tattoo.is_none()) else {
+                        return;
+                    };
+                    if draft.field != 3 {
+                        draft.focus(3);
+                    }
+                    draft.notes.preferred_x = None;
+                    draft.notes.end_of_row = false;
+                    let input = &mut draft.fields[3];
+                    if e.click_count >= 2 {
+                        input.select(0, input.text.len());
+                    } else {
+                        let (index, end) = down(e.position);
+                        draft.notes.end_of_row = end;
+                        let anchor = if e.modifiers.shift {
+                            input.anchor.unwrap_or(input.cursor)
+                        } else {
+                            index
+                        };
+                        input.select(anchor, index);
+                        input.dragging = true;
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                let Some(draft) = dragging(s) else { return };
+                let input = &mut draft.fields[3];
+                if e.pressed_button != Some(MouseButton::Left) {
+                    input.dragging = false;
+                    return;
+                }
+                let (index, end) = hit(e.position);
+                if input.cursor != index || draft.notes.end_of_row != end {
+                    draft.notes.end_of_row = end;
+                    input.select(input.anchor.unwrap_or(input.cursor), index);
+                    input.dragging = true;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |s, _, _, _| {
+                    if let Some(draft) = dragging(s) {
+                        draft.fields[3].dragging = false;
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseUpEvent, _, cx| {
+                    if let Some(draft) = dragging(s) {
+                        let input = &mut draft.fields[3];
+                        let (index, end) = release(e.position);
+                        draft.notes.end_of_row = end;
+                        input.select(input.anchor.unwrap_or(input.cursor), index);
+                        cx.notify();
+                    }
+                }),
+            )
+    }
+
+    pub(super) fn details_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let draft = self.details.as_mut().unwrap();
+        let ink = draft.tattoo.is_some();
+        let labels = draft.labels();
+        // Two introductory children precede the field rows.
+        let scroll = review_scroll(window, cx, labels.len(), draft.field + 2);
         let mut form = col()
-            .w(px(580.))
+            .w_full()
+            .max_w(px(580.))
             .p_4()
             .child(
                 div()
@@ -375,29 +608,68 @@ impl Studio {
             }));
         for (field, label) in labels.iter().enumerate() {
             let active = field == draft.field;
-            let mut value = draft.text(field).to_owned();
-            if active && !draft.selected {
-                value.insert(draft.cursor, '▏');
+            let input = &draft.fields[field];
+            let multiline = field == 3 && !ink;
+            let content = if multiline {
+                Self::notes_input(input, &mut draft.notes, active, scroll.clone(), window, cx)
+            } else {
+                input
+                    .render("", active, cx, |s| {
+                        let draft = s.details.as_mut()?;
+                        Some(&mut draft.fields[draft.field])
+                    })
+                    .min_h(rems(1.))
+                    .text_sm()
             }
+            .when(!active || multiline, |d| {
+                d.on_accessible_selection(cx.listener(
+                    move |s, &(anchor, caret): &(usize, usize), _, cx| {
+                        if let Some(draft) = &mut s.details
+                            && field < draft.labels().len()
+                        {
+                            draft.focus(field);
+                            draft.fields[field].select(anchor, caret);
+                            cx.notify();
+                        }
+                    },
+                ))
+            });
             form = form.child(
-                col().gap_1().child(note(*label)).child(
+                col().flex_none().gap_1().child(note(*label)).child(
                     div()
                         .id(("project-detail", field))
-                        .cursor_pointer()
+                        .accessible_name(*label)
+                        .accessible_value(draft.text(field).to_owned())
+                        .accessible_multiline(multiline)
+                        .accessible_focused(active)
+                        .on_accessible_value(cx.listener(move |s, text: &SharedString, _, cx| {
+                            if let Some(draft) = &mut s.details
+                                && field < draft.labels().len()
+                            {
+                                draft.focus(field);
+                                draft.select_all();
+                                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                                s.message = draft.edit(&text, false, false);
+                                cx.notify();
+                            }
+                        }))
+                        .cursor_text()
                         .border_1()
                         .rounded_md()
                         .px_3()
                         .py_2()
-                        .min_h(px(if field == 3 && !ink { 96. } else { 38. }))
-                        .border_color(rgb(if active { 0xff78cf } else { 0x665966 }))
-                        .bg(rgb(if active && draft.selected {
-                            ACTIVE
+                        .min_h(px(if multiline { 96. } else { 38. }))
+                        .border_color(rgb(if active {
+                            ui::FOCUS_RING
                         } else {
-                            PANEL
+                            ui::BORDER_STRONG
                         }))
-                        .child(value)
+                        .bg(rgb(PANEL))
+                        .child(content)
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(draft) = s.details.as_mut() {
+                            if let Some(draft) = s.details.as_mut()
+                                && draft.field != field
+                            {
                                 draft.focus(field);
                             }
                             cx.notify();
@@ -420,24 +692,257 @@ impl Studio {
                 cx,
             ));
         col()
+            .accessible_scope()
             .flex_1()
             .min_h_0()
             .items_center()
             .child(
-                div()
-                    .id("details-scroll")
+                form.id("details-scroll")
+                    .track_scroll(&scroll)
                     .overflow_y_scroll()
                     .flex_1()
-                    .min_h_0()
-                    .child(form),
+                    .min_h_0(),
             )
-            .child(actions.w(px(580.)).pb_3())
+            .child(actions.w_full().max_w(px(580.)).pb_3())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Draft;
+
+    #[cfg(all(feature = "ui-tests", debug_assertions))]
+    #[gpui::test]
+    fn accessible_details_validate_replacements_and_reveal_focus(cx: &mut gpui::TestAppContext) {
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut studio = super::Studio::blank(cx.focus_handle());
+            studio.focus.focus(window, cx);
+            studio.path = Some("pack.vcloth".into());
+            studio.show_details(false);
+            studio
+        });
+        view.simulate_resize(gpui::size(gpui::px(800.), gpui::px(360.)));
+        view.simulate_keystrokes("shift-tab");
+        view.run_until_parked();
+        let controls = view.update(|window, _| window.accessible_controls());
+        let cap = controls
+            .iter()
+            .find(|c| c.focused && c.name.contains("size cap"))
+            .unwrap();
+        assert!(cap.writable);
+        for input in ["1.25", "bad"] {
+            view.simulate_event(gpui::AccessibleRequest {
+                selection: None,
+                id: cap.id,
+                focus: false,
+                value: Some(input.into()),
+            });
+        }
+        editor.update(view, |studio, _| {
+            let draft = studio.details.as_ref().unwrap();
+            assert_eq!(draft.text(super::CAP_FIELD), "1.25");
+            assert!(
+                studio
+                    .review_accessibility()
+                    .unwrap()
+                    .contains("Use digits")
+            );
+            assert_eq!(studio.p.resource_size_cap_bytes, None);
+        });
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn accessible_details_select_replace_and_cancel(cx: &mut gpui::TestAppContext) {
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = super::Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.path = Some("pack.vcloth".into());
+            s.p.details.author = "Mélodie".into();
+            s.p.details.notes = "Line 1\nLine 2".into();
+            s.show_details(false);
+            s
+        });
+        view.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+        view.run_until_parked();
+        let author = |window: &mut gpui::Window, _: &mut gpui::App| {
+            window
+                .accessible_controls()
+                .into_iter()
+                .find(|c| c.name.as_str() == "Author")
+                .unwrap()
+        };
+        let field = view.update(author);
+        assert_eq!(field.selection, Some((8, 8)));
+        assert!(!field.text_positions.is_empty());
+        view.simulate_event(gpui::AccessibleRequest {
+            id: field.id,
+            focus: false,
+            value: None,
+            selection: Some(gpui::AccessibleSelection {
+                text: field.value.unwrap(),
+                anchor: 1,
+                caret: 3,
+                scroll_to_top: None,
+            }),
+        });
+        let selected = view.update(author);
+        assert!(selected.focused);
+        assert_eq!(selected.selection, Some((1, 3)));
+        view.simulate_keystrokes("a shift-left ctrl-x ctrl-v");
+        assert_eq!(view.update(author).value.unwrap().as_str(), "Malodie");
+        view.simulate_keystrokes("home shift-right shift-right");
+        assert_eq!(view.update(author).selection, Some((0, 2)));
+        view.simulate_keystrokes("delete tab tab shift-left z");
+        editor.update(view, |s, _| {
+            let draft = s.details.as_ref().unwrap();
+            assert_eq!(draft.text(1), "lodie");
+            assert_eq!(draft.text(3), "Line 1\nLine z");
+            assert_eq!(s.p.details.author, "Mélodie");
+        });
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| {
+            assert!(s.details.is_none());
+            assert_eq!(s.p.details.author, "Mélodie");
+            assert_eq!(s.p.details.notes, "Line 1\nLine 2");
+        });
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn notes_select_across_lines_by_pointer_and_accessibility(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point, px};
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = super::Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.path = Some("pack.vcloth".into());
+            s.p.details.notes = format!("été\n{}", "wrapped words ".repeat(11));
+            s.show_details(false);
+            s
+        });
+        view.simulate_resize(gpui::size(px(1280.), px(900.)));
+        view.run_until_parked();
+        let notes = |window: &mut gpui::Window, _: &mut gpui::App| {
+            window
+                .accessible_controls()
+                .into_iter()
+                .find(|c| c.name.as_str() == "Notes")
+                .unwrap()
+        };
+        let field = view.update(notes);
+        assert!(field.text_rows.len() >= 3);
+        let start = |i: usize| {
+            let row = &field.text_rows[i];
+            point(
+                field.text_positions[row.positions.start].1 + px(1.),
+                row.bounds.center().y,
+            )
+        };
+        let first = start(0);
+        let second = start(1);
+        let third = start(2);
+        view.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
+        view.simulate_mouse_move(second, MouseButton::Left, Modifiers::default());
+        view.simulate_mouse_up(second, MouseButton::Left, Modifiers::default());
+        assert_eq!(view.update(notes).selection, Some((0, "été\n".len())));
+        view.simulate_mouse_down(third, MouseButton::Left, Modifiers::shift());
+        view.simulate_mouse_up(third, MouseButton::Left, Modifiers::shift());
+        assert_eq!(
+            view.update(notes).selection,
+            Some((0, field.text_rows[2].start))
+        );
+        view.simulate_keystrokes("home shift-up");
+        assert_eq!(
+            view.update(notes).selection,
+            Some((field.text_rows[2].start, field.text_rows[1].start))
+        );
+        view.simulate_keystrokes("end shift-home");
+        assert_eq!(
+            view.update(notes).selection,
+            Some((field.text_rows[2].start, field.text_rows[1].start))
+        );
+        view.simulate_keystrokes("ctrl-home down down");
+        let wrapped = field.text_rows[2].start;
+        assert_eq!(view.update(notes).selection, Some((wrapped, wrapped)));
+        view.simulate_keystrokes("ctrl-end");
+        let end = field.value.as_ref().unwrap().len();
+        assert_eq!(view.update(notes).selection, Some((end, end)));
+        view.simulate_event(gpui::AccessibleRequest {
+            id: field.id,
+            focus: false,
+            value: None,
+            selection: Some(gpui::AccessibleSelection {
+                text: field.value.unwrap(),
+                anchor: 2,
+                caret: 6,
+                scroll_to_top: None,
+            }),
+        });
+        assert_eq!(view.update(notes).selection, Some((2, 6)));
+        view.simulate_keystrokes("z");
+        assert!(view.update(notes).value.unwrap().starts_with("ézwrapped"));
+        view.simulate_resize(gpui::size(px(800.), px(360.)));
+        // TestWindow has no animation-frame callback for caret scroll after a resize.
+        view.update(|window, cx| window.draw(cx).clear());
+        let resized = view.update(notes);
+        assert!(resized.focused);
+        assert_eq!(resized.selection, Some((3, 3)));
+        view.simulate_event(gpui::AccessibleRequest {
+            id: resized.id,
+            focus: false,
+            value: Some("a\n".repeat(80).into()),
+            selection: None,
+        });
+        view.update(|window, cx| window.draw(cx).clear());
+        let long = view.update(notes);
+        assert_eq!(long.selection, Some((160, 160)));
+        assert_eq!(long.text_rows.len(), 81);
+        assert!(
+            !long.text_rows.last().unwrap().positions.is_empty(),
+            "Last row {:?}, field {:?}, visible {:?}",
+            long.text_rows.last(),
+            long.bounds,
+            long.visible_text,
+        );
+        view.simulate_keystrokes("ctrl-home");
+        view.update(|window, cx| window.draw(cx).clear());
+        let long = view.update(notes);
+        assert!(!long.text_rows.first().unwrap().positions.is_empty());
+        view.simulate_keystrokes("tab shift-tab");
+        assert!(view.update(notes).focused);
+        view.simulate_keystrokes("escape");
+        editor.update(view, |s, _| assert!(s.p.details.notes.starts_with("été\n")));
+    }
+
+    #[test]
+    fn tattoo_price_preserves_selection_when_replacement_is_invalid() {
+        let mut draft = Draft::for_project(&Default::default(), false);
+        draft.tattoo = Some(0);
+        draft.focus(3);
+        draft.fields[3].set_text("12345");
+        draft.fields[3].select(4, 1);
+        assert!(draft.insert("bad", false, false).is_err());
+        assert_eq!(draft.fields[3].selection(), Some((1, 4)));
+        assert_eq!(draft.text(3), "12345");
+        draft.insert("0", false, false).unwrap();
+        assert_eq!(draft.text(3), "105");
+        assert_eq!(draft.fields[3].cursor, 2);
+    }
+
+    #[test]
+    fn details_announce_the_active_field_and_value() {
+        let mut draft = Draft::for_project(&Default::default(), true);
+        assert!(draft.accessibility("").contains("size cap"));
+        draft.focus(1);
+        draft.fields[1].set_text("Éloïse");
+        assert!(draft.accessibility("").contains("Author. Éloïse."));
+        draft.tattoo = Some(0);
+        assert!(
+            draft
+                .accessibility("")
+                .contains("Tattoo details. Collection")
+        );
+    }
 
     #[test]
     fn editing_only_the_cap_preserves_the_saved_author() -> anyhow::Result<()> {
@@ -462,29 +967,33 @@ mod tests {
             fields: Default::default(),
             tattoo: None,
             field: 0,
-            cursor: 0,
-            selected: false,
+            notes: Default::default(),
         };
         draft.insert("A🎨", false, false).unwrap();
         draft.insert("", true, false).unwrap();
-        assert_eq!(draft.fields[0], "A");
-        draft.selected = true;
+        assert_eq!(draft.text(0), "A");
+        draft.select_all();
         assert!(draft.insert("bad\nname", false, false).is_err());
-        assert_eq!(draft.fields[0], "A");
+        assert_eq!(draft.text(0), "A");
         draft.focus(3);
+        draft.insert("e\u{301}👩‍💻", false, false).unwrap();
+        draft.insert("", true, false).unwrap();
+        assert_eq!(draft.text(3), "e\u{301}");
+        draft.fields[3].select(0, 0);
+        draft.insert("", false, true).unwrap();
+        assert_eq!(draft.text(3), "");
         draft.insert("Line one\nLine two", false, false).unwrap();
         assert!(draft.insert(&"x".repeat(4097), false, false).is_err());
-        assert_eq!(draft.fields[3], "Line one\nLine two");
+        assert_eq!(draft.text(3), "Line one\nLine two");
     }
     #[test]
     fn tattoo_details_validation() -> anyhow::Result<()> {
         use crate::tattoo;
         let mut draft = Draft {
-            fields: ["ink".into(), "".into(), "".into(), "100".into(), "".into()],
+            fields: ["ink", "", "", "100", ""].map(crate::ui::TextInput::new),
             tattoo: Some(0),
-            cursor: 0,
             field: 0,
-            selected: false,
+            notes: Default::default(),
         };
         let spec = tattoo::TattooSpec::default();
         let auto = draft.tattoo_values(&spec)?;
@@ -495,7 +1004,7 @@ mod tests {
         draft.focus(2);
         draft.insert("4294967296", false, false)?;
         assert!(draft.tattoo_values(&spec).is_err());
-        draft.selected = true;
+        draft.select_all();
         draft.insert("500", false, false)?;
         let changed = draft.tattoo_values(&spec)?;
         assert_eq!(changed.collection.as_deref(), Some("new_group"));

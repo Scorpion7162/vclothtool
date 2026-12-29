@@ -70,18 +70,18 @@ pub(crate) fn eps_for_height(ref_height: f64) -> f64 {
     (1e-7 * ref_height).max(1e-9)
 }
 
-/// Sort in place so callers can also read the extrema from the slice.
+/// Select the rounded order statistic in place. Other entries remain unordered.
 pub(super) fn quantile(values: &mut [f64], q: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_by(f64::total_cmp);
     let idx = ((values.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
-    values[idx.min(values.len() - 1)]
+    *values.select_nth_unstable_by(idx, f64::total_cmp).1
 }
 
 fn surface_distances_mm(a: &Surface, b: &Surface, b_bvh: &TriBvh) -> (f64, f64) {
-    let mut dists = Vec::with_capacity(a.positions.len() + a.triangles.len());
+    let mut dists =
+        Vec::with_capacity(a.positions.len() + 4 * (a.triangles.len() - a.degenerate_faces));
     for &p in &a.positions {
         if let Some(hit) = b_bvh.nearest(b, p, |_| true) {
             dists.push(hit.dist_sq.sqrt() * 1000.0);
@@ -106,7 +106,7 @@ fn surface_distances_mm(a: &Surface, b: &Surface, b_bvh: &TriBvh) -> (f64, f64) 
         }
     }
     let p95 = quantile(&mut dists, 0.95);
-    let max = dists.last().copied().unwrap_or(0.0);
+    let max = dists.iter().copied().max_by(f64::total_cmp).unwrap_or(0.0);
     (p95, max)
 }
 
@@ -192,6 +192,16 @@ pub(crate) fn prepare_mapped(
     anchors: &[(u32, [f64; 3])],
     eps: f64,
 ) -> Result<BodyPair> {
+    prepare_mapped_with_bvh(source, target, anchors, eps, None)
+}
+
+fn prepare_mapped_with_bvh(
+    source: Surface,
+    target: Surface,
+    anchors: &[(u32, [f64; 3])],
+    eps: f64,
+    existing_target_bvh: Option<TriBvh>,
+) -> Result<BodyPair> {
     ensure!(
         anchors.len() == source.positions.len(),
         "Anchor count must match source vertex count"
@@ -241,7 +251,7 @@ pub(crate) fn prepare_mapped(
     }
 
     let source_bvh = TriBvh::build(&source);
-    let target_bvh = TriBvh::build(&target);
+    let target_bvh = existing_target_bvh.unwrap_or_else(|| TriBvh::build(&target));
     let proxy_bvh = TriBvh::build(&proxy);
 
     let (fwd_p95, fwd_max) = surface_distances_mm(&proxy, &target, &target_bvh);
@@ -269,24 +279,16 @@ pub(crate) fn prepare_mapped(
     })
 }
 
-/// Smooth vertex displacements on a surface graph (2-4 Jacobi iterations, §6.3).
-fn smooth_displacements(
-    disps: &mut [DVec3],
-    adj: &[Vec<(usize, f64)>],
-    pinned: &[bool],
-    iterations: usize,
-    lambda: f64,
-) {
-    let n = disps.len();
-    let d0: Vec<DVec3> = disps.to_vec();
-    // Precompute row-normalized clamped inverse rest edge weights.
-    let weights: Vec<Vec<(usize, f64)>> = (0..n)
-        .map(|i| {
-            let nbrs = &adj[i];
+/// Rest edge weights stay constant through registration and continuation steps.
+fn smoothing_weights(adj: &[Vec<(usize, f64)>]) -> Vec<Vec<(usize, f64)>> {
+    let mut lens = Vec::new();
+    adj.iter()
+        .map(|nbrs| {
             if nbrs.is_empty() {
                 return Vec::new();
             }
-            let mut lens: Vec<f64> = nbrs.iter().map(|&(_, l)| l).collect();
+            lens.clear();
+            lens.extend(nbrs.iter().map(|&(_, l)| l));
             let med = quantile(&mut lens, 0.5).max(1e-9);
             let min_len = 0.25 * med;
             let raw: Vec<(usize, f64)> = nbrs
@@ -300,11 +302,26 @@ fn smooth_displacements(
                 raw.into_iter().map(|(j, w)| (j, w / sum)).collect()
             }
         })
-        .collect();
+        .collect()
+}
 
-    let mut cur = d0.clone();
-    let mut next = vec![DVec3::ZERO; n];
-    for _ in 0..iterations {
+/// Smooth vertex displacements on a surface graph (2-4 Jacobi iterations, §6.3).
+fn smooth_displacements(
+    disps: &mut [DVec3],
+    weights: &[Vec<(usize, f64)>],
+    pinned: &[bool],
+    iterations: usize,
+    lambda: f64,
+) {
+    let n = disps.len();
+    let d0 = disps.to_vec();
+    let mut scratch = vec![DVec3::ZERO; n];
+    for pass in 0..iterations {
+        let (cur, next) = if pass % 2 == 0 {
+            (&disps[..], &mut scratch[..])
+        } else {
+            (&scratch[..], &mut disps[..])
+        };
         for i in 0..n {
             if pinned[i] || weights[i].is_empty() {
                 next[i] = if pinned[i] { DVec3::ZERO } else { d0[i] };
@@ -316,9 +333,10 @@ fn smooth_displacements(
             }
             next[i] = (d0[i] + avg * lambda) / (1.0 + lambda);
         }
-        std::mem::swap(&mut cur, &mut next);
     }
-    disps.copy_from_slice(&cur);
+    if iterations % 2 != 0 {
+        disps.copy_from_slice(&scratch);
+    }
 }
 
 fn region_stats(surface: &Surface) -> [(DVec3, DVec3, bool); NUM_REGIONS] {
@@ -358,7 +376,7 @@ fn register_one_way(
 ) -> Result<Vec<(u32, [f64; 3])>> {
     let src_stats = region_stats(src);
     let dst_stats = region_stats(dst);
-    let adj = build_adjacency(&src.positions, &src.triangles);
+    let weights = smoothing_weights(&build_adjacency(&src.positions, &src.triangles));
     let pinned = vec![false; src.positions.len()];
 
     // §4 step 6: seed source positions by region-local centroid translation + clamped extent ratios.
@@ -402,12 +420,14 @@ fn register_one_way(
 
     // §4 step 7: up to 20 region-restricted nearest-triangle iterations.
     let max_step = 0.030; // 30 mm per iteration
+    let mut normals = vec![DVec3::ZERO; pos.len()];
+    let mut disps = vec![DVec3::ZERO; pos.len()];
+    let mut next_pos = vec![DVec3::ZERO; pos.len()];
     for _iter in 0..20 {
-        let cur_surf = Surface::new(pos.clone(), src.triangles.clone(), src.regions.clone(), eps);
-        let mut proposed = pos.clone();
+        Surface::compute_vertex_normals(&pos, &src.triangles, eps, &mut normals, |_, _, _| {});
         for i in 0..pos.len() {
             let p = pos[i];
-            let n = cur_surf.vertex_normals[i];
+            let n = normals[i];
             let s_reg = src.regions[i];
             let filter = |fi: u32| -> bool {
                 let d_reg = dst.face_region(fi, [1.0 / 3.0; 3]);
@@ -419,29 +439,23 @@ fn register_one_way(
                 }
                 true
             };
-            if let Some(hit) = dst_bvh.nearest(dst, p, filter) {
+            let proposed = if let Some(hit) = dst_bvh.nearest(dst, p, filter) {
                 let mut delta = hit.point - p;
                 let len = delta.length();
                 if len > max_step {
                     delta *= max_step / len;
                 }
-                proposed[i] = p + delta * 0.35;
-            }
+                p + delta * 0.35
+            } else {
+                p
+            };
+            disps[i] = proposed - src.positions[i];
         }
         // Apply 2 smoothing passes to displacement from original source body.
-        let mut disps: Vec<DVec3> = proposed
-            .iter()
-            .zip(&src.positions)
-            .map(|(&p, &s)| p - s)
-            .collect();
-        smooth_displacements(&mut disps, &adj, &pinned, 2, 0.35);
-
-        let mut next_pos: Vec<DVec3> = src
-            .positions
-            .iter()
-            .zip(&disps)
-            .map(|(&s, &d)| s + d)
-            .collect();
+        smooth_displacements(&mut disps, &weights, &pinned, 2, 0.35);
+        for i in 0..pos.len() {
+            next_pos[i] = src.positions[i] + disps[i];
+        }
 
         // Backtrack flips if any valid face inverted.
         let mut alpha = 1.0;
@@ -464,7 +478,7 @@ fn register_one_way(
             .zip(&next_pos)
             .map(|(&a, &b)| a.distance(b))
             .fold(0.0_f64, f64::max);
-        pos = next_pos;
+        std::mem::swap(&mut pos, &mut next_pos);
         if max_change < 0.00005 {
             break; // 0.05 mm stop criterion
         }
@@ -491,7 +505,7 @@ pub(crate) fn register_automatic(source: Surface, target: Surface, eps: f64) -> 
     let target_bvh = TriBvh::build(&target);
 
     let fwd_anchors = register_one_way(&source, &target, &target_bvh, eps)?;
-    let mut pair = prepare_mapped(source, target, &fwd_anchors, eps)?;
+    let mut pair = prepare_mapped_with_bvh(source, target, &fwd_anchors, eps, Some(target_bvh))?;
 
     // Reverse registration for round-trip drift check (§4 step 7: initial p95 <= 5 mm).
     let rev_anchors = register_one_way(&pair.target, &pair.source, &pair.source_bvh, eps)?;
@@ -712,6 +726,7 @@ struct ContactSolver<'a> {
     garment: &'a Surface,
     bindings: &'a Bindings,
     alpha: &'a [f64],
+    group_faces: &'a [Vec<usize>],
     clearance_m: f64,
     eps: f64,
     enhanced: bool,
@@ -735,6 +750,7 @@ impl ContactSolver<'_> {
             garment,
             bindings,
             alpha,
+            group_faces,
             clearance_m,
             eps,
             enhanced,
@@ -745,27 +761,16 @@ impl ContactSolver<'_> {
         let max_passes = if enhanced { 12 } else { 4 };
         let max_cum = 0.015; // 15 mm cumulative cap relative to goal (§6.4)
 
-        // Precompute incident garment faces per group for local flip/collapse guard.
-        let mut group_faces: Vec<Vec<usize>> = vec![Vec::new(); ng];
-        for (fi, &tri) in garment.triangles.iter().enumerate() {
-            if !garment.valid_face[fi] {
-                continue;
-            }
-            for &v in &tri {
-                let g = bindings.seams.group_of[v as usize];
-                if group_faces[g].last().copied() != Some(fi) {
-                    group_faces[g].push(fi);
-                }
-            }
-        }
-
+        let mut accum = vec![DVec3::ZERO; ng];
+        let mut counts = vec![0usize; ng];
+        let mut relaxed = Vec::new();
         for _pass in 0..max_passes {
             if cancel.load(AtomicOrdering::Acquire) {
                 bail!("Fit cancelled");
             }
             let mut any_moved = false;
-            let mut accum = vec![DVec3::ZERO; ng];
-            let mut counts = vec![0usize; ng];
+            accum.fill(DVec3::ZERO);
+            counts.fill(0);
 
             // Vertex samples
             for g in 0..ng {
@@ -841,33 +846,34 @@ impl ContactSolver<'_> {
                 }
             }
 
-            let mut deltas: Vec<DVec3> = (0..ng)
-                .map(|g| {
-                    if counts[g] > 0 {
-                        let d = accum[g] / counts[g] as f64;
-                        let l = d.length();
-                        if l > max_step { d * (max_step / l) } else { d }
-                    } else {
-                        DVec3::ZERO
-                    }
-                })
-                .collect();
+            for g in 0..ng {
+                accum[g] = if counts[g] > 0 {
+                    let d = accum[g] / counts[g] as f64;
+                    let l = d.length();
+                    if l > max_step { d * (max_step / l) } else { d }
+                } else {
+                    DVec3::ZERO
+                };
+            }
 
             // Optional weak neighbor pass on corrections (0.1) in enhanced mode.
-            if enhanced {
-                let orig_d = deltas.clone();
+            let deltas = if enhanced {
+                relaxed.clone_from(&accum);
                 for g in 0..ng {
                     if alpha[g] <= 1e-9 || bindings.seams.adjacency[g].is_empty() {
                         continue;
                     }
                     let mut avg = DVec3::ZERO;
                     for &(nbr, _) in &bindings.seams.adjacency[g] {
-                        avg += orig_d[nbr];
+                        avg += accum[nbr];
                     }
                     avg /= bindings.seams.adjacency[g].len() as f64;
-                    deltas[g] = orig_d[g] * 0.9 + avg * 0.1;
+                    relaxed[g] = accum[g] * 0.9 + avg * 0.1;
                 }
-            }
+                &relaxed
+            } else {
+                &accum
+            };
 
             // Apply one common correction per seam group with cumulative cap and flip/collapse guard.
             for g in 0..ng {
@@ -959,7 +965,23 @@ pub(crate) fn solve_garment(
     let mut positions = garment.positions.clone();
     let mut prev_goal = vec![DVec3::ZERO; bindings.seams.members.len()];
 
+    let weights = smoothing_weights(&bindings.seams.adjacency);
+    // Precompute incident garment faces per group for local flip/collapse guard.
+    let mut group_faces: Vec<Vec<usize>> = vec![Vec::new(); bindings.seams.members.len()];
+    for (fi, &tri) in garment.triangles.iter().enumerate() {
+        if !garment.valid_face[fi] {
+            continue;
+        }
+        for &v in &tri {
+            let g = bindings.seams.group_of[v as usize];
+            if group_faces[g].last().copied() != Some(fi) {
+                group_faces[g].push(fi);
+            }
+        }
+    }
+
     let contact = ContactSolver {
+        group_faces: &group_faces,
         garment,
         bindings,
         alpha: &alpha,
@@ -968,13 +990,15 @@ pub(crate) fn solve_garment(
         enhanced: settings.enhanced_contact,
         cancel,
     };
+    let mut snapshot = Vec::new();
     for step in 1..=substeps {
         if cancel.load(AtomicOrdering::Acquire) {
             bail!("Fit cancelled");
         }
         let t = step as f64 / substeps as f64;
+        let intermediate;
         let step_proxy = if step == substeps {
-            pair.proxy.clone()
+            &pair.proxy
         } else {
             let interp: Vec<DVec3> = pair
                 .source
@@ -987,19 +1011,20 @@ pub(crate) fn solve_garment(
                 valid_step(&pair.source, &interp, eps),
                 "Intermediate body collapsed or inverted at step {step}/{substeps}"
             );
-            Surface::new(
+            intermediate = Surface::new(
                 interp,
                 pair.source.triangles.clone(),
                 pair.source.regions.clone(),
                 eps,
-            )
+            );
+            &intermediate
         };
 
-        let mut goal = transport_displacements(garment, &step_proxy, bindings, &alpha)?;
-        smooth_displacements(&mut goal, &bindings.seams.adjacency, &pinned, 4, 0.35);
+        let mut goal = transport_displacements(garment, step_proxy, bindings, &alpha)?;
+        smooth_displacements(&mut goal, &weights, &pinned, 4, 0.35);
 
         // Apply increment with flip/collapse backtracking by halves up to 6 times (§6.3).
-        let base_pos = positions.clone();
+        snapshot.clone_from(&positions);
         let mut scale = 1.0;
         let mut accepted = false;
         for _bt in 0..7 {
@@ -1009,7 +1034,7 @@ pub(crate) fn solve_garment(
                 }
                 let inc = (goal[g] - prev_goal[g]) * scale;
                 for &v in members {
-                    positions[v] = base_pos[v] + inc;
+                    positions[v] = snapshot[v] + inc;
                 }
             }
             if valid_step(garment, &positions, eps) {
@@ -1031,15 +1056,17 @@ pub(crate) fn solve_garment(
         }
 
         // Contact pass: intermediate proxy for intermediate steps, actual target for final step.
-        let goal_snapshot = positions.clone();
+        if settings.enhanced_contact {
+            snapshot.clone_from(&positions);
+        }
         let step_bvh;
         let (target, bvh) = if step == substeps {
             (&pair.target, &pair.target_bvh)
         } else {
-            step_bvh = TriBvh::build(&step_proxy);
-            (&step_proxy, &step_bvh)
+            step_bvh = TriBvh::build(step_proxy);
+            (step_proxy, &step_bvh)
         };
-        contact.solve_mvp_contact(&mut positions, &goal_snapshot, target, bvh)?;
+        contact.solve_mvp_contact(&mut positions, &snapshot, target, bvh)?;
     }
 
     Ok(positions)

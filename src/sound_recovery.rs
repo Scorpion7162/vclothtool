@@ -30,10 +30,11 @@ enum Edit {
     Flags { added: u32 },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Evidence<'a> {
     Sound(&'a str),
     Flags(u32),
+    Conflict,
 }
 
 #[derive(Clone, Copy)]
@@ -82,59 +83,61 @@ pub fn recovery_plan(items: &[Item], source: &Path, mode: Recovery) -> Result<Re
     Ok(plan)
 }
 
-fn compare(items: &[Item], reference: &[Item], mode: Recovery) -> Result<RecoveryPlan> {
+fn compare<'a>(items: &'a [Item], reference: &'a [Item], mode: Recovery) -> Result<RecoveryPlan> {
     let mut plan = RecoveryPlan::default();
     let mut wanted = HashSet::new();
     let mut candidates = HashMap::new();
     let mut hashes = HashMap::new();
-    let mut fingerprint = |i: &Item| -> Result<_> {
+    let mut fingerprint = |i: &'a Item| -> Result<_> {
         crate::progress::checkpoint()?;
         let hash = if let Some(hash) = hashes.get(&i.model) {
             *hash
         } else {
             let hash = digest(&i.model)?;
-            hashes.insert(i.model.clone(), hash);
+            hashes.insert(&i.model, hash);
             hash
         };
-        Ok((i.gender.clone(), i.slot.clone(), hash))
+        Ok((&i.gender, &i.slot, hash))
     };
     for (index, item) in items.iter().enumerate() {
         if mode.eligible(item) {
             wanted.insert((&item.gender, &item.slot));
             let key = fingerprint(item)?;
-            candidates.entry(key).or_insert_with(Vec::new).push(index);
+            let (rows, _) = candidates.entry(key).or_insert_with(|| (Vec::new(), None));
+            rows.push(index);
         }
     }
     // Include default values so a conflicting assignment cannot win by scan order.
-    let mut evidence = HashMap::new();
     for item in reference {
         if item.reserved_drawable || !wanted.contains(&(&item.gender, &item.slot)) {
             continue;
         }
         let key = fingerprint(item)?;
-        if candidates.contains_key(&key) {
-            evidence
-                .entry(key)
-                .or_insert_with(HashSet::new)
-                .insert(match mode {
-                    Recovery::Audio => Evidence::Sound(item.behavior.sound()),
-                    Recovery::Flags => Evidence::Flags(item.behavior.flags),
-                });
+        if let Some((_, evidence)) = candidates.get_mut(&key) {
+            let value = match mode {
+                Recovery::Audio => Evidence::Sound(item.behavior.sound()),
+                Recovery::Flags => Evidence::Flags(item.behavior.flags),
+            };
+            if *evidence.get_or_insert(value) != value {
+                *evidence = Some(Evidence::Conflict);
+            }
         }
     }
-    for (key, rows) in candidates {
-        let Some(options) = evidence.get(&key) else {
+    let known = pack::flags::options()
+        .iter()
+        .fold(0, |mask, (_, bit)| mask | bit);
+    for (rows, evidence) in candidates.into_values() {
+        let Some(value) = evidence else {
             plan.missing += rows.len();
             continue;
         };
-        if options.len() != 1 {
-            plan.conflicts += rows.len();
-            continue;
-        }
-        let value = *options.iter().next().unwrap();
         for item in rows {
             let behavior = &items[item].behavior;
             let edit = match value {
+                Evidence::Conflict => {
+                    plan.conflicts += 1;
+                    continue;
+                }
                 Evidence::Sound("none" | "hash_00000000" | "") => {
                     plan.missing += 1;
                     continue;
@@ -148,9 +151,6 @@ fn compare(items: &[Item], reference: &[Item], mode: Recovery) -> Result<Recover
                     continue;
                 }
                 Evidence::Flags(flags) => {
-                    let known = pack::flags::options()
-                        .iter()
-                        .fold(0, |mask, (_, bit)| mask | bit);
                     let added = flags & known & !behavior.flags;
                     if added == 0 {
                         plan.unchanged += 1;
@@ -187,7 +187,12 @@ fn sound_recovery_requires_consensus_and_preserves_other_behavior() -> Result<()
     source.behavior.audio = Some("shoe_high_heels".into());
     let mut items = vec![item, source.clone()];
     assert_eq!(
-        compare(&items, &[silent, source.clone()], Recovery::Audio)?.conflicts,
+        compare(
+            &items,
+            &[silent, source.clone(), source.clone()],
+            Recovery::Audio
+        )?
+        .conflicts,
         1
     );
     let mut other = source.clone();

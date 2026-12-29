@@ -132,33 +132,38 @@ pub(super) fn compare(
             let Some(local) = ours.get(key) else {
                 continue;
             };
-            let mut shared = rows
-                .keys()
-                .filter_map(|key| local.get(key).map(|row| (key, *row)));
-            let (index, variation, issue) =
-                if let Some(((slot, id), (index, variation))) = shared.next() {
-                    let count = shared.count() + 1;
-                    (
-                        index,
-                        variation,
-                        format!(
-                            "{count} shared drawable ID{} including {slot} {id:03}",
-                            if count == 1 { "" } else { "s" }
-                        ),
-                    )
-                } else if active.addon {
-                    // Even disjoint slots write the same collection YMT.
-                    let Some(&(index, variation)) = local.values().next() else {
-                        continue;
-                    };
-                    (
-                        index,
-                        variation,
-                        "both projects write the same collection YMT".to_owned(),
-                    )
-                } else {
+            // Both maps use the same ordering, so probing from the smaller
+            // tab preserves the first collision and the exact count.
+            let (small, large) = if rows.len() <= local.len() {
+                (rows, local)
+            } else {
+                (local, rows)
+            };
+            let mut shared = small.keys().filter(|key| large.contains_key(*key));
+            let (index, variation, issue) = if let Some(key @ (slot, id)) = shared.next() {
+                let (index, variation) = local[key];
+                let count = shared.count() + 1;
+                (
+                    index,
+                    variation,
+                    format!(
+                        "{count} shared drawable ID{} including {slot} {id:03}",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                )
+            } else if active.addon {
+                // Even disjoint slots write the same collection YMT.
+                let Some(&(index, variation)) = local.values().next() else {
                     continue;
                 };
+                (
+                    index,
+                    variation,
+                    "both projects write the same collection YMT".to_owned(),
+                )
+            } else {
+                continue;
+            };
             let item = &active.items[index];
             let remedy = if active.addon {
                 "Use distinct collection names."
@@ -173,7 +178,7 @@ pub(super) fn compare(
                 asset: item.model.clone(),
                 fatal: false,
                 detail: format!(
-                    "Open tab {} · {gender} {collection} · {issue}. {remedy}",
+                    "Open tab conflict · {gender} {collection} · {issue}. {remedy} Other project · {}",
                     path.display()
                 ),
             });
@@ -215,6 +220,7 @@ mod tests {
         b.items[0].slot = "feet".into();
         let found = check(&a, &b);
         assert!(found[0].detail.contains("feet 000") && !found[0].fatal);
+        assert!(found[0].detail.ends_with("other.vcloth"));
         b.items[0].collection = "custom".into();
         assert!(check(&a, &b).is_empty());
         b.items[0].gender = "male".into();
@@ -233,6 +239,24 @@ mod tests {
         b.addon = true;
         assert!(check(&a, &b).is_empty());
     }
+    #[test]
+    fn smaller_tab_reports_its_own_row_in_sorted_collision_order() {
+        let mut a = pack(false, "jbib", "male", 42);
+        a.items.push(pack(false, "jbib", "male", 2).items.remove(0));
+        let mut b = pack(false, "jbib", "male", 2);
+        b.items.push(pack(false, "jbib", "male", 7).items.remove(0));
+        b.items
+            .push(pack(false, "jbib", "male", 42).items.remove(0));
+        for (found, row) in [(check(&a, &b), 1), (check(&b, &a), 0)] {
+            assert_eq!(found[0].item, row);
+            assert!(
+                found[0]
+                    .detail
+                    .contains("2 shared drawable IDs including jbib 002")
+            );
+        }
+    }
+
     #[test]
     fn replacement_model_conflicts_even_when_texture_a_is_missing() {
         let mut sparse = pack(false, "jbib", "male", 42);

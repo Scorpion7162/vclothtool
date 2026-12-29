@@ -19,7 +19,7 @@ fn cleanup_message(stable: bool, count: usize, added: usize, skipped: usize) -> 
 
 pub(crate) struct Pending {
     pub(crate) cleanup: Option<CleanupMapping>,
-    plan: Plan,
+    pub(crate) plan: Plan,
     revision: u64,
     marked: BTreeSet<usize>,
     active: usize,
@@ -112,12 +112,21 @@ impl CleanupMapping {
 }
 
 impl Pending {
+    pub(crate) fn verify_contents(&self, project: &Project) -> Result<()> {
+        ensure!(
+            self.plan.contents == contents(project, &self.marked)?,
+            "Garment files changed during review. Inspect the duplicates again."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn has_impact(&self) -> bool {
+        self.cleanup.as_ref().is_none_or(|mapping| !mapping.merge_groups.is_empty())
+    }
+
     pub(crate) fn report<'a>(&'a self, changes: &'a Rows) -> Result<Export<'a>> {
+        ensure!(self.has_impact(), "No exported duplicates to map.");
         if let Some(mapping) = &self.cleanup {
-            ensure!(
-                !mapping.merge_groups.is_empty(),
-                "No exported duplicates to map."
-            );
             Ok(Export::Cleanup {
                 version: 2,
                 mapping,
@@ -349,7 +358,9 @@ pub(crate) fn plan(
     } else {
         removed.iter().copied().collect()
     };
-    let (protected, outfits) = protected_rows(project, path, Some((&draft.items, &compacted)))?;
+    let (mut protected, outfits) =
+        outfit_protection(project, path, Some((&draft.items, &compacted)))?;
+    protected.extend(blocked.into_keys());
     ensure!(
         removed.is_disjoint(&protected),
         "The merge would reserve a slot used by a saved outfit. Leave that garment unmarked."
@@ -612,95 +623,120 @@ fn impacts(
     Ok((changes, shifted))
 }
 
-impl Studio {
-    pub(crate) fn review_all_duplicates(&mut self) -> Result<()> {
-        ensure!(
-            self.p.addon,
-            "Duplicate cleanup requires an add-on project."
-        );
-        let (mut groups, missing) = audit::cleanup_groups(&self.p.items)?;
-        let mut blocked = build_protection(&self.p)?;
-        let mut unreadable = Vec::new();
-        let mut skip = |i: usize, reason: &'static str| {
-            blocked.insert(i, reason);
-            unreadable.push((bulk::label(&self.p, i), reason.to_owned()));
-        };
-        for i in missing {
-            skip(i, "Model missing or unreadable");
-        }
-        // A broken companion must never be treated as a match. Keep its row
-        // and protect its export address while reviewing independent groups.
-        let mut hashes = HashMap::new();
-        let mut original = BTreeMap::new();
-        for group in &mut groups {
-            for &i in group.iter() {
-                match signature(&self.p.items[i], &mut hashes) {
-                    Ok(hash) => { original.insert(i, hash); }
-                    Err(error) if error.is::<std::io::Error>() => {
-                        progress::checkpoint()?;
-                        skip(i, "Model or companion file missing or unreadable");
-                    }
-                    Err(error) => return Err(error),
+#[derive(Default)]
+pub(crate) struct Cleanup {
+    pub(crate) copies: BTreeMap<usize, usize>,
+    pub(crate) shifted: usize,
+    pub(crate) added: usize,
+    pub(crate) skipped: Rows,
+    pub(crate) changes: Rows,
+    pub(crate) outfits: Rows,
+    pub(crate) pending: Option<Pending>,
+}
+
+fn combined_copies(
+    project: &Project,
+    path: Option<&Path>,
+) -> Result<(bulk::Bulk, BTreeMap<usize, Hash>)> {
+    ensure!(
+        project.addon,
+        "Duplicate cleanup requires an add-on project."
+    );
+    let (mut groups, missing) = audit::cleanup_groups(&project.items)?;
+    let mut blocked = build_protection(project)?;
+    let mut unreadable = Vec::new();
+    let mut skip = |i: usize, reason: &'static str| {
+        blocked.insert(i, reason);
+        unreadable.push((bulk::label(project, i), reason.to_owned()));
+    };
+    for i in missing {
+        skip(i, "Model missing or unreadable");
+    }
+    // A broken companion must never be treated as a match. Keep its row
+    // and protect its export address while reviewing independent groups.
+    let mut hashes = HashMap::new();
+    let mut original = BTreeMap::new();
+    for group in &mut groups {
+        for &i in group.iter() {
+            match signature(&project.items[i], &mut hashes) {
+                Ok(hash) => {
+                    original.insert(i, hash);
                 }
+                Err(error) if error.is::<std::io::Error>() => {
+                    progress::checkpoint()?;
+                    skip(i, "Model or companion file missing or unreadable");
+                }
+                Err(error) => return Err(error),
             }
-            group.retain(|i| original.contains_key(i));
         }
-        groups.retain(|group| group.len() > 1);
-        let (protected, _) = outfit_protection(&self.p, self.path.as_deref(), None)?;
-        let bulk::Bulk {
-            copies,
-            survivors,
-            mut skipped,
-            mapped,
-        } = bulk::plan_cached(&self.p, groups, &protected, &blocked, hashes)?;
-        skipped.extend(unreadable);
-        // stage_cleanup independently re-hashes every proposed pair before
-        // display. Accepting the review checks those files again.
-        self.stage_cleanup(
-            copies,
-            "across the project",
-            Some((survivors, mapped, skipped, original)),
-        )
+        group.retain(|i| original.contains_key(i));
+    }
+    groups.retain(|group| group.len() > 1);
+    let (protected, _) = outfit_protection(project, path, None)?;
+    let mut result = bulk::plan_cached(project, groups, &protected, &blocked, hashes)?;
+    result.skipped.extend(unreadable);
+    Ok((result, original))
+}
+
+impl Cleanup {
+    pub(crate) fn review_id(&self, project: &Project) -> Result<String> {
+        let mut hash = Sha256::new();
+        let contents = self.pending.as_ref().map(|pending| &pending.plan.contents);
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                project,
+                &self.copies,
+                &self.outfits,
+                &self.skipped,
+                contents,
+            ),
+        )?;
+        Ok(format!("{:x}", hash.finalize()))
     }
 
-    pub(crate) fn review_cleanup(
-        &mut self,
-        copies: BTreeMap<usize, usize>,
-        scope: &str,
-    ) -> Result<()> {
-        self.stage_cleanup(copies, scope, None)
-    }
+    // An explicit selection uses only exact copies. Otherwise compare compatible variations.
+    pub(crate) fn prepare(
+        project: &Project,
+        path: Option<&Path>,
+        active: usize,
+        revision: u64,
+        exact: Option<BTreeMap<usize, usize>>,
+    ) -> Result<Self> {
+        let combined = exact.is_none();
+        let (
+            bulk::Bulk {
+                mut copies,
+                survivors,
+                mapped,
+                mut skipped,
+            },
+            original,
+        ) = match exact {
+            Some(copies) => (
+                bulk::Bulk {
+                    copies,
+                    ..Default::default()
+                },
+                BTreeMap::new(),
+            ),
+            None => combined_copies(project, path)?,
+        };
 
-    fn stage_cleanup(
-        &mut self,
-        mut copies: BTreeMap<usize, usize>,
-        scope: &str,
-        bulk: Option<(
-            BTreeMap<usize, Item>,
-            BTreeMap<(usize, usize), usize>,
-            Rows,
-            BTreeMap<usize, Hash>,
-        )>,
-    ) -> Result<()> {
-        let combined = bulk.is_some();
-        let (survivors, mapped, mut skipped, original) = bulk.unwrap_or_default();
         let proposed = copies.len();
         ensure!(
-            self.p.addon,
+            project.addon,
             "Only add-on projects support duplicate cleanup."
         );
         if copies.is_empty() && skipped.is_empty() {
-            self.message = "No removable copies found.".into();
-            return Ok(());
+            return Ok(Self::default());
         }
-        let path = self.path.as_deref();
-        let (mut protected, outfits) = outfit_protection(&self.p, path, None)?;
-        let blocked = build_protection(&self.p)?;
-        let stable = self.p.keep_ids_on_remove;
-        let label =
-            |i: usize| format!("#{} · {}", i + 1, crate::asset_leaf(&self.p.items[i].model));
+        let (mut protected, outfits) = outfit_protection(project, path, None)?;
+        let blocked = build_protection(project)?;
+        let stable = project.keep_ids_on_remove;
+        let label = |i: usize| bulk::label(project, i);
         copies.retain(|&i, _| {
-            let row = &self.p.items[i];
+            let row = &project.items[i];
             let reason = if protected.contains(&i) {
                 "Saved outfit reference"
             } else if let Some(&reason) = blocked.get(&i) {
@@ -713,7 +749,7 @@ impl Studio {
                 && row
                     .tags
                     .iter()
-                    .any(|tag| self.p.removes_tag_from_build(tag))
+                    .any(|tag| project.removes_tag_from_build(tag))
             {
                 "Excluded from export"
             } else {
@@ -723,10 +759,11 @@ impl Studio {
             false
         });
         if copies.is_empty() {
-            self.port_review = Some(crate::port_view::Review::skipped_duplicates(
-                skipped, outfits,
-            ));
-            return Ok(());
+            return Ok(Self {
+                skipped,
+                outfits,
+                ..Self::default()
+            });
         }
         ensure!(
             !combined || copies.len() == proposed,
@@ -735,7 +772,7 @@ impl Studio {
         protected.extend(blocked.into_keys());
         let removed: BTreeSet<_> = copies.keys().copied().collect();
         let marked: BTreeSet<_> = copies.iter().flat_map(|(&a, &b)| [a, b]).collect();
-        let contents = contents(&self.p, &marked)?;
+        let contents = contents(project, &marked)?;
         // The scan and preview can straddle an external save. Compare both
         // sides again before staging, including metadata and companion files.
         let hashes: BTreeMap<_, _> = marked.iter().copied().zip(&contents).collect();
@@ -747,7 +784,7 @@ impl Studio {
             },
             "The proposed copies differ in content or metadata. Inspect the duplicates again."
         );
-        let mut draft = self.p.clone();
+        let mut draft = project.clone();
         let mut added = 0;
         for (i, item) in survivors {
             ensure!(
@@ -765,7 +802,7 @@ impl Studio {
             let mut blanks = BTreeMap::<usize, Item>::new();
             for (&i, &first) in &copies {
                 progress::checkpoint()?;
-                let row = &self.p.items[i];
+                let row = &project.items[i];
                 let blank = match blanks.entry(first) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -783,7 +820,7 @@ impl Studio {
                 keep
             });
         }
-        audit::check_cleanup_ids(&self.p, &draft, &copies)?;
+        audit::check_cleanup_ids(project, &draft, &copies)?;
         let compacted = if stable {
             Vec::new()
         } else {
@@ -791,7 +828,7 @@ impl Studio {
         };
         if !outfits.is_empty() {
             let (checked, layers) =
-                protected_rows(&self.p, path, Some((&draft.items, &compacted)))?;
+                protected_rows(project, path, Some((&draft.items, &compacted)))?;
             ensure!(
                 protected == checked && outfits == layers,
                 "Saved outfits changed during cleanup. Review the duplicates again."
@@ -803,7 +840,7 @@ impl Studio {
             .unwrap_or("project");
         let mut cleanup = CleanupMapping::default();
         let (changes, shifted) = impacts(
-            &self.p,
+            project,
             &draft,
             &removed,
             &protected,
@@ -811,12 +848,88 @@ impl Studio {
             resource,
             Some((&copies, &mapped, &mut cleanup)),
         )?;
-        let keep = copies.get(&self.index).copied().unwrap_or(self.index);
+        let keep = copies.get(&active).copied().unwrap_or(active);
         let index = if stable {
             keep
         } else {
-            keep - copies.range(..keep).count()
+            keep - compacted.partition_point(|&n| n < keep)
         };
+        let completion = cleanup_message(stable, copies.len(), added, skipped.len());
+        Ok(Self {
+            copies,
+            shifted,
+            added,
+            skipped,
+            changes,
+            outfits: outfits.clone(),
+            pending: Some(Pending {
+                cleanup: Some(cleanup),
+                plan: Plan {
+                    merge_layout: Default::default(),
+                    mappings: Vec::new(),
+                    items: draft.items,
+                    index,
+                    scratch,
+                    contents,
+                    protected,
+                    compacted,
+                    outfits,
+                    summary: completion,
+                    changes: Vec::new(),
+                    textures: Vec::new(),
+                },
+                revision,
+                marked,
+                active,
+            }),
+        })
+    }
+}
+
+impl Studio {
+    pub(crate) fn review_all_duplicates(&mut self) -> Result<()> {
+        self.stage_cleanup(None, "across the project")
+    }
+
+    pub(crate) fn review_cleanup(
+        &mut self,
+        copies: BTreeMap<usize, usize>,
+        scope: &str,
+    ) -> Result<()> {
+        self.stage_cleanup(Some(copies), scope)
+    }
+
+    fn stage_cleanup(&mut self, exact: Option<BTreeMap<usize, usize>>, scope: &str) -> Result<()> {
+        let combined = exact.is_none();
+        let Cleanup {
+            copies,
+            shifted,
+            added,
+            changes,
+            skipped,
+            outfits,
+            pending,
+        } = Cleanup::prepare(
+            &self.p,
+            self.path.as_deref(),
+            self.index,
+            self.draft_revision,
+            exact,
+        )?;
+        let Some(pending) = pending else {
+            if skipped.is_empty() {
+                self.message = "No removable copies found.".into();
+            } else {
+                self.port_review = Some(crate::port_view::Review::skipped_duplicates(
+                    skipped, outfits,
+                ));
+            }
+            return Ok(());
+        };
+        let stable = self.p.keep_ids_on_remove;
+        let label = |i: usize| bulk::label(&self.p, i);
+        let draft = &pending.plan;
+        let compacted = &draft.compacted;
         let pairs = copies
             .iter()
             .map(|(&a, &b)| {
@@ -851,31 +964,10 @@ impl Studio {
         } else {
             summary
         };
-        let completion = cleanup_message(stable, count, added, skipped.len());
-        let rows = [pairs, changes, skipped, outfits.clone()];
         self.port_review = Some(crate::port_view::Review::marked_merge(
             summary,
-            rows,
-            Pending {
-                cleanup: Some(cleanup),
-                plan: Plan {
-                    merge_layout: Default::default(),
-                    mappings: Vec::new(),
-                    items: draft.items,
-                    index,
-                    scratch,
-                    contents,
-                    protected,
-                    compacted,
-                    outfits,
-                    summary: completion,
-                    changes: Vec::new(),
-                    textures: Vec::new(),
-                },
-                revision: self.draft_revision,
-                marked,
-                active: self.index,
-            },
+            [pairs, changes, skipped, outfits],
+            pending,
         ));
         Ok(())
     }
@@ -921,24 +1013,24 @@ impl Studio {
     }
 
     pub(crate) fn merge_advanced_duplicates(&mut self) -> Result<()> {
-        let Pending {
-            cleanup,
-            plan,
-            revision,
-            marked,
-            active,
-        } = *self
+        let pending = *self
             .port_review
             .take()
             .and_then(|r| r.merge)
             .context("Review the marked garments first")?;
         ensure!(
-            revision == self.draft_revision
-                && active == self.index
-                && (cleanup.is_some() || marked == self.tools.selected)
-                && plan.contents == contents(&self.p, &marked)?,
+            pending.revision == self.draft_revision
+                && pending.active == self.index
+                && (pending.cleanup.is_some() || pending.marked == self.tools.selected),
             "Project, assets or saved outfit references changed. Review the duplicates again."
         );
+        pending.verify_contents(&self.p)?;
+        let Pending {
+            cleanup,
+            plan,
+            active,
+            ..
+        } = pending;
         plan.verify_outfits(&self.p, self.path.as_deref(), &plan.items)?;
         progress::begin_commit()?;
         self.edit();

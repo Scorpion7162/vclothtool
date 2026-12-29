@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert page["files"]==full["files"][1:2] and page["next_offset"]==2
     called={json.loads(req)["params"].get("name") for req in requests}
     advertised={tool["name"] for tool in replies[1]["result"]["tools"]}
-    assert len(advertised)==len(replies[1]["result"]["tools"])==66, len(advertised)
+    assert len(advertised)==len(replies[1]["result"]["tools"]), "Duplicate MCP tool names"
     def backup_call(name,/,reject=False,**args):
         query=dict(jsonrpc="2.0",id=1,method="tools/call",params=dict(name=name,arguments=args))
         result=json.loads(subprocess.check_output([exe,"--mcp"],input=(json.dumps(query)+"\n").encode(),timeout=60))["result"]
@@ -1732,5 +1732,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert garment_warnings and all("project_level" not in f for f in garment_warnings)
     assert build.get("isError") and not (root/"blocked_makeup").exists()
     print("Project makeup errors stayed separate from garment findings and blocked publication.")
-    assert advertised==called-{None}, (advertised,called)
-    print(f"All {len(advertised)} MCP tools passed. Four targets, file previews, port and ZIP round trip matched actual files.")
+    # test_mcp_agent.py covers the expanded catalogue. Keep all original calls discoverable.
+    legacy = called - {None}
+    assert len(legacy) == 66 and legacy <= advertised, (len(legacy), legacy - advertised)
+    print(f"All {len(legacy)} original MCP tools passed. Four targets, file previews, port and ZIP round trip matched actual files.")

@@ -187,6 +187,60 @@ pub(crate) fn digest(path: &str) -> Result<[u8; 32]> {
 pub(crate) fn resource(path: &str, ext: &str) -> Result<()> {
     resource_size(path, ext).map(|_| ())
 }
+
+// Reject known swapped Legacy containers without classifying unfamiliar versions.
+pub(crate) fn check_legacy_kind(header: &[u8; 16], ext: &str) -> Result<()> {
+    match (ext, u32::from_le_bytes(header[4..8].try_into()?)) {
+        ("ydd", 13) => anyhow::bail!("Expected a YDD model, found a YTD texture dictionary"),
+        ("ytd", 165) => anyhow::bail!("Expected a YTD texture dictionary, found a drawable"),
+        _ => Ok(()),
+    }
+}
+
+fn legacy_sizes(header: &[u8; 16]) -> (u64, u64) {
+    let system = crate::preview::page_size(u32::from_le_bytes(header[8..12].try_into().unwrap()));
+    let graphics = crate::preview::page_size(u32::from_le_bytes(header[12..].try_into().unwrap()));
+    (system, system + graphics)
+}
+
+pub(crate) fn legacy_version_warning(header: &[u8; 16]) -> Option<String> {
+    let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    (!matches!(version, 13 | 165)).then(|| {
+        format!("Unrecognised RSC7 version {version}. Confirm the target game edition before using this asset.")
+    })
+}
+
+// RSC7 uses two 28-bit page address spaces. Bound work even for forged headers.
+pub(crate) fn check_legacy_stream(reader: impl Read, header: &[u8; 16]) -> Result<()> {
+    let (system, expected) = legacy_sizes(header);
+    anyhow::ensure!(system >= 64, "Missing system pages");
+    let pages = flate2::read::DeflateDecoder::new(reader).take(expected.min(512 << 20) + 1);
+    let actual = crate::progress::copy(pages, std::io::sink())?;
+    anyhow::ensure!(actual <= 512 << 20, "Resource exceeds the 512 MiB validation limit");
+    anyhow::ensure!(actual >= expected, "Truncated resource");
+    anyhow::ensure!(actual == expected, "Resource exceeds its declared size");
+    Ok(())
+}
+
+// On a preview size rejection the decoder has not read any compressed bytes.
+pub(crate) fn check_legacy_decode<T>(
+    header: &[u8; 16],
+    decoded: &Result<T>,
+    reader: impl Read,
+) -> Result<Option<String>> {
+    let warning = legacy_version_warning(header);
+    let Err(error) = decoded else { return Ok(warning) };
+    if let Some(warning) = warning {
+        return Ok(Some(format!("{warning} Legacy preview could not decode it ({error}).")));
+    }
+    let (_, expected) = legacy_sizes(header);
+    if expected <= crate::preview::MAX_RESOURCE_BYTES {
+        anyhow::bail!("Invalid Legacy payload ({error})");
+    }
+    check_legacy_stream(reader, header).map_err(|e| anyhow::anyhow!("Invalid Legacy payload ({e})"))?;
+    Ok(Some("Compressed payload checked. Preview and content checks skipped above 256 MiB. Inspect this asset in game.".into()))
+}
+
 fn resource_size(path: &str, ext: &str) -> Result<u64> {
     let p = Path::new(path);
     anyhow::ensure!(
@@ -201,6 +255,7 @@ fn resource_size(path: &str, ext: &str) -> Result<u64> {
         &header[..4] == b"RSC7" && size > 16,
         "Invalid Legacy RSC7 header or missing payload"
     );
+    check_legacy_kind(&header, ext)?;
     Ok(size)
 }
 
@@ -422,6 +477,7 @@ impl Inspection {
                 bytes.len() > 16 && bytes.starts_with(b"RSC7"),
                 "Invalid Legacy RSC7 header or missing payload"
             );
+            check_legacy_kind(bytes[..16].try_into()?, ext)?;
             Ok(bytes)
         })();
         drop(f);
@@ -449,21 +505,25 @@ impl Inspection {
         }
         // Only the interactive workload passes saved summaries. Do not add
         // these hits to MEMO, which is also used by builds and verification.
-        if let Some(hit) = summaries.and_then(|index| index.get(&key)) {
+        let header = bytes[..16].try_into().unwrap();
+        if let Some(hit) = summaries.and_then(|index| index.get(&key))
+            && legacy_version_warning(&header).is_none()
+        {
             let _hit = crate::profile::span("summary.hit");
             let mut hit = hit.clone();
             hit.size = size;
             return hit.with_limits(limit);
         }
-        let resource = crate::preview::Resource::decode_audit(
-            &bytes[16..],
-            bytes[..16].try_into().unwrap(),
-            ext,
-        );
+        let resource = crate::preview::Resource::decode_audit(&bytes[16..], header, ext);
+        let warning = match check_legacy_decode(&header, &resource, &bytes[16..]) {
+            Ok(warning) => warning,
+            Err(error) => return Self::evaluate(path, ext, limit, Err(error)),
+        };
         let audited = crate::preview::AuditedResource {
             size: bytes.len() as u64,
             hash: resource.is_ok().then_some(hash),
             resource,
+            warning,
         };
         let result = Self::evaluate(path, ext, limit, Ok(audited));
         if result.cacheable() {
@@ -482,6 +542,7 @@ impl Inspection {
     ) -> Self {
         let mut maps = None;
         let mut mesh = None;
+        let mut warning = None;
         let (size, hash, issue) = match opened {
             Err(e) => (
                 0,
@@ -492,7 +553,10 @@ impl Inspection {
                 )),
             ),
             Ok(audited) => {
-                let issue = if ext == "ytd" {
+                warning = audited.warning;
+                let issue = if warning.is_some() && audited.resource.is_err() {
+                    None
+                } else if ext == "ytd" {
                     match audited.resource.and_then(|(res, _)| {
                         let _t = crate::profile::span("texture.quality");
                         crate::preview::Texture::inspect_quality(&res)
@@ -529,7 +593,7 @@ impl Inspection {
                 (audited.size, audited.hash, issue)
             }
         };
-        Self {
+        let mut result = Self {
             watchable: false,
             size,
             hash,
@@ -538,7 +602,19 @@ impl Inspection {
             mesh,
             maps,
         }
-        .with_limits(limit)
+        .with_limits(limit);
+        if let Some(mut text) = warning {
+            if !result.advice_only && let Some((_, issue)) = result.issue {
+                text.push(' ');
+                text.push_str(&issue);
+            }
+            if ext == "ytd" && let Some(file) = Path::new(path).file_name() {
+                text = format!("{} · {text}", file.to_string_lossy());
+            }
+            result.issue = Some((false, text));
+            result.advice_only = false;
+        }
+        result
     }
 }
 
@@ -944,6 +1020,10 @@ pub fn page(p: &Project, offset: u64, limit: u64, fatal: Option<bool>) -> Result
     collect_page(p, offset, limit, fatal, |_| {})
 }
 
+pub(crate) fn valid(p: &Project, errors: u64) -> bool {
+    errors == 0 && (!p.items.is_empty() || !p.tattoos.is_empty() || !p.makeup.is_empty())
+}
+
 fn collect_page(
     p: &Project,
     offset: u64,
@@ -978,8 +1058,7 @@ fn collect_page(
         }
         page.total += 1;
     })?;
-    page.valid =
-        page.errors == 0 && (!p.items.is_empty() || !p.tattoos.is_empty() || !p.makeup.is_empty());
+    page.valid = valid(p, page.errors);
     let end = offset.saturating_add(page.findings.len() as u64);
     page.next_offset = (end < page.total).then_some(end);
     Ok(page)
@@ -1525,7 +1604,7 @@ fn visit<'a>(
                     "First-person masks require add-on head or eye props.".into(),
                 );
             }
-            if let Err(err) = i.clone().set_first_person_mask(Some(mask.clone())) {
+            if let Err(err) = mask.validate(i) {
                 add(None, None, true, format!("First-person mask · {err}"))
             }
             let _asset = crate::profile::span("first_person.assets");
@@ -1534,14 +1613,9 @@ fn visit<'a>(
             }
         }
         let timecycle = crate::profile::span("first_person.timecycle");
-        match i.first_person_timecycle(0) {
+        match i.first_person_timecycles() {
             Err(err) => add(None, None, true, format!("First-person timecycle · {err}")),
-            Ok(_)
-                if !p.addon
-                    && i.tags
-                        .iter()
-                        .any(|t| t.starts_with("first-person-timecycle:")) =>
-            {
+            Ok(effects) if !p.addon && !effects.is_empty() => {
                 add(
                     None,
                     None,
@@ -1726,19 +1800,18 @@ fn visit<'a>(
 
 pub fn write_report(path: &Path, findings: &[Finding], warnings: &[String]) -> Result<()> {
     let _t = crate::profile::span("report.export");
-    use std::io::{BufWriter, Write};
+    anyhow::ensure!(
+        path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")),
+        "Choose a .json filename for the validation report."
+    );
     #[derive(serde::Serialize)]
     struct Report<'a> {
         findings: &'a [Finding],
         import: &'a [String],
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    {
-        let mut writer = BufWriter::new(staged.as_file_mut());
+    replace_report(path, |file| {
+        use std::io::{BufWriter, Write};
+        let mut writer = BufWriter::new(file);
         serde_json::to_writer_pretty(
             &mut writer,
             &Report {
@@ -1747,7 +1820,23 @@ pub fn write_report(path: &Path, findings: &[Finding], warnings: &[String]) -> R
             },
         )?;
         writer.flush()?;
-    }
+        Ok(())
+    })
+}
+
+pub(crate) fn write_text_report(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    replace_report(path, |file| Ok(file.write_all(text.as_bytes())?))
+        .with_context(|| format!("Could not save report to {}", path.display()))
+}
+
+fn replace_report(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write(staged.as_file_mut())?;
     // Windows readers may briefly hold the destination without FILE_SHARE_DELETE.
     // Retry the same atomic replacement. Never remove the previous report.
     #[cfg(windows)]
@@ -1776,7 +1865,7 @@ struct Usage {
 #[derive(serde::Serialize)]
 pub struct ServerReport {
     pub report: String,
-    conflicts: Vec<String>,
+    pub(crate) conflicts: Vec<String>,
     server_bytes: u64,
     planned_bytes: u64,
     server_ymts: usize,
@@ -1873,15 +1962,15 @@ impl Inventory {
                     "Shared drawable {prefix}^{slot} #{n} (server and project)"
                 ));
             }
-            let indices = server.union(&project).copied().collect::<Vec<_>>();
-            let count = indices.len();
+            let mut count = 0usize;
+            let mut tex = 0usize;
+            for index in server.union(&project) {
+                count += 1;
+                tex += usage.textures.get(index).map_or(1, BTreeSet::len);
+            }
             if count == 0 {
                 continue;
             }
-            let tex: usize = indices
-                .iter()
-                .map(|i| usage.textures.get(i).map_or(1, BTreeSet::len))
-                .sum();
             let prop = slot.starts_with("p_");
             if prop {
                 *props.entry(prefix.clone()).or_insert(0) += count;
@@ -2008,6 +2097,87 @@ pub fn server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_legacy_payloads_are_blockers_even_above_the_preview_limit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(crate::FREEMODE_ZIP))?;
+        for (file, ext) in [("jbib_000_u.ydd", "ydd"), ("jbib_diff_000_a_uni.ytd", "ytd")] {
+            let path = tmp.path().join(file);
+            let mut bytes = [0; 128];
+            archive.by_name(&format!("mp_f_freemode_01/{file}"))?.read_exact(&mut bytes)?;
+            std::fs::write(&path, bytes)?;
+            let info = Inspection::read(path.to_str().unwrap(), ext, 1024.into(), false);
+            assert!(info.issue.is_some_and(|(fatal, msg)| fatal && msg.contains("Invalid Legacy payload")));
+            bytes[8..12].copy_from_slice(&((1u32 << 17) | 15).to_le_bytes());
+            bytes[12..16].copy_from_slice(&(1u32 << 27).to_le_bytes());
+            assert_eq!(legacy_sizes(bytes[..16].try_into()?).1, (256 << 20) + 512);
+            std::fs::write(&path, bytes)?;
+            for len in [128, (8 << 20) + 1] {
+                File::options().write(true).open(&path)?.set_len(len)?;
+                let result = Inspection::read(path.to_str().unwrap(), ext, 1024.into(), false);
+                assert!(result.issue.is_some_and(|(fatal, msg)| fatal && msg.contains("Invalid Legacy payload")));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unfamiliar_legacy_version_gets_one_warning_even_with_muted_advice() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(crate::FREEMODE_ZIP))?;
+        let path = tmp.path().join("shirt.ytd");
+        let mut bytes = Vec::new();
+        archive.by_name("mp_f_freemode_01/jbib_diff_000_a_uni.ytd")?.read_to_end(&mut bytes)?;
+        bytes[4..8].copy_from_slice(&999u32.to_le_bytes());
+        std::fs::write(&path, bytes)?;
+        let mut cache = CheckCache { texture_limit: 1.into(), ..Default::default() };
+        let (fatal, msg) = cache.inspect(path.to_str().unwrap(), "ytd", true).unwrap();
+        assert!(!fatal && msg.contains("shirt.ytd") && !msg.contains("over 1px"));
+        assert_eq!(msg.matches("RSC7 version").count(), 1);
+        assert!(cache.inspections[0].maps.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn swapped_legacy_models_and_textures_block_export_even_when_advice_is_muted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(crate::FREEMODE_ZIP))?;
+        let model = tmp.path().join("jbib_000_u.ydd");
+        let texture = tmp.path().join("jbib_diff_000_a_uni.ytd");
+        for (name, path) in [
+            ("mp_f_freemode_01/jbib_000_u.ydd", &texture),
+            ("mp_f_freemode_01/jbib_diff_000_a_uni.ytd", &model),
+        ] {
+            std::io::copy(&mut archive.by_name(name)?, &mut File::create(path)?)?;
+        }
+        let project = Project {
+            addon: true,
+            items: vec![crate::pack::Item {
+                gender: "female".into(),
+                slot: "jbib".into(),
+                model: model.to_string_lossy().into_owned(),
+                textures: vec![texture.to_string_lossy().into_owned()],
+                hide_texture_advice: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for interactive in [false, true] {
+            let (issues, _) = scan_project(&project, interactive)?;
+            for (variation, expected) in [(None, "Expected a YDD"), (Some(0), "Expected a YTD")] {
+                assert!(issues.iter().any(|issue| {
+                    issue.fatal && issue.variation == variation && issue.detail.contains(expected)
+                }));
+            }
+        }
+        assert!(resource(model.to_str().unwrap(), "ydd").is_err());
+        File::options().write(true).open(&texture)?.set_len((8 << 20) + 1)?;
+        let large = Inspection::read(texture.to_str().unwrap(), "ytd", 1024.into(), false);
+        assert!(large.issue.is_some_and(|(fatal, msg)| fatal && msg.contains("Expected a YTD")));
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn report_handles_temporary_and_persistent_reader_locks() -> Result<()> {
@@ -2491,6 +2661,22 @@ mod tests {
             r#"{"item":0,"asset":"hat.ydd","fatal":true,"detail":"missing"}"#,
         )?;
         assert!(!legacy.project_level);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_report_writes_preserve_the_existing_file() -> Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let report = dir.path().join("report.txt");
+        write_text_report(&report, "previous")?;
+        assert!(write_report(&report, &[], &[]).is_err());
+        assert!(replace_report(&report, |file| {
+            file.write_all(b"partial")?;
+            anyhow::bail!("disk full")
+        }).is_err());
+        assert_eq!(std::fs::read_to_string(&report)?, "previous");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 
@@ -3304,6 +3490,7 @@ fn exact_matches<'a>(
 
 /// Replacement IDs address independent base-game drawables. Identical model
 /// bytes do not make those overrides interchangeable.
+#[cfg(test)]
 pub(crate) fn merge_for_export(
     items: &[crate::pack::Item],
     marked: &BTreeSet<usize>,
@@ -3414,9 +3601,10 @@ pub(crate) fn apply_model_merge(
     merged: crate::pack::Item,
 ) -> usize {
     items[active] = merged;
+    let mut removed = marked.iter().copied().peekable();
     let mut position = 0;
     items.retain(|_| {
-        let keep = position == active || !marked.contains(&position);
+        let keep = removed.next_if_eq(&position).is_none() || position == active;
         position += 1;
         keep
     });
@@ -3490,17 +3678,15 @@ pub(crate) fn merge_cached(
     };
     let key = identity(&result)?;
     let mut tags: std::collections::HashSet<_> = items[active].tags.iter().collect();
-    let texture_key = |item: &crate::pack::Item, index: usize| -> Result<_> {
-        let modifier = item
-            .first_person_timecycle(index)?
-            .map(|v| (v.name.to_owned(), v.intensity.to_bits()));
+    let texture_key = |row: usize, index: usize, modifier: Option<(String, u32)>| -> Result<_> {
+        let item = &items[row];
         Ok((
             cached(&item.textures[index])?,
             modifier,
-            item.shop_entries.get(&index).cloned(),
+            item.shop_entries.get(&index),
             item.build_ytd_limits.get(&index).copied(),
             item.build_ytd_encoding.get(&index).copied(),
-            item.texture_label(index).map(str::to_owned),
+            item.texture_label(index),
         ))
     };
     let mut textures = HashMap::new();
@@ -3517,8 +3703,19 @@ pub(crate) fn merge_cached(
             model_pin |= item.textures.is_empty();
         }
     }
+    // Parse each garment's variation tags once, even for large unsplit imports.
+    let stale_effects = result.textures.is_empty()
+        && result.tags.iter().any(|t| t.starts_with("first-person-timecycle:"));
+    let effects = if result.textures.is_empty() {
+        BTreeMap::new()
+    } else {
+        items[active].first_person_timecycles()?
+    };
     for i in 0..result.textures.len() {
-        let entry = textures.entry(texture_key(&result, i)?).or_insert(i);
+        let modifier = effects
+            .get(&i)
+            .map(|v| (v.name.to_owned(), v.intensity.to_bits()));
+        let entry = textures.entry(texture_key(active, i, modifier)?).or_insert(i);
         // Repeated active variations stay in place. Prefer the pinned copy.
         if result.keep_preview == Some(i) {
             *entry = i;
@@ -3588,9 +3785,15 @@ pub(crate) fn merge_cached(
             }
         }
         let source = index;
+        if item.textures.is_empty() {
+            continue;
+        }
+        let effects = item.first_person_timecycles()?;
         for (i, tex) in item.textures.iter().enumerate() {
+            let effect = effects.get(&i);
+            let modifier = effect.map(|v| (v.name.to_owned(), v.intensity.to_bits()));
             let index = *textures
-                .entry(texture_key(item, i)?)
+                .entry(texture_key(source, i, modifier)?)
                 .or_insert(result.textures.len());
             record(source, i, index);
             if item.keep_preview == Some(i) {
@@ -3618,9 +3821,14 @@ pub(crate) fn merge_cached(
                 if let Some(&encoding) = item.build_ytd_encoding.get(&i) {
                     result.build_ytd_encoding.insert(index, encoding);
                 }
-                if let Some(effect) = item.first_person_timecycle(i)? {
-                    result
-                        .set_first_person_timecycle(index, Some((effect.name, effect.intensity)))?;
+                if let Some(effect) = effect {
+                    if stale_effects {
+                        // A textureless import can have a stale tag for this index.
+                        result.set_first_person_timecycle(index, Some((effect.name, effect.intensity)))?;
+                    } else {
+                        // The source was validated above and the new index is fresh.
+                        result.tags.push(effect.tag(index));
+                    }
                 }
             }
         }

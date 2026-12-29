@@ -261,9 +261,15 @@ pub(crate) fn write_snapshot(
 // extraction so a repeated name cannot silently replace an earlier entry.
 fn verify_entry_count(file: &mut fs::File, offset: u64, expected: usize) -> Result<()> {
     file.seek(SeekFrom::Start(offset))?;
-    for _ in 0..expected {
+    // The variable-length fields usually fit in the same buffer as the next
+    // header. Avoid a separate OS read and seek for every tiny asset.
+    let mut directory = io::BufReader::with_capacity(64 * 1024, file);
+    for index in 0..expected {
+        if index % 1024 == 0 {
+            crate::progress::checkpoint()?;
+        }
         let mut header = [0u8; 46];
-        file.read_exact(&mut header)?;
+        directory.read_exact(&mut header)?;
         ensure!(
             &header[..4] == b"PK\x01\x02",
             "Invalid ZIP central directory"
@@ -272,10 +278,10 @@ fn verify_entry_count(file: &mut fs::File, offset: u64, expected: usize) -> Resu
             .into_iter()
             .map(|i| i64::from(u16::from_le_bytes([header[i], header[i + 1]])))
             .sum();
-        file.seek(SeekFrom::Current(skip))?;
+        directory.seek_relative(skip)?;
     }
     let mut signature = [0; 4];
-    file.read_exact(&mut signature)?;
+    directory.read_exact(&mut signature)?;
     ensure!(
         matches!(&signature, b"PK\x05\x06" | b"PK\x06\x06"),
         "Duplicate ZIP entry or malformed central directory"
@@ -522,8 +528,10 @@ pub(crate) fn unpack_durty(path: &Path, scratch: &Path, inspect: bool) -> Result
         };
         let mut out = fs::File::create_new(&dest)?;
         ensure!(
-            io::copy(&mut entry.by_ref().take(size + 1), &mut out)? == size,
-            "Incorrect archive entry size"
+            io::copy(&mut entry.by_ref().take(size + 1), &mut out)
+                .with_context(|| extraction_error(&name))?
+                == size,
+            "Incorrect archive entry size for {name}"
         );
         if project {
             save = Some(dest);
@@ -708,15 +716,29 @@ fn native_zip_detection_rejects_multiple_sources() -> Result<()> {
     Ok(())
 }
 
+fn extraction_error(name: &str) -> String {
+    format!("Cannot extract {name}. Check free space and try a fresh copy of the archive")
+}
+
+fn read_zip(file: &fs::File, source: Option<&Path>) -> Result<ZipArchive<fs::File>> {
+    ZipArchive::new(file.try_clone()?).with_context(|| {
+        let name = source
+            .and_then(Path::file_name)
+            .unwrap_or_else(|| std::ffi::OsStr::new("the inner ZIP"))
+            .to_string_lossy();
+        format!("Cannot read {name}. Download the ZIP again or create a new one")
+    })
+}
+
 fn extract_archive(
     path: &Path,
     destination: &Path,
     gender: &str,
     outer_bytes: u64,
     outer_entries: usize,
-) -> Result<(tempfile::TempDir, Contents)> {
+) -> Result<(project::ImportStage, Contents)> {
     let mut file = fs::File::open(path)?;
-    let mut zip = ZipArchive::new(file.try_clone()?)?;
+    let mut zip = read_zip(&file, (outer_entries == 0).then_some(path))?;
     ensure!(zip.len() <= MAX_ENTRIES, "Too many ZIP entries");
     verify_entry_count(&mut file, zip.central_directory_start(), zip.len())?;
     ensure!(
@@ -771,7 +793,7 @@ fn extract_archive(
                 .context("Missing project name")?,
         )?;
     }
-    let stage = tempfile::tempdir_in(parent(destination))?;
+    let stage = project::ImportStage::archive(destination)?;
     let extracted = stage.path().join("extracted");
     fs::create_dir(&extracted)?;
     let mut names = BTreeSet::new();
@@ -979,8 +1001,10 @@ fn extract_archive(
                 .open(&target)?;
             let size = file.size();
             ensure!(
-                io::copy(&mut file.by_ref().take(size + 1), &mut output)? == size,
-                "Incorrect ZIP entry size"
+                io::copy(&mut file.by_ref().take(size + 1), &mut output)
+                    .with_context(|| extraction_error(&name))?
+                    == size,
+                "Incorrect ZIP entry size for {name}"
             );
             if target
                 .extension()
@@ -1029,6 +1053,10 @@ fn extract_archive(
     }
     drop(zip);
     drop(names);
+    drop(split_paths);
+    drop(split);
+    // Keep the receipt locked until the import no longer needs this extraction.
+    stage.reclaim(stage.path());
     if wrapper {
         return extract_archive(
             &stage.path().join("payload.zip"),
@@ -1045,15 +1073,16 @@ fn extract_archive(
     if loose {
         // Keep converted overlays under the archive stage until save_import
         // has copied them into the managed project, including wrapped ZIPs.
-        let generated = tempfile::tempdir_in(stage.path())?;
+        let generated = stage.path().join("overlays");
+        fs::create_dir(&generated)?;
         let mut makeup = Default::default();
         let (items, warnings) = crate::pack::scan_with_artwork(
             &[extracted],
             gender,
             None,
-            Some((&mut makeup, Some(generated.path()))),
+            Some((&mut makeup, Some(&generated))),
         )?;
-        let _ = generated.keep();
+        stage.reclaim(stage.path());
         let female = if items.is_empty() {
             gender == "female"
         } else {
@@ -1160,10 +1189,12 @@ fn extract_archive(
 }
 
 /// Hold extracted assets until the caller has staged the combined project.
+pub(crate) type MergeScratch = (tempfile::TempDir, Option<tempfile::NamedTempFile>);
+
 pub fn merge_source(
     path: &Path,
     destination: &Path,
-) -> Result<(Project, Vec<String>, Option<tempfile::TempDir>)> {
+) -> Result<(Project, Vec<String>, Option<MergeScratch>)> {
     if !path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
@@ -1172,7 +1203,9 @@ pub fn merge_source(
     }
     let (stage, contents) = extract_archive(path, destination, "male", 0, 0)?;
     let project = match contents {
-        Contents::Editable(project, warnings) => return Ok((project, warnings, Some(stage))),
+        Contents::Editable(project, warnings) => {
+            return Ok((project, warnings, Some(stage.into_scratch())));
+        }
         Contents::Resource => None,
         Contents::Project(p) => Some(p),
     };
@@ -1181,10 +1214,10 @@ pub fn merge_source(
         if paired.is_dir() {
             fs::rename(paired, stage.path().join("counterparts"))?;
         }
-        return Ok((project, Vec::new(), Some(stage)));
+        return Ok((project, Vec::new(), Some(stage.into_scratch())));
     }
     let (project, warnings) = read_resource(&stage.path().join("extracted"), stage.path(), "male")?;
-    Ok((project, warnings, Some(stage)))
+    Ok((project, warnings, Some(stage.into_scratch())))
 }
 
 fn read_resource(folder: &Path, scratch: &Path, gender: &str) -> Result<(Project, Vec<String>)> {
@@ -1399,6 +1432,22 @@ pub(crate) fn export_resource_zip_with_layout(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn central_directory_skips_fields_larger_than_the_buffer() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let mut header = [0u8; 46];
+        header[..4].copy_from_slice(b"PK\x01\x02");
+        header[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
+        header[30..32].copy_from_slice(&128u16.to_le_bytes());
+        file.write_all(&header)?;
+        file.write_all(&vec![0; u16::MAX as usize + 128])?;
+        file.write_all(b"PK\x05\x06")?;
+        verify_entry_count(&mut file, 0, 1)?;
+        file.set_len(file.metadata()?.len() - 1)?;
+        assert!(verify_entry_count(&mut file, 0, 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn zip_prefetch_rejects_same_length_source_change() -> Result<()> {

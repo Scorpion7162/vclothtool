@@ -8,9 +8,10 @@ pub(super) fn schema() -> Value {
     json!({
         "project":path,"destination":path,"tattoo":index,"remove":{"type":"boolean"},
         "name":{"type":"string","pattern":"^[A-Za-z0-9_]{1,48}$"},
-        "folder":{"type":"string","description":"Append PNGs recursively with optional gender and zone folders. Auto YTD only."},"png":path,"template":path,"entry":index,
-        "zone":{"type":"string","enum":["Head","Torso","LeftArm","RightArm","LeftLeg","RightLeg"]},
-        "female":{"type":"boolean"},"position":pair,"scale":pair,"rotation":{"type":"number"},
+        "folder":{"type":"string","minLength":1,"description":"Append PNGs recursively with optional gender and zone folders. Auto YTD only."},"png":path,
+        "template":{"type":"string","description":"Legacy YTD path. Empty regenerates Auto YTD from the PNG and resets the entry to zero."},"entry":index,
+        "zone":{"type":"string","enum":TattooZone::ALL},
+        "female":{"type":"boolean"},"position":pair,"scale":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0,"maximum":1}},"rotation":{"type":"number"},
         "cost":{"type":"integer","minimum":0,"maximum":u32::MAX},"shop":{"type":"boolean"},
         "configs_only":{"type":"boolean","description":"Include this tattoo in selected companion files without a native shop entry."},
         "companion_formats":{"type":"array","uniqueItems":true,"items":{"type":"string","enum":["xn_qb","illenium","esx","rcore","menyoo"]},"description":"Selected companion formats, filtered by project outputs. Empty excludes all companions."},
@@ -18,8 +19,8 @@ pub(super) fn schema() -> Value {
         "collection":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$"},
         "badge":{"type":"boolean","description":"Export a badge without a tattoo shop entry"},
         "uses_tint_color":{"type":"boolean"},
-        "facing":{"type":"string","pattern":"^TATTOO_[A-Za-z0-9_]+$"},
-        "update_group":{"type":"string","pattern":"^[A-Za-z0-9_]*$"},
+        "facing":{"type":["string","null"],"pattern":"^TATTOO_[A-Za-z0-9_]+$","description":"Null restores the zone default."},
+        "update_group":{"type":["string","null"],"pattern":"^[A-Za-z0-9_]*$","description":"Null restores the zone default."},
         "apply_matching_facing":{"type":"boolean","description":"Copy the selected tattoo explicit facing to unresolved tattoos with the same Durty facing code"},
         "apply_matching_update_group":{"type":"boolean","description":"Copy the selected tattoo explicit update group to unresolved tattoos with the same Durty update code"},
         "shop_id":{"type":"integer","minimum":0,"maximum":u32::MAX},
@@ -107,8 +108,8 @@ pub(super) fn run(args: &Value) -> Result<Value> {
                 && e.entry.is_none()
                 && e.name.is_none()
                 && e.shop_id.is_none()
-                && e.facing.is_none()
-                && e.update_group.is_none()
+                && args.get("facing").is_none()
+                && args.get("update_group").is_none()
                 && e.labels.is_none(),
             "Folder import creates new designs from PNG names. Omit individual artwork settings."
         );
@@ -183,6 +184,9 @@ pub(super) fn run(args: &Value) -> Result<Value> {
             d.png = v;
         }
         if let Some(v) = e.template {
+            if v.is_empty() {
+                d.entry = 0;
+            }
             d.template = v;
         }
         if let Some(v) = e.entry {
@@ -209,9 +213,11 @@ pub(super) fn run(args: &Value) -> Result<Value> {
                 "Expected a TATTOO_ facing"
             );
             d.spec.facing = Some(facing);
+        } else if args.get("facing").is_some() {
+            d.spec.facing = None;
         }
-        if let Some(group) = e.update_group {
-            d.spec.update_group = Some(group);
+        if args.get("update_group").is_some() {
+            d.spec.update_group = e.update_group;
         }
         if e.shop.is_some() || e.badge == Some(true) {
             d.spec.configs_only = false;

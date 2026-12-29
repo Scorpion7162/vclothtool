@@ -24,6 +24,8 @@ pub(super) fn schema() -> Value {
         "skin_highlights":{"type":"string","enum":["Soft","Matte","Original"]},
         "panorama":path,
         "flat_maps":flag,"only_active":flag,"heel":flag,"hair":flag,"tint":flag,
+        "hide_default_ped":{"type":"boolean","description":"Hide the bundled character when no custom body is visible."},
+        "bulk_only":{"type":"boolean","description":"Keep additional garments marked without previewing them."},
         "highlight_missing":flag,"floor":flag,
         "pinned_floor":{"type":"number","description":"Desktop fitting grid height in model coordinates. Enables the grid."},
         "bodies":{"type":"array","maxItems":outfit::MAX_BODIES,"items":{"type":"object","additionalProperties":false,
@@ -62,8 +64,8 @@ struct Body {
 #[serde(deny_unknown_fields)]
 struct Request {
     #[serde(rename = "project")]
-    _project: String,
-    destination: PathBuf,
+    _project: Option<String>,
+    destination: Option<PathBuf>,
     alternate: Option<usize>,
     lod: Option<usize>,
     #[serde(default)]
@@ -81,6 +83,10 @@ struct Request {
     pinned_floor: Option<f32>,
     #[serde(default)]
     only_active: bool,
+    #[serde(default)]
+    hide_default_ped: bool,
+    #[serde(default)]
+    bulk_only: bool,
     #[serde(default)]
     heel: bool,
     #[serde(default)]
@@ -109,8 +115,11 @@ struct Request {
 }
 
 pub(super) fn save(args: &Value, items: &[Item]) -> Result<Value> {
-    let request: Request = serde_json::from_value(args.clone())?;
-    let path = &request.destination;
+    let path = std::path::Path::new(
+        args["destination"]
+            .as_str()
+            .context("Expected destination")?,
+    );
     crate::grzy::local(path)?;
     ensure!(
         path.extension()
@@ -118,6 +127,25 @@ pub(super) fn save(args: &Value, items: &[Item]) -> Result<Value> {
             && !path.try_exists()?,
         "Choose a new .voutfit file"
     );
+    let scene = scene(args, items)?;
+    outfit::save_new(path, items, &scene)?;
+    Ok(
+        json!({"destination":path,"item":scene.index,"layers":scene.selected.len(),"hidden":scene.hidden_layers.len(),
+            "bodies":scene.base.len(),"hidden_bodies":scene.hidden_bodies.len()}),
+    )
+}
+
+pub(super) fn panorama(file: &std::path::Path) -> Result<std::sync::Arc<HdrPanorama>> {
+    crate::grzy::local(file)?;
+    ensure!(
+        crate::project::store::unlinked(file)?.is_some_and(|m| m.is_file()),
+        "Choose a local HDR or EXR file"
+    );
+    Ok(std::sync::Arc::new(HdrPanorama::open(file)?))
+}
+
+pub(super) fn scene(args: &Value, items: &[Item]) -> Result<Scene> {
+    let request: Request = serde::Deserialize::deserialize(args)?;
     ensure!(
         request.layers.len() <= 31,
         "Use at most 31 additional garments"
@@ -136,7 +164,10 @@ pub(super) fn save(args: &Value, items: &[Item]) -> Result<Value> {
     let active_texture = check(request.item, request.texture)?;
     let item = &items[request.item];
     let model = super::render_model(item, args)?;
-    if request.lod.is_some() || request.alternate.is_some() || request.entry != 0 {
+    // Inline scenes decode during composition. Saved presets also need a preflight.
+    if request.destination.is_some()
+        && (request.lod.is_some() || request.alternate.is_some() || request.entry != 0)
+    {
         let texture = item.textures.get(active_texture).map(std::path::Path::new);
         Preview::load_at(model, texture, request.lod, request.entry)?;
     }
@@ -151,16 +182,7 @@ pub(super) fn save(args: &Value, items: &[Item]) -> Result<Value> {
         (Some("Game"), None) => LightingPreset::Game,
         _ => anyhow::bail!("Choose one lighting preset or an hour from 0 to 23"),
     };
-    let panorama = if let Some(file) = request.panorama {
-        crate::grzy::local(&file)?;
-        ensure!(
-            crate::project::store::unlinked(&file)?.is_some_and(|m| m.is_file()),
-            "Choose a local HDR or EXR file"
-        );
-        Some(std::sync::Arc::new(HdrPanorama::open(&file)?))
-    } else {
-        None
-    };
+    let panorama = request.panorama.as_deref().map(panorama).transpose()?;
     let floor = request.floor.unwrap_or(request.pinned_floor.is_some());
     ensure!(
         request.pinned_floor.is_none_or(|z| floor && z.is_finite()),
@@ -168,17 +190,22 @@ pub(super) fn save(args: &Value, items: &[Item]) -> Result<Value> {
     );
     let mut scene = Scene {
         appearance: Appearance {
-            lighting: Lighting { preset, panorama, skin_highlights: request.skin_highlights },
+            lighting: Lighting {
+                preset,
+                panorama,
+                skin_highlights: request.skin_highlights,
+            },
             flat_maps: request.flat_maps,
             highlight_missing: request.highlight_missing,
             floor,
             pinned_floor: request.pinned_floor,
             only_active: request.only_active,
+            hide_default_ped: request.hide_default_ped,
+            bulk_only: request.bulk_only,
             skeleton: request.skeleton,
             preview_rules: request.preview_rules,
             reduce_clipping: request.reduce_clipping,
             render_mode: request.render_mode,
-            ..Default::default()
         },
         index: request.item,
         alt: request.alternate.map_or(0, |n| n + 1),
@@ -214,6 +241,8 @@ pub(super) fn save(args: &Value, items: &[Item]) -> Result<Value> {
             <= 31,
         "Use at most 32 visible meshes including the active garment"
     );
+    outfit::validate_camera(scene.camera, scene.pan)?;
+    let mut remaining = outfit::MAX_BODY_TOTAL;
     for (index, body) in request.bodies.into_iter().enumerate() {
         ensure!(body.textures.len() <= 1024, "Too many body textures");
         if let Some(choice) = body.texture {
@@ -223,13 +252,21 @@ pub(super) fn save(args: &Value, items: &[Item]) -> Result<Value> {
             );
             scene.body_choices.insert(index, choice);
         }
+        outfit::body_extension(&body.model)?;
+        for path in &body.textures {
+            outfit::texture_extension(path)?;
+        }
         for source in std::iter::once(&body.model).chain(&body.textures) {
             crate::grzy::local(source)?;
+            let bytes = crate::project::store::unlinked(source)?
+                .filter(|m| m.is_file())
+                .with_context(|| format!("Missing body asset {}", source.display()))?
+                .len();
             ensure!(
-                crate::project::store::unlinked(source)?.is_some_and(|m| m.is_file()),
-                "Missing body asset {}",
-                source.display()
+                bytes <= remaining.min(outfit::MAX_BODY),
+                "Outfit body assets too large"
             );
+            remaining -= bytes;
         }
         if body.hidden {
             scene.hidden_bodies.insert(index);
@@ -239,9 +276,5 @@ pub(super) fn save(args: &Value, items: &[Item]) -> Result<Value> {
         }
         scene.base.push(body.model);
     }
-    outfit::save_new(path, items, &scene)?;
-    Ok(
-        json!({"destination":path,"item":scene.index,"layers":scene.selected.len(),"hidden":scene.hidden_layers.len(),
-            "bodies":scene.base.len(),"hidden_bodies":scene.hidden_bodies.len()}),
-    )
+    Ok(scene)
 }

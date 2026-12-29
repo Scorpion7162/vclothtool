@@ -67,8 +67,8 @@ float3 hdrIrradiance(float3 n) {
 // Rows follow the SH coefficients, original radiance and three gloss levels.
 float3 hdrSample(float2 uv, int originalWidth, int level) {
     int width = level == 3 ? originalWidth : min(originalWidth, 64);
-    int height = width / 2;
-    int row = level == 3 ? 1 : 1 + originalWidth / 2 + level * height;
+    int height = width >> 1;
+    int row = level == 3 ? 1 : 1 + (originalWidth >> 1) + level * height;
     float x = uv.x * width - 0.5;
     float y = clamp(uv.y * height - 0.5, 0.0, (float)(height - 1));
     int x0 = (int)floor(x);
@@ -218,10 +218,18 @@ float4 cutoutTap(uint2 p) {
     return tap.a * 255.0 >= 31.5 ? float4(tap.rgb, 1.0) : 0.0;
 }
 
+// frac keeps coordinates within a single repeat, including a possible
+// rounded endpoint. For 0 <= p < 2*size one subtraction replaces uint modulo.
+uint2 wrapOnce(uint2 p, uint2 size) {
+    return (p >= size) ? p - size : p;
+}
+
 float4 pixel(Fragment input, bool clockwise : SV_IsFrontFace) : SV_TARGET {
     uint aw, ah;
     albedoTexture.GetDimensions(aw, ah);
-    float4 exact = albedoTexture.Load(int3(uint2(frac(input.uv) * uint2(aw, ah)) % uint2(aw, ah), 0)) * 255.0;
+    uint2 size = uint2(aw, ah);
+    float2 texelPosition = frac(input.uv) * size;
+    float4 exact = albedoTexture.Load(int3(wrapOnce(uint2(texelPosition), size), 0)) * 255.0;
     float4 texel = albedoTexture.Sample(linearRepeat, input.uv) * 255.0;
     uint maps = (uint)round(input.light.z);
     if ((maps & 8) != 0) {
@@ -254,10 +262,9 @@ float4 pixel(Fragment input, bool clockwise : SV_IsFrontFace) : SV_TARGET {
     // Preserve exact coverage at cutout borders, including wrapped UVs.
     clip(exact.a - 31.5);
     [branch] if (texel.a < 254.999) {
-        uint2 size = uint2(aw, ah);
-        float2 pos = frac(input.uv) * size - 0.5;
-        uint2 lo = (int2(floor(pos)) + int2(size)) % size;
-        uint2 hi = (lo + 1) % size;
+        float2 pos = texelPosition - 0.5;
+        uint2 lo = wrapOnce(uint2(int2(floor(pos)) + int2(size)), size);
+        uint2 hi = wrapOnce(lo + 1, size);
         float2 f = frac(pos);
         float4 sum = lerp(lerp(cutoutTap(lo), cutoutTap(uint2(hi.x, lo.y)), f.x),
                           lerp(cutoutTap(uint2(lo.x, hi.y)), cutoutTap(hi), f.x), f.y);

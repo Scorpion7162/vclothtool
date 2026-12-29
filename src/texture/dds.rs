@@ -394,9 +394,12 @@ pub(super) fn export_bounded(
         if mip.pitch == mip.stride {
             file.write_all(bytes)?;
         } else {
+            // Batch narrow padded rows without staging a second full surface.
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
             for row in bytes.chunks_exact(mip.stride) {
-                file.write_all(&row[..mip.pitch])?;
+                writer.write_all(&row[..mip.pitch])?;
             }
+            writer.flush()?;
         }
     }
     file.persist(output)?;
@@ -471,6 +474,38 @@ pub(super) mod tests {
         }
         write_resource(path, &header, &data)?;
         Ok(data.split_off(512))
+    }
+
+    #[test]
+    fn growing_multiple_entries_keeps_original_read_boundaries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("small.ytd");
+        let output = temp.path().join("expanded.ytd");
+        fixture(&source, false, *b"DXT1", 4, 96)?;
+        let setting = crate::pack::Encoding {
+            compression: Some(crate::pack::Compression::Rgba),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::texture::export_mapped(
+                &source,
+                &output,
+                None,
+                &Default::default(),
+                setting,
+                &Default::default(),
+                None,
+            )?,
+            2
+        );
+        for index in 0..2 {
+            let original = TextureEditor::open_entry(&source, index)?;
+            let result = TextureEditor::open_entry(&output, index)?;
+            assert_eq!(result.original, original.original);
+            assert_eq!(result.levels, original.levels);
+            assert!(result.pixels >= original.file.0.len());
+        }
+        Ok(())
     }
 
     #[test]

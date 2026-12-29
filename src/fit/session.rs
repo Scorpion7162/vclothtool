@@ -31,7 +31,8 @@ struct FitInputs {
     settings: Settings,
 }
 
-struct BodyHashes {
+#[derive(serde::Serialize)]
+pub(crate) struct BodyHashes {
     source: String,
     target: String,
     map: Option<String>,
@@ -47,8 +48,12 @@ impl FitInputs {
     }
 
     fn prepare_pair(&self) -> Result<(Arc<BodyPair>, BodyHashes)> {
-        let source = inspect(&self.source).context("Inspect source body")?;
-        let target = inspect(&self.target).context("Inspect target body")?;
+        crate::progress::checkpoint()?;
+        crate::progress::report(format_args!("Checking source and target bodies…"));
+        let source = inspect(&self.source)
+            .with_context(|| format!("Source body {}", self.source.display()))?;
+        let target = inspect(&self.target)
+            .with_context(|| format!("Target body {}", self.target.display()))?;
         let hashes = BodyHashes {
             source: source.sha256.clone(),
             target: target.sha256.clone(),
@@ -132,6 +137,7 @@ pub(crate) struct FitSession {
     pub(crate) generation: u64,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) running: bool,
+    pub(crate) poll_timer: std::sync::Weak<()>,
     pub(crate) receiver: Option<Receiver<FitJobResult>>,
     pub(crate) scratch_dir: Option<TempDir>,
     pub(crate) scratch_ydd: Option<PathBuf>,
@@ -155,11 +161,12 @@ impl Default for FitSession {
             settings: Settings::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            show_after: true,
+            show_after: false,
             warning_acknowledged_digest: None,
             generation: 0,
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
+            poll_timer: Default::default(),
             receiver: None,
             scratch_dir: None,
             scratch_ydd: None,
@@ -189,6 +196,10 @@ impl FitSession {
     }
 
     fn inputs(&self) -> Result<FitInputs> {
+        ensure!(
+            self.settings.active_regions.iter().any(|&enabled| enabled),
+            "Choose at least one body region in Advanced."
+        );
         Ok(FitInputs {
             garment: self.garment_path.clone(),
             source: self
@@ -258,6 +269,7 @@ impl FitSession {
         self.generation = self.generation.wrapping_add(1);
         self.cancel.store(true, Ordering::Release);
         self.running = false;
+        self.poll_timer = Default::default();
         self.receiver = None;
         self.validated = None;
         self.show_after = false;
@@ -344,7 +356,8 @@ impl FitSession {
             let outcome = (|| {
                 let (pair, bodies) = inputs.prepare_pair()?;
                 ensure!(!cancel.load(Ordering::Acquire), "Fit cancelled");
-                let mesh = inspect(&garment)?;
+                let mesh = inspect(&garment)
+                    .with_context(|| format!("Garment {}", garment.display()))?;
                 let candidate = fit_legacy_mesh(&mesh, &pair, &inputs.settings, 4000, &cancel)?;
                 if candidate.report.verdict == Verdict::Blocked {
                     anyhow::bail!("Fit blocked: {}", candidate.report.warnings.join("; "));
@@ -409,7 +422,7 @@ impl FitSession {
                 }
                 if let Err(error) = validated.verify(&report, &staged) {
                     self.cancel_job();
-                    self.last_error = Some(error.to_string());
+                    self.last_error = Some(format!("{error:#}"));
                     return true;
                 }
                 self.validated = Some(validated);
@@ -421,7 +434,7 @@ impl FitSession {
             }
             Err(e) => {
                 self.cancel_job();
-                self.last_error = Some(e.to_string());
+                self.last_error = Some(format!("{e:#}"));
             }
         }
         true
@@ -432,6 +445,10 @@ impl FitSession {
         ensure!(
             self.can_export_now(),
             "Run Fit and acknowledge any warnings before exporting"
+        );
+        ensure!(
+            destination.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ydd")),
+            "Choose a new file with the .ydd extension."
         );
         ensure!(
             !destination.try_exists()?,
@@ -487,7 +504,9 @@ impl FitSession {
             let out_dir = stage.path().join(format!("part-{i}"));
             std::fs::create_dir_all(&out_dir)?;
             let dest = out_dir.join(name);
-            let mesh = inspect(src)?;
+            crate::progress::checkpoint()?;
+            crate::progress::report(format_args!("Fitting {name}"));
+            let mesh = inspect(src).with_context(|| format!("Garment {name}"))?;
             let cand = fit_legacy_mesh(&mesh, &pair, &self.settings, 4000, &cancel)?;
             ensure!(
                 cand.report.verdict != Verdict::Blocked,
@@ -524,6 +543,19 @@ impl FitSession {
         stage_dir: &Path,
         review_file: impl FnMut(usize, usize, &Path, &FitReport) -> bool,
     ) -> Result<(BatchReport, Vec<PublishedItem>)> {
+        let (report, published, _) = self.stage_batch(items, stage_dir, 2000, review_file)?;
+        report.require_complete(published.len())?;
+        Ok((report, published))
+    }
+
+    /// Scratch files only. Check completeness and any review decisions before publication.
+    pub(crate) fn stage_batch(
+        &self,
+        items: &[(usize, &Item)],
+        stage_dir: &Path,
+        samples: usize,
+        review_file: impl FnMut(usize, usize, &Path, &FitReport) -> bool,
+    ) -> Result<(BatchReport, Vec<PublishedItem>, BodyHashes)> {
         let inputs = self.inputs()?;
         let (pair, bodies) = inputs.prepare_pair()?;
         let (report, published) = run_batch(
@@ -531,18 +563,17 @@ impl FitSession {
             &pair,
             &self.settings,
             stage_dir,
-            2000,
+            samples,
             review_file,
             &AtomicBool::new(false),
         )?;
-        report.require_complete(published.len())?;
         inputs.verify_bodies(&bodies)?;
         for ((_, item), outcome) in items.iter().zip(&report.items) {
             if !outcome.staged_files.is_empty() {
                 verify_garments(item, &outcome.reports)?;
             }
         }
-        Ok((report, published))
+        Ok((report, published, bodies))
     }
 }
 
@@ -653,6 +684,29 @@ mod tests {
             session.last_report.as_ref().unwrap().correspondence_mode,
             "mapped"
         );
+    }
+
+    #[test]
+    fn malformed_body_reports_role_filename_and_cause_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, _, _) = fixture(dir.path());
+        let target = session.target_body.clone().unwrap();
+        let bytes = fs::read(&target).unwrap();
+        fs::write(&target, b"bad").unwrap();
+        queue_result(&mut session);
+        assert!(session.poll_completion());
+        let error = session.last_error.as_deref().unwrap();
+        for part in ["Target body", "target.ydd", "Truncated YDD header"] {
+            assert!(error.contains(part), "{error}");
+        }
+        fs::write(&target, bytes).unwrap();
+        session.settings.active_regions.fill(false);
+        assert!(session.start_fit().is_err() && !session.running);
+        session.settings.active_regions.fill(true);
+        fit_ready(&mut session);
+        let wrong = dir.path().join("copy.ytd");
+        assert!(session.export_standalone(&wrong).is_err() && !wrong.exists());
+        session.export_standalone(&dir.path().join("copy.YDD")).unwrap();
     }
 
     #[test]
@@ -826,6 +880,24 @@ mod tests {
         assert_eq!((report.passed, report.review, published.len()), (1, 2, 3));
         session.set_clearance_mm(3.0);
         assert!(session.warning_acknowledged_digest.is_none() && !session.can_export_now());
+    }
+
+    #[test]
+    fn desktop_cancel_during_fit_review_stops_before_publishing_any_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _, _) = fixture(dir.path());
+        let item = garment(dir.path(), "review.ydd", 0.);
+        let stage = dir.path().join("batch");
+        let token = crate::progress::Cancellation::default();
+        let result = crate::progress::with_cancellation(Some(token.clone()), || {
+            session.fit_batch_for_project_copy(&[(0, &item)], &stage, |_, _, _, _| {
+                token.cancel();
+                true
+            })
+        });
+        assert!(token.is_cancelled());
+        assert!(result.unwrap_err().to_string().contains("Cancelled"));
+        assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
     }
 
     #[test]

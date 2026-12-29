@@ -12,6 +12,8 @@ import subprocess
 import tarfile
 import tomllib
 
+from release_manifest import digest as file_digest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "dist/studio/THIRD-PARTY-NOTICES.txt"
@@ -92,7 +94,7 @@ def source_notices(folder, groups):
 
 def check_archive(folder, archive, checksum, declared=None, sources=()):
     """Check both presence and bytes of every notice before trusting Cargo's extracted tree."""
-    if sha256(archive.read_bytes()).hexdigest() != checksum:
+    if file_digest(archive) != checksum:
         raise ValueError(f"Wrong Cargo archive hash: {archive.name}")
     targets = {"Cargo.toml", *sources}
     if declared:
@@ -219,7 +221,7 @@ def supplements(packages):
             folder = Path(graph[key]["manifest_path"]).parent
             # Cargo unpacks registry/src/<index>/<crate>-<version> from registry/cache.
             path = folder.parents[2] / "cache" / folder.parent.name / (folder.name + ".crate")
-            if sha256(path.read_bytes()).hexdigest() != digest:
+            if file_digest(path) != digest:
                 raise ValueError(f"Wrong Cargo archive hash: {path.name}")
             with tarfile.open(path) as crate:
                 vcs = json.load(crate.extractfile(folder.name + "/.cargo_vcs_info.json"))

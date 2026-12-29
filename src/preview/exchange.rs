@@ -2,7 +2,7 @@ use super::*;
 use std::{
     collections::btree_map::Entry,
     fs::File,
-    io::{BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
 };
 
 fn index(token: &str, len: usize) -> Result<usize> {
@@ -37,21 +37,77 @@ fn stage_texture(target: &Path, texture: &Texture) -> Result<tempfile::NamedTemp
 }
 
 impl Preview {
+    pub(crate) fn mesh_sections(
+        &self,
+    ) -> impl Iterator<Item = (usize, Option<usize>, Option<usize>, usize, usize)> + '_ {
+        self.sections.iter().enumerate().map(move |(index, s)| {
+            let first = index.checked_sub(1).map_or(0, |i| self.sections[i].end);
+            let slot = self
+                .surfaces
+                .get(first)
+                .and_then(|surface| surface.shader_slot);
+            (s.drawable, s.shader, slot, first, s.end - first)
+        })
+    }
+
+    pub(crate) fn mesh_vertices(
+        &self,
+    ) -> impl ExactSizeIterator<Item = ([f32; 3], [f32; 3], Option<[f32; 2]>)> + '_ {
+        self.vertices
+            .iter()
+            .enumerate()
+            .map(|(i, &[x, y, z, u, v])| {
+                ([x, y, z], self.normals[i], self.has_uv[i].then_some([u, v]))
+            })
+    }
+
+    pub(crate) fn mesh_triangles(&self) -> &[[u32; 3]] {
+        &self.triangles
+    }
+
+    pub(crate) fn fallback_texture_entry(&self) -> Option<usize> {
+        self.fallback_entry
+    }
+
+    pub(crate) fn uv_texture(path: &Path, entry: usize) -> Result<image::RgbaImage> {
+        if !is_image(path) {
+            return crate::texture::comparison_image(path, entry);
+        }
+        let texture = Texture::load_at(path, entry)?;
+        image::RgbaImage::from_raw(
+            texture.w as u32,
+            texture.h as u32,
+            std::sync::Arc::unwrap_or_clone(texture.data),
+        )
+        .context("Invalid texture dimensions")
+    }
+
     // Geometry exchange only. Explicitly supplied textures avoid following external MTL paths.
     pub(super) fn load_obj(path: &Path, texture: Option<&Path>, entry: usize) -> Result<Self> {
         let file = File::open(path)?;
-        let mut src = String::new();
-        file.take((128 << 20) + 1).read_to_string(&mut src)?;
-        ensure!(src.len() <= 128 << 20, "OBJ too large");
+        const MAX_BYTES: u64 = 128 << 20;
+        ensure!(file.metadata()?.len() <= MAX_BYTES, "OBJ too large");
+        let mut reader = BufReader::new(file).take(MAX_BYTES + 1);
+        let mut line = String::new();
         let mut positions = Vec::new();
         let mut normals = Vec::new();
         let mut coords = Vec::new();
         let mut mesh = Self::default();
-        for line in src.lines() {
+        let mut lines = 0usize;
+        loop {
+            if lines.is_multiple_of(8192) {
+                crate::progress::checkpoint()?;
+            }
+            lines += 1;
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            ensure!(reader.limit() != 0, "OBJ too large");
             let mut fields = line.split('#').next().unwrap().split_whitespace();
             match fields.next() {
-                Some("v" | "vn") => {
-                    let target = if line.trim_start().starts_with("vn") {
+                Some(kind @ ("v" | "vn")) => {
+                    let target = if kind == "vn" {
                         &mut normals
                     } else {
                         &mut positions
@@ -102,6 +158,8 @@ impl Preview {
             end: mesh.triangles.len(),
             ..Default::default()
         });
+        // Release parsing buffers before allocating the decoded texture.
+        drop((positions, normals, coords, line, reader));
         mesh.texture = load_mesh_texture(texture, entry)?;
         Ok(mesh)
     }
@@ -131,8 +189,17 @@ impl Preview {
         writeln!(obj, "mtllib {mtl}")?;
         let mut offset = 1u32;
         for (i, part) in self.layers().enumerate() {
+            crate::progress::checkpoint()?;
+            crate::progress::report(format_args!(
+                "Exporting OBJ layer {} of {}",
+                i + 1,
+                self.parts.len() + 1
+            ));
             writeln!(obj, "o part_{i}")?;
-            for p in part.positions() {
+            for (vertex, p) in part.positions().enumerate() {
+                if vertex.is_multiple_of(8192) {
+                    crate::progress::checkpoint()?;
+                }
                 writeln!(obj, "v {} {} {}", p.x, p.y, p.z)?;
             }
             for &[_, _, _, u, v] in &part.vertices {
@@ -141,6 +208,9 @@ impl Preview {
             let mut names = BTreeMap::new();
             let mut active = None;
             for (face, tri) in part.triangles.iter().enumerate() {
+                if face.is_multiple_of(8192) {
+                    crate::progress::checkpoint()?;
+                }
                 let surface = part.surfaces.get(face).copied().unwrap_or_default();
                 let diffuse = part.diffuse_map(surface);
                 // The layer stays borrowed throughout export. Reuse each resolved
@@ -197,6 +267,28 @@ impl Preview {
         }
         Ok(())
     }
+}
+
+#[test]
+fn obj_stream_handles_long_lines_crlf_and_unterminated_faces() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("stream.obj");
+    std::fs::write(
+        &input,
+        format!(
+            "#{}\r\nv 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\n vn 0 0 1\r\nf 1//1 2//1 3//1",
+            "a".repeat(100_000)
+        ),
+    )?;
+    let mesh = Preview::load_obj(&input, None, 0)?;
+    assert_eq!(mesh.triangles, [[0, 1, 2]]);
+    assert_eq!(mesh.normals, [[0., 0., 1.]; 3]);
+    File::options()
+        .write(true)
+        .open(&input)?
+        .set_len((128 << 20) + 1)?;
+    assert!(Preview::load_obj(&input, None, 0).is_err());
+    Ok(())
 }
 
 #[test]

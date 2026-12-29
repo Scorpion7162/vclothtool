@@ -1,6 +1,6 @@
 # Run from PowerShell 7. No remote builds or scheduled jobs.
 [CmdletBinding()]
-param([switch]$Publish, [string]$Compiler)
+param([switch]$Publish, [string]$Compiler, [string]$NotesFile)
 $ErrorActionPreference = 'Stop'
 $repo = 'Scorpion7162/vclothtool'
 function Invoke-Checked {
@@ -19,6 +19,12 @@ try {
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric release version.' }
     $tag = "v$version"
     if ($Publish) {
+        $notes = @('--notes', 'Windows x64. Choose the setup installer or the portable executable. Both are unsigned. SHA256SUMS.txt contains checksums.')
+        if ($NotesFile) {
+            $file = Get-Item -LiteralPath $NotesFile -ErrorAction Stop
+            if ($file.PSIsContainer -or !(Get-Content -LiteralPath $file.FullName -Raw).Trim()) { throw 'Expected nonempty release notes.' }
+            $notes = @('--notes-file', $file.FullName)
+        }
         $commit = Invoke-Checked git @('rev-parse','HEAD')
         Confirm-ReleaseSource
         if ((Invoke-Checked git @('branch','--show-current')) -ne 'master') { throw 'Publish from master.' }
@@ -54,7 +60,8 @@ try {
     if ($Publish) {
         Confirm-ReleaseSource
         Invoke-Checked git @('push','origin',"${commit}:refs/heads/master")
-        Invoke-Checked gh @('release','create',$tag,'--repo',$repo,'--target',$commit,'--title',"vClothTool $tag",'--notes',"Windows x64. Choose the setup installer or the portable executable. Both are unsigned. SHA256SUMS.txt contains checksums.", "$base.exe","$base-setup.exe",$sums)
+        $arguments = @('release','create',$tag,'--repo',$repo,'--target',$commit,'--title',"vClothTool $tag",'--latest')
+        Invoke-Checked gh ($arguments + $notes + @("$base.exe","$base-setup.exe",$sums))
     }
 } finally {
     Pop-Location

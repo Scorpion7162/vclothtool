@@ -769,26 +769,51 @@ pub(crate) use layout::migration_layout;
 
 // Explicit resource verification also checks the compressed Legacy payload.
 // Enhanced and third-party containers still get the structural checks below.
-fn check_payload(name: &str, path: &Path) -> Result<()> {
+fn check_payload(name: &str, path: &Path) -> Result<Option<String>> {
     let mut file = fs::File::open(path)?;
     let size = file.metadata()?.len();
     ensure!(size > 0, "Empty streamed asset");
-    if size >= 4 && (name.ends_with(".ydd") || name.ends_with(".ytd")) {
-        let mut magic = [0; 4];
-        file.read_exact(&mut magic)?;
-        if &magic == b"RSC7" {
-            crate::preview::Resource::open(path).context("Invalid Legacy payload")?;
+    if let Some((_, ext @ ("ydd" | "ytd"))) = name.rsplit_once('.') {
+        ensure!(size >= 4, "Truncated .{ext} file header");
+        let mut header = [0; 16];
+        file.read_exact(&mut header[..4])?;
+        if &header[..4] == b"RSC7" {
+            file.read_exact(&mut header[4..]).context("Incomplete Legacy RSC7 header")?;
+            crate::audit::check_legacy_kind(&header, ext)?;
+            crate::audit::check_legacy_stream(file, &header).context("Invalid Legacy payload")?;
+            return Ok(crate::audit::legacy_version_warning(&header));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[test]
 fn rejects_incomplete_legacy_streams() -> Result<()> {
     let file = tempfile::NamedTempFile::new()?;
     assert!(check_payload("test.ytd", file.path()).is_err());
+    fs::write(file.path(), b"RSC")?;
+    assert!(check_payload("test.ytd", file.path()).is_err());
     fs::write(file.path(), b"RSC7")?;
     assert!(check_payload("test.ydd", file.path()).is_err());
+    for size in [511, 512, 513] {
+        use std::io::Write;
+        let mut header = [0; 16];
+        header[..4].copy_from_slice(b"RSC7");
+        header[4..8].copy_from_slice(&165u32.to_le_bytes());
+        header[8..12].copy_from_slice(&(1u32 << 27).to_le_bytes());
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(header.to_vec(), flate2::Compression::fast());
+        encoder.write_all(&vec![0; size])?;
+        fs::write(file.path(), encoder.finish()?)?;
+        assert_eq!(check_payload("test.ydd", file.path()).is_ok(), size == 512);
+        assert!(check_payload("test.ytd", file.path()).is_err());
+        if size == 512 {
+            let mut bytes = fs::read(file.path())?;
+            bytes[4..8].copy_from_slice(&999u32.to_le_bytes());
+            fs::write(file.path(), bytes)?;
+            assert!(check_payload("test.ydd", file.path())?.unwrap().contains("RSC7 version 999"));
+        }
+    }
     Ok(())
 }
 
@@ -883,8 +908,10 @@ fn verify_streams(
     if external {
         for (name, path) in &files {
             crate::progress::checkpoint()?;
-            if let Err(error) = check_payload(name, path) {
-                report.errors.push(format!("{name}: {error:#}"));
+            match check_payload(name, path) {
+                Ok(Some(warning)) => report.warnings.push(format!("{name}: {warning}")),
+                Ok(None) => {}
+                Err(error) => report.errors.push(format!("{name}: {error:#}")),
             }
         }
     }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::pack::Compression;
+use std::borrow::Cow;
 
 // Integrate straight-alpha diffuse pixels over each destination texel.
 // Integer overlap weights include fractional borders for odd dimensions.
@@ -142,11 +143,13 @@ impl TextureEditor {
                 image.dimensions() == (w, h),
                 "Replacement dimensions changed"
             );
-            image
+            Cow::Owned(image)
         } else if setting.dimensions.is_some() && (w, h) != self.original.dimensions() {
-            reduce(&self.original, w, h)
+            Cow::Owned(reduce(&self.original, w, h))
+        } else if self.layers.is_empty() {
+            Cow::Borrowed(&self.original)
         } else {
-            self.image()
+            Cow::Owned(self.image())
         };
         let padded = format.is_none() && self.stride > w as usize * raw_size(tag[0]);
         let mut src = self.pixels;
@@ -158,7 +161,7 @@ impl TextureEditor {
         data[t + 93] = n;
         let mut at = start;
         for level in 0..n {
-            let (w, h) = img.dimensions();
+            let (w, h) = ((w >> level).max(1), (h >> level).max(1));
             let size = bytes(format, tag[0], w, h);
             if preserve && level < self.levels {
                 // The output pitch is packed. Advance through the original
@@ -171,7 +174,9 @@ impl TextureEditor {
                         src += pitch;
                     }
                 } else {
-                    data.copy_within(src..src + size, at);
+                    if src != at {
+                        data.copy_within(src..src + size, at);
+                    }
                     src += size;
                 }
             } else if let Some(f) = format {
@@ -180,8 +185,10 @@ impl TextureEditor {
                 encode_rows(tag[0], &img, &mut data[at..at + size]);
             }
             at += size;
-            if level + 1 < n {
-                img = reduce(&img, (w / 2).max(1), (h / 2).max(1));
+            // Truncation only copies existing levels. Extending the chain still
+            // requires every reduction to preserve the original filter result.
+            if level + 1 < n && (!preserve || n > self.levels) {
+                img = Cow::Owned(reduce(&img, (w / 2).max(1), (h / 2).max(1)));
             }
         }
         if start != self.pixels {

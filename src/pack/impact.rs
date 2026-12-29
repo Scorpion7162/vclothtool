@@ -47,13 +47,23 @@ fn inherits_resource(project: &crate::project::Project, item: &Item) -> bool {
 type Assignments = BTreeMap<(usize, usize), (usize, usize)>;
 
 // Only the row number and variation range are needed to predict pagination.
-fn assignments(items: &[Item], skip: Option<usize>) -> Assignments {
+fn assignments(items: &[Item], removal: Option<(usize, bool)>) -> Assignments {
     let mut groups = BTreeMap::<(&str, &str), BTreeMap<&str, Vec<(usize, usize)>>>::new();
     for (i, part) in export_parts(items) {
-        if Some(i) == skip {
-            continue;
-        }
         let item = &items[i];
+        if let Some((row, skip)) = removal {
+            let target = &items[row];
+            // Component slots paginate independently. Props share a page cap
+            // across slots, but never across genders or collections.
+            if (skip && i == row)
+                || item.gender != target.gender
+                || item.collection != target.collection
+                || (item.slot != target.slot
+                    && !(target.slot.starts_with("p_") && item.slot.starts_with("p_")))
+            {
+                continue;
+            }
+        }
         groups
             .entry((&item.gender, &item.collection))
             .or_default()
@@ -161,21 +171,21 @@ pub(crate) fn removal(items: &[Item], addon: bool, index: usize) -> Result<Strin
     let mut examples = String::new();
     // Replacement exports keep each item's original index.
     if addon {
-        let before = assignments(items, None);
-        let after = assignments(items, Some(index));
+        let before = assignments(items, Some((index, false)));
+        let after = assignments(items, Some((index, true)));
         for (&(i, part), &(next_page, next_id)) in &after {
             let item = &items[i];
             let (page, id) = before[&(i, part)];
-            let suffix = if part == 0 {
-                String::new()
-            } else {
-                format!(" (textures from {})", part * 26 + 1)
-            };
             if (page, id) == (next_page, next_id) {
                 continue;
             }
             changes += 1;
             if changes <= 4 {
+                let suffix = if part == 0 {
+                    String::new()
+                } else {
+                    format!(" (textures from {})", part * 26 + 1)
+                };
                 examples.push_str(&format!(
                     "\nRow {}{suffix} · {} {} · page {page} ID {id} → page {next_page} ID {next_id}",
                     i + 1,
@@ -442,6 +452,10 @@ pub(crate) fn resolve_ids(items: &[Item], selected: usize) -> Result<Resolution>
         );
         group.push((row, item.index, used.insert(item.index)));
     }
+    ensure!(
+        !group.is_sorted_by(|a, b| a.1 < b.1),
+        "Source IDs are already unique and ordered."
+    );
     let positions = group.iter().map(|r| r.0).collect::<Vec<_>>();
     let mut changes = Vec::new();
     for (row, id, unique) in &mut group {
@@ -470,10 +484,6 @@ pub(crate) fn resolve_ids(items: &[Item], selected: usize) -> Result<Resolution>
         }
         next[dest].index = id;
     }
-    ensure!(
-        moved > 0 || !changes.is_empty(),
-        "Source IDs are already unique and ordered."
-    );
     conditional_switches(&next)?;
     Ok(Resolution {
         items: next,

@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 pub fn export(path: &Path, items: &[Item]) -> Result<()> {
+    use std::fmt::Write as _;
     ensure!(!path.exists(), "{} already exists", path.display());
     let parent = std::path::absolute(path)?;
     let dir = parent.parent().context("Missing package directory")?;
@@ -18,7 +19,7 @@ pub fn export(path: &Path, items: &[Item]) -> Result<()> {
     let mut zip = ZipWriter::new(output.as_file_mut());
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     zip.add_directory("content/", options)?;
-    let mut archives = BTreeMap::<&str, Vec<String>>::new();
+    let mut archives = BTreeMap::<&str, String>::new();
     for file in fs::read_dir(base.join("stream"))? {
         let file = file?;
         let name = file
@@ -49,9 +50,10 @@ pub fn export(path: &Path, items: &[Item]) -> Result<()> {
         let source = format!("{ped}_{asset}");
         zip.start_file(format!("content/{source}"), options)?;
         crate::progress::copy(fs::File::open(path)?, &mut zip)?;
-        archives.entry(archive).or_default().push(format!(
+        writeln!(
+            archives.entry(archive).or_default(),
             r#"        <add source="{source}">{ped}\{asset}</add>"#
-        ));
+        )?;
     }
     let mut xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -73,13 +75,12 @@ pub fn export(path: &Path, items: &[Item]) -> Result<()> {
     );
     // Each archive keeps the ped and asset order of the source BTreeMap.
     for (archive, commands) in archives {
-        xml.push_str(&format!(
+        write!(
+            xml,
             r#"      <archive path="models\cdimages\{archive}" createIfNotExist="False" type="RPF7">
-{}
-      </archive>
-"#,
-            commands.join("\n")
-        ));
+{commands}      </archive>
+"#
+        )?;
     }
     xml.push_str("    </archive>\n  </content>\n</package>\n");
     roxmltree::Document::parse(&xml)?;

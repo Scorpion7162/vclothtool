@@ -268,7 +268,7 @@ pub(crate) fn evaluate_quality(
             penetrating_samples as f64 / valid_samples as f64,
             missed_clearance as f64 / valid_samples as f64,
             quantile(&mut pen_depths_mm, 0.95),
-            pen_depths_mm.last().copied().unwrap_or(0.0),
+            pen_depths_mm.iter().copied().max_by(f64::total_cmp).unwrap_or(0.0),
         )
     };
     let p95_abs_gap_error_mm = if gap_errors_mm.is_empty() {

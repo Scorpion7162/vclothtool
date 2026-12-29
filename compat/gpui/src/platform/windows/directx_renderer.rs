@@ -339,7 +339,7 @@ impl DirectXRenderer {
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
             }
-            .context(format!(
+            .with_context(|| format!(
                 "scene too large:\
                 {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
                 scene.paths.len(),
@@ -1095,6 +1095,18 @@ impl<T> PipelineState<T> {
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
+        // SV_InstanceID starts at zero. The draw count already bounds reads
+        // for the first batch, so the pipeline's existing full view suffices.
+        if first_instance == 0 {
+            return self.draw(
+                device_context,
+                viewport,
+                global_params,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                vertex_count,
+                instance_count,
+            );
+        }
         let view = create_buffer_view_range(device, &self.buffer, first_instance, instance_count)?;
         set_pipeline_state(
             device_context,
@@ -1123,6 +1135,16 @@ impl<T> PipelineState<T> {
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
+        if first_instance == 0 {
+            return self.draw_with_texture(
+                device_context,
+                texture,
+                viewport,
+                global_params,
+                sampler,
+                instance_count,
+            );
+        }
         let view = create_buffer_view_range(device, &self.buffer, first_instance, instance_count)?;
         set_pipeline_state(
             device_context,

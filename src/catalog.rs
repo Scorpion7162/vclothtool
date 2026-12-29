@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{BufWriter, Write},
     path::Path,
 };
 
@@ -147,17 +148,22 @@ enum Source {
 struct Catalog {
     labels: Translations,
     sources: BTreeMap<String, Source>,
-    rows: Vec<serde_json::Value>,
+    count: usize,
 }
 impl Catalog {
-    fn new(project: &Project, name: &str) -> Result<Self> {
+    fn new(
+        project: &Project,
+        name: &str,
+        mut emit: Option<&mut dyn FnMut(serde_json::Value) -> Result<()>>,
+    ) -> Result<Self> {
         ensure!(pack::validate_name(name).is_ok(), "Invalid resource name");
         let mut catalog = Self {
             labels: BTreeMap::new(),
             sources: BTreeMap::new(),
-            rows: vec![],
+            count: 0,
         };
         let mut hashes = BTreeSet::new();
+        let importing = emit.is_none();
         let mut register = |key: String,
                             asset: String,
                             source: Source,
@@ -171,7 +177,9 @@ impl Catalog {
             let mut names = labels.clone();
             names.entry("en".into()).or_insert(fallback);
             validate(&names)?;
-            catalog.sources.insert(key.clone(), source);
+            if importing {
+                catalog.sources.insert(key.clone(), source);
+            }
             catalog.labels.insert(key, Translation { asset, names });
             Ok(())
         };
@@ -186,6 +194,9 @@ impl Catalog {
             })
             .collect();
         let mut garment_keys = vec![None; project.items.len()];
+        // The same model can back many garments. Its identity includes the
+        // gender, slot and filename, so only share reads within that scope.
+        let mut models = std::collections::HashMap::<_, String>::new();
         let resource = name.to_ascii_lowercase();
         for (gender, ped) in [("male", "mp_m_freemode_01"), ("female", "mp_f_freemode_01")] {
             let mut slots = BTreeMap::new();
@@ -228,8 +239,17 @@ impl Catalog {
                             .context("Missing model filename")?
                             .to_string_lossy();
                         if part == 0 {
-                            let asset =
-                                identity(&item.model, &format!("{gender}/{slot}/{filename}/"))?;
+                            let asset = match models.entry((gender, slot, item.model.as_str())) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    let asset = identity(
+                                        &item.model,
+                                        &format!("{gender}/{slot}/{filename}/"),
+                                    )?;
+                                    e.insert(asset.clone());
+                                    asset
+                                }
+                            };
                             register(
                                 key.clone(),
                                 asset,
@@ -238,6 +258,8 @@ impl Catalog {
                                 format!("{slot} {drawable:03}"),
                             )?;
                         }
+                        catalog.count += 1;
+                        let Some(emit) = emit.as_mut() else { continue };
                         let count = item.textures.len().max(1);
                         let variations: Vec<_> = (0..count)
                             .filter(|id| {
@@ -257,18 +279,18 @@ impl Catalog {
                             "label": key, "item": index, "ped": ped, "slot": slot,
                             "component": if prop {id-12} else {id},
                             "collection": collection, "drawable": drawable, "model": filename,
-                            "textureCount": count, "reserved": item.reserved_drawable,
-                            "variations": variations
+                            "textureCount": count, "reserved": item.reserved_drawable
                         });
+                        row["variations"] = serde_json::Value::Array(variations);
                         if let Some(origin) = &item.durty_origin {
                             row["durtyOrigin"] = serde_json::to_value(origin)?;
                         }
-                        catalog.rows.push(row);
+                        emit(row)?;
                     }
                 }
             }
         }
-        ensure!(catalog.rows.len() == expanded.len(), "Unknown ped gender");
+        ensure!(catalog.count == expanded.len(), "Unknown ped gender");
         let assets = crate::tattoo::asset_names(&project.tattoos)?;
         for (n, design) in project.tattoos.iter().enumerate() {
             let spec = &design.spec;
@@ -281,69 +303,91 @@ impl Catalog {
                 &spec.labels,
                 name.replace('_', " "),
             )?;
-            catalog.rows.push(serde_json::json!({"kind":if spec.badge {"badge"} else {"tattoo"},"label":key,"collection":spec.checked_collection()?,"shop_id":spec.shop_id,"preset":name,"zone":spec.zone.game_name(),"gender":if spec.female{"female"}else{"male"},"shop":spec.shop,"cost":spec.cost,"position":spec.position,"scale":spec.scale,"rotation":spec.rotation}));
+            let collection = spec.checked_collection()?;
+            if let Some(emit) = emit.as_mut() {
+                emit(
+                    serde_json::json!({"kind":if spec.badge {"badge"} else {"tattoo"},"label":key,"collection":collection,"shop_id":spec.shop_id,"preset":name,"zone":spec.zone.game_name(),"gender":if spec.female{"female"}else{"male"},"shop":spec.shop,"cost":spec.cost,"position":spec.position,"scale":spec.scale,"rotation":spec.rotation}),
+                )?;
+            }
+            catalog.count += 1;
         }
-        ensure!(!catalog.rows.is_empty(), "Project is empty");
+        ensure!(catalog.count > 0, "Project is empty");
         Ok(catalog)
     }
 }
 
-fn gxt2(entries: &BTreeMap<u32, &str>) -> Result<Vec<u8>> {
-    let mut data = b"2TXG".to_vec();
-    data.extend(u32::try_from(entries.len())?.to_le_bytes());
-    let base = 16 + entries.len() * 8;
-    let mut strings = Vec::new();
-    for (hash, value) in entries {
-        data.extend(hash.to_le_bytes());
-        data.extend(u32::try_from(base + strings.len())?.to_le_bytes());
-        strings.extend_from_slice(value.as_bytes());
-        strings.push(0);
+fn gxt2(file: fs::File, entries: &[(u32, &Translation)], lang: &str) -> Result<()> {
+    let mut data = BufWriter::new(file);
+    data.write_all(b"2TXG")?;
+    data.write_all(&u32::try_from(entries.len())?.to_le_bytes())?;
+    let mut offset = 16 + entries.len() * 8;
+    let values = entries.iter().map(|(hash, row)| {
+        (
+            *hash,
+            row.names.get(lang).unwrap_or_else(|| &row.names["en"]),
+        )
+    });
+    for (hash, value) in values.clone() {
+        data.write_all(&hash.to_le_bytes())?;
+        data.write_all(&u32::try_from(offset)?.to_le_bytes())?;
+        offset += value.len() + 1;
     }
-    data.extend(b"2TXG");
-    data.extend(u32::try_from(base + strings.len())?.to_le_bytes());
-    data.extend(strings);
-    Ok(data)
+    data.write_all(b"2TXG")?;
+    data.write_all(&u32::try_from(offset)?.to_le_bytes())?;
+    for (_, value) in values {
+        data.write_all(value.as_bytes())?;
+        data.write_all(&[0])?;
+    }
+    data.flush()?;
+    Ok(())
 }
 
 pub fn export(project: &Project, name: &str, destination: &Path) -> Result<usize> {
     ensure!(!destination.try_exists()?, "Choose a new catalog directory");
-    let catalog = Catalog::new(project, name)?;
+    use serde::ser::{SerializeSeq, Serializer};
     let stage = tempfile::tempdir_in(
         destination
             .parent()
             .context("Choose a destination folder")?,
     )?;
-    fs::write(
-        stage.path().join("catalog.json"),
-        serde_json::to_vec_pretty(&catalog.rows)?,
-    )?;
-    fs::write(
-        stage.path().join("translations.json"),
-        serde_json::to_vec_pretty(&catalog.labels)?,
-    )?;
+    let catalog = {
+        let mut file = BufWriter::new(fs::File::create(stage.path().join("catalog.json"))?);
+        let mut serializer = serde_json::Serializer::pretty(&mut file);
+        let mut seq = serializer.serialize_seq(None)?;
+        let catalog = Catalog::new(
+            project,
+            name,
+            Some(&mut |row| {
+                seq.serialize_element(&row)?;
+                Ok(())
+            }),
+        )?;
+        seq.end()?;
+        file.flush()?;
+        catalog
+    };
+    {
+        let mut file = BufWriter::new(fs::File::create(stage.path().join("translations.json"))?);
+        serde_json::to_writer_pretty(&mut file, &catalog.labels)?;
+        file.flush()?;
+    }
     let languages = catalog
         .labels
         .values()
         .flat_map(|r| r.names.keys())
         .collect::<BTreeSet<_>>();
+    let mut labels: Vec<_> = catalog
+        .labels
+        .iter()
+        .map(|(key, row)| (pack::hash(key), row))
+        .collect();
+    labels.sort_unstable_by_key(|&(hash, _)| hash);
     for lang in languages {
-        let labels = catalog
-            .labels
-            .iter()
-            .map(|(key, row)| {
-                (
-                    pack::hash(key),
-                    row.names.get(lang).unwrap_or(&row.names["en"]).as_str(),
-                )
-            })
-            .collect();
-        fs::write(
-            stage.path().join(format!("labels-{lang}.gxt2")),
-            gxt2(&labels)?,
-        )?;
+        let file = fs::File::create(stage.path().join(format!("labels-{lang}.gxt2")))?;
+        gxt2(file, &labels, lang)?;
     }
     crate::project::publish_directory(stage.path(), destination)?;
-    Ok(catalog.rows.len())
+    Ok(catalog.count)
 }
 
 pub fn translated(project: &Project, name: &str, file: &Path) -> Result<Project> {
@@ -354,7 +398,7 @@ pub fn translated(project: &Project, name: &str, file: &Path) -> Result<Project>
     let reader = std::io::BufReader::new(fs::File::open(file)?);
     let rows: Translations = serde_json::from_reader(reader)?;
     ensure!(!rows.is_empty(), "Empty translation file");
-    let catalog = Catalog::new(project, name)?;
+    let catalog = Catalog::new(project, name, None)?;
     let mut result = project.clone();
     for (key, row) in rows {
         let current = catalog
@@ -402,7 +446,15 @@ mod tests {
             items: vec![blank, garment],
             ..Default::default()
         };
-        let rows = Catalog::new(&project, "sample")?.rows;
+        let mut rows = Vec::new();
+        Catalog::new(
+            &project,
+            "sample",
+            Some(&mut |row| {
+                rows.push(row);
+                Ok(())
+            }),
+        )?;
         assert_eq!(rows[0]["reserved"], true);
         assert_eq!(rows[0]["variations"], serde_json::json!([]));
         assert_eq!(rows[1]["drawable"], 1);
@@ -452,8 +504,15 @@ mod tests {
             keep_empty_slot_tags: vec!["blank".into()],
             ..Default::default()
         };
-        let mut catalog = Catalog::new(&project, "sample")?;
-        let rows = &catalog.rows;
+        let mut rows = Vec::new();
+        let mut catalog = Catalog::new(
+            &project,
+            "sample",
+            Some(&mut |row| {
+                rows.push(row);
+                Ok(())
+            }),
+        )?;
         assert_eq!(rows.len(), 4);
         for (drawable, (source, count)) in [(1, 1), (2, 26), (3, 1), (2, 2)].into_iter().enumerate()
         {

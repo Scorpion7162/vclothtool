@@ -3,7 +3,7 @@ use anyhow::Result;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 // Per tab. Budget decoded mesh and texture data, including mip levels.
@@ -34,7 +34,7 @@ struct Entry {
     library: Option<LibraryKey>,
     model: FileKey,
     texture: Option<FileKey>,
-    scene: Preview,
+    scene: Arc<Preview>,
     size: usize,
 }
 
@@ -86,9 +86,12 @@ impl LayerCache {
                     && !e.scene.changes_detail(zoom)
             }) {
                 let hit = entries.remove(pos).unwrap();
-                let copy = hit.scene.clone();
+                let scene = Arc::clone(&hit.scene);
                 entries.push_back(hit);
-                return Ok(copy);
+                // A mutable layer needs its own mesh. Let other decoders use
+                // the cache during the potentially multi-megabyte copy.
+                drop(entries);
+                return Ok((*scene).clone());
             }
         }
         let mut scene = decode()?;
@@ -112,7 +115,7 @@ impl LayerCache {
                 library: library.cloned(),
                 model: mesh,
                 texture: image,
-                scene: scene.clone(),
+                scene: Arc::new(scene.clone()),
                 size,
             });
         }
@@ -127,6 +130,7 @@ fn decoded_bytes(v: &Preview) -> usize {
         + size_of_val(v.normals.as_slice())
         + size_of_val(v.tangents.as_slice())
         + v.has_uv.len()
+        + v.framing_mask.len()
         + size_of_val(v.triangles.as_slice())
         + size_of_val(v.cutout_bounds.as_ref())
         + size_of_val(v.skin.as_slice())

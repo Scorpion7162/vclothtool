@@ -215,6 +215,58 @@ fn invisible_patch(
 }
 
 impl Preview {
+    // Keep vertex buffers between scan samples. Garments attached to the same
+    // immutable rig share one set of skin transforms within each sample.
+    fn clipping_points(
+        &self,
+        phase: Option<f32>,
+        triangles: &[Vec<usize>],
+        points: &mut Vec<Vec<Vec3>>,
+    ) {
+        points.resize_with(triangles.len(), Vec::new);
+        let mut cache = std::collections::HashMap::new();
+        let mut matrices = Vec::new();
+        let mut slots = Vec::new();
+        for ((part, indices), out) in self.visible_layers().zip(triangles).zip(points) {
+            out.clear();
+            if indices.is_empty() {
+                continue;
+            }
+            let positions = part.positions().take(part.normals.len());
+            let Some(phase) = phase else {
+                out.extend(positions);
+                continue;
+            };
+            slots.clear();
+            for rig in &part.rigs {
+                let slot = cache.entry(Arc::as_ptr(&rig.0)).or_insert_with(|| {
+                    let mut globals = rig.globals_with_clip(
+                        (phase * std::f32::consts::TAU).sin(),
+                        self.animation.as_ref(),
+                        phase,
+                        self.animation_root_motion,
+                    );
+                    for (global, inverse) in globals.iter_mut().zip(&rig.inverse_bind) {
+                        *global = *global * *inverse;
+                    }
+                    matrices.push(globals);
+                    matrices.len() - 1
+                });
+                slots.push(*slot);
+            }
+            out.extend(positions.enumerate().map(|(i, point)| {
+                if let Some(skin) = part.skin.get(i).copied().flatten()
+                    && let Some(&slot) = skin.rig.and_then(|rig| slots.get(rig))
+                    && skin.mapped(&part.rigs)
+                {
+                    skin.transform_point(&matrices[slot], point)
+                } else {
+                    point
+                }
+            }));
+        }
+    }
+
     // Keep the selected region in model space. Moving to another sample
     // must not follow the garment or alter the user's saved camera.
     pub(crate) fn frame_crossings(&mut self, camera: ViewportCamera) -> Result<()> {
@@ -361,6 +413,10 @@ impl Preview {
         use crate::preview::ClippingTrack;
         ensure!(!cancelled(), "Scan cancelled");
         let triangles = self.clipping_triangles();
+        ensure!(
+            self.visible_layers().count() == triangles.len() || triangles.is_empty(),
+            "Unable to inspect this pose"
+        );
         if self.between_garments {
             ensure!(
                 triangles.iter()
@@ -399,12 +455,10 @@ impl Preview {
         if let Some(pair) = selected_pair {
             pairs.insert(pair, vec![0; samples]);
         }
+        let mut points = Vec::new();
         for (i, phase) in phases.into_iter().enumerate() {
             ensure!(!cancelled(), "Scan cancelled");
-            let points: Vec<_> = self
-                .visible_layers()
-                .map(|part| self.posed_geometry(part, phase).1)
-                .collect();
+            self.clipping_points(phase, &triangles, &mut points);
             let hits = self.intersections_for(points.iter().map(Vec::as_slice), &triangles, None, &cancelled, |a, b, count| {
                 pairs.entry((a, b)).or_insert_with(|| vec![0; samples])[i] = count;
             }).ok_or_else(|| anyhow::anyhow!("Scan cancelled"))?;
@@ -423,7 +477,7 @@ impl Preview {
         // A triangle may touch several garments. Pair counts are independent
         // and must never be added into the unique all-garments totals.
         let mut pairs: Vec<_> = pairs.into_iter().collect();
-        pairs.sort_by_key(|(_, counts)| std::cmp::Reverse(counts.iter().copied().max()));
+        pairs.sort_by_cached_key(|(_, counts)| std::cmp::Reverse(counts.iter().copied().max()));
         for ((a, b), counts) in pairs {
             let frames = result[0].frames.iter().zip(counts)
                 .map(|(&(phase, _), count)| (phase, count)).collect();
@@ -459,8 +513,8 @@ impl Preview {
         };
         let mut hits = Vec::with_capacity(layers.len());
         let mut faces = Vec::new();
-        for &(mesh, points) in &layers {
-            if points.len() != mesh.vertices.len() {
+        for (i, &(mesh, points)) in layers.iter().enumerate() {
+            if !triangles[i].is_empty() && points.len() != mesh.vertices.len() {
                 return Some(Vec::new());
             }
             hits.push(vec![false; mesh.triangles.len()]);
@@ -932,6 +986,14 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let [start, end] = phases.map(pose);
+        let triangles = scene.clipping_triangles();
+        let mut scan_points = Vec::new();
+        for phase in [None, phases[0], phases[1]] {
+            scene.clipping_points(phase, &triangles, &mut scan_points);
+            let rendered = pose(phase);
+            assert_eq!(scan_points[..2], rendered[..2]);
+            assert!(scan_points[2].is_empty(), "Excluded head needs no skinning");
+        }
         assert_ne!(start[1], end[1], "The upper body must move during the run");
         let overlay = |points: &[Vec<Vec3>]| {
             scene.clipping_faces(points.iter().map(Vec::as_slice))

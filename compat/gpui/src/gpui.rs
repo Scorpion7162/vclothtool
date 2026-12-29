@@ -6,6 +6,80 @@
 
 extern crate self as gpui;
 
+/// One visual row of a multiline edit field, including soft wraps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessibleTextRow {
+    /// Start byte in the original UTF-8 value, even for an offscreen row.
+    pub start: usize,
+    /// Visible part of this row in logical client coordinates.
+    pub bounds: Bounds<Pixels>,
+    /// Slice of the control's glyph positions. Empty for offscreen rows.
+    pub positions: std::ops::Range<usize>,
+}
+
+/// Semantics of one visible control in the most recently painted frame.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct AccessibleControl {
+    /// Identity of the action, independent of screen position.
+    pub id: u64,
+    /// Human-readable label.
+    pub name: SharedString,
+    /// Clipped, client-relative bounds in logical pixels.
+    pub bounds: Bounds<Pixels>,
+    /// Receives keyboard input.
+    pub focused: bool,
+    /// Unavailable in the current state.
+    pub disabled: bool,
+    /// Current state of a two-state control.
+    pub checked: Option<bool>,
+    /// Current text of an edit field.
+    pub value: Option<SharedString>,
+    /// Has a click handler that can be activated by keyboard.
+    pub invokable: bool,
+    /// Accepts a replacement string through the platform value pattern.
+    pub writable: bool,
+    /// Allows line breaks in a replacement value.
+    pub multiline: bool,
+    /// Currently receives typed text, including while a search result has focus.
+    pub typing: bool,
+    /// Anchor and active caret, expressed as UTF-8 byte offsets.
+    pub selection: Option<(usize, usize)>,
+    /// Visible UTF-8 character boundaries and their client-relative x positions.
+    pub text_positions: Vec<(usize, Pixels)>,
+    /// At a soft wrap, show the active caret at the preceding row's end.
+    pub caret_at_row_end: bool,
+    /// Visual rows for wrapped text. Single-line fields use their control bounds.
+    pub text_rows: Vec<AccessibleTextRow>,
+    /// Visible byte intervals, excluding elided content between shaped runs.
+    pub visible_text: Vec<std::ops::Range<usize>>,
+}
+
+/// Text selection offsets refer to one specific version of an editor's value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessibleSelection {
+    /// The text that was present when the selection was requested.
+    pub text: SharedString,
+    /// UTF-8 byte offset of the stationary endpoint.
+    pub anchor: usize,
+    /// UTF-8 byte offset of the moving endpoint.
+    pub caret: usize,
+    /// Some requests scrolling to the top or bottom without selecting.
+    pub scroll_to_top: Option<bool>,
+}
+
+/// A request dispatched to a window by assistive technology.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessibleRequest {
+    /// Stable ID from the visible control tree.
+    pub id: u64,
+    /// Move focus without activating the control.
+    pub focus: bool,
+    /// Select existing text without replacing it or activating a control.
+    pub selection: Option<AccessibleSelection>,
+    /// Replace the edit field contents instead of activating a button.
+    pub value: Option<SharedString>,
+}
+
 #[macro_use]
 mod action;
 mod app;

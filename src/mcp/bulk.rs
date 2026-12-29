@@ -3,30 +3,41 @@ use crate::{
     bulk::{BehaviorEdit, Operation, edit_batch_with_behavior},
     project,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::PathBuf};
 
 pub(super) fn schema() -> Value {
+    let mut schema = edit_schema();
+    schema["required"] = json!(["project", "destination", "items"]);
+    for field in ["project", "destination"] {
+        schema["properties"][field] = json!({"type":"string","minLength":1});
+    }
+    schema
+}
+
+pub(super) fn edit_schema() -> Value {
     let text = json!({"type":"string","minLength":1});
     let effect = json!({"type":"object","additionalProperties":false,"required":["name","intensity","duration","delay"],"properties":{"name":{"type":"string","minLength":1},"intensity":{"type":"number"},"duration":{"type":"number"},"delay":{"type":"number"}}});
     let tags = json!({"type":"array","items":text});
     json!({
         "type":"object","additionalProperties":false,
-        "required":["project","destination","items"],
+        "required":["items"],"minProperties":2,
         "properties":{
-            "project":text,"destination":text,
             "mask_edit":{"type":"string","enum":["model","offset","both","clear"],"description":"Use alone with mask_source except clear. Model keeps existing offsets."},
             "mask_source":{"type":"integer","minimum":0,"description":"Zero-based source garment for mask_edit."},
-            "shared_ytd_folder":{"type":"string","description":"Attach unique matching YTDs to untextured garments. Use alone."},
+            "shared_ytd_folder":{"type":"string","minLength":1,"description":"Attach unique matching YTDs to untextured garments. Use alone."},
             "move_to":{"type":"integer","minimum":0,"description":"Move selected garments together to this zero-based start in original project order. Use alone."},
             "items":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"integer","minimum":0}},
             "remove_tags":tags,"add_tags":tags,"group":text,"flip_gender":{"type":"boolean"},"split_overflow":{"type":"boolean"},
             "collection":{"type":"string","maxLength":48,"pattern":"^[a-zA-Z0-9_-]*$","description":"Assign the selected garments to a collection, or clear with an empty string."},
             "slot":{"type":"string","enum":crate::pack::SLOTS},
+            "copy_shop":{"type":"object","additionalProperties":false,"required":["item","texture"],"properties":{"item":{"type":"integer","minimum":0},"texture":{"type":"integer","minimum":0}},"description":"Copy price, store and restrictions from a filled variation. Omit shop."},
+            "copy_fitting":{"type":"integer","minimum":0,"description":"Copy the fitting setting from this row to matching slots. Omit fitting."},
             "shop":{"type":"object","minProperties":1,"additionalProperties":false,"description":"Apply supplied fields to every non-reserved texture on selected garments.","properties":{"price":{"type":"integer","minimum":0,"maximum":2147483647},"store":{"type":"string","enum":crate::pack::shop::STORES.map(|s|s.1)},"restrictions":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9_]{1,64}$"},"uniqueItems":true}}},
             "secondary_sound":{"type":"string","minLength":1,"description":"Second component sound preset. Use none to clear. Props have no secondary sound."},
-            "sound":{"type":"string","minLength":1,"description":"Sound preset valid for every chosen slot. Use none to clear."},
+            "sound":{"type":"string","minLength":1,"description":"Sound preset valid for every chosen slot. See garment_options. Use none to clear."},
+            "reset_behavior":{"type":"boolean","enum":[true],"description":"Reset sound, drawable flags and prop rendering to empty values. Use alone."},
             "reviewed_options":{"type":"boolean","description":"Mark imported Durty switches reviewed (true) or reopen review (false). Every selected garment must have imported options."},
             "equip_effects":{"type":"object","additionalProperties":false,"properties":{"put_on":effect,"take_off":effect},"description":"Custom first-person equip effects; enables equip blink. Cannot combine with equip_blink."},
             "equip_blink":{"type":"boolean","description":"First-person equip and remove blink for hats, glasses, masks, legs and undershirts."},
@@ -44,10 +55,23 @@ pub(super) fn schema() -> Value {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Batch {
+struct Request {
     project: String,
     destination: PathBuf,
+    #[serde(flatten)]
+    batch: Batch,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShopSource {
+    item: usize,
+    texture: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Batch {
     items: Vec<usize>,
     mask_edit: Option<crate::pack::MaskEdit>,
     mask_source: Option<usize>,
@@ -65,8 +89,12 @@ struct Batch {
     slot: Option<String>,
     collection: Option<String>,
     shop: Option<crate::pack::shop::ShopEdit>,
+    copy_shop: Option<ShopSource>,
+    copy_fitting: Option<usize>,
     sound: Option<String>,
     secondary_sound: Option<String>,
+    #[serde(default)]
+    reset_behavior: bool,
     equip_blink: Option<bool>,
     equip_effects: Option<crate::pack::EquipEffects>,
     #[serde(default)]
@@ -81,19 +109,58 @@ struct Batch {
 }
 
 pub(super) fn run(args: &Value) -> Result<Value> {
-    let batch: Batch = serde::Deserialize::deserialize(args)?;
+    let request: Request = serde::Deserialize::deserialize(args)?;
+    let source_file = project_file(&request.project)?;
+    let mut p = project::open(&source_file)?;
+    let mut scratch = Vec::new();
+    let mut report = apply(
+        &mut p,
+        request.batch,
+        args.as_object().context("Expected bulk edits")?.len() - 2,
+        &mut scratch,
+    )?;
+    create_directory(&request.destination, |stage| {
+        project::stage_revision(stage, p, &source_file)
+    })?;
+    report["project"] = json!(request.destination.join("pack.vcloth"));
+    Ok(report)
+}
+
+pub(super) fn apply(
+    p: &mut project::Project,
+    mut batch: Batch,
+    fields: usize,
+    scratch: &mut Vec<tempfile::TempDir>,
+) -> Result<Value> {
     let indices: BTreeSet<_> = batch.items.iter().copied().collect();
     ensure!(
         !indices.is_empty() && indices.len() == batch.items.len(),
         "Select unique garment indices"
     );
-    let source_file = project_file(&batch.project)?;
-    let mut p = project::open(&source_file)?;
+    ensure!(
+        indices.last().is_some_and(|i| *i < p.items.len()),
+        "Unknown garment"
+    );
+    if batch.reset_behavior {
+        ensure!(
+            fields == 2,
+            "Use reset_behavior separately from other edits"
+        );
+        let mut changed = 0;
+        for &index in &indices {
+            crate::progress::checkpoint()?;
+            let behavior = &mut p.items[index].behavior;
+            if *behavior != Default::default() {
+                *behavior = Default::default();
+                changed += 1;
+            }
+        }
+        return Ok(json!({"selected":indices.len(),"changed":changed,"added":0}));
+    }
     if let Some(mode) = batch.mask_edit {
         ensure!(p.addon, "Choose an add-on project");
         ensure!(
-            args.as_object()
-                .is_some_and(|o| o.len() == 4 + usize::from(batch.mask_source.is_some())),
+            fields == 2 + usize::from(batch.mask_source.is_some()),
             "Use mask_edit separately from other edits"
         );
         let changes = mode.changes(&p.items, &indices, batch.mask_source)?;
@@ -101,12 +168,7 @@ pub(super) fn run(args: &Value) -> Result<Value> {
         for (i, mask) in changes {
             p.items[i].first_person_mask = mask;
         }
-        create_directory(&batch.destination, |stage| {
-            project::stage_revision(stage, p, &source_file)
-        })?;
-        return Ok(
-            json!({"project":batch.destination.join("pack.vcloth"),"selected":indices.len(),"changed":changed,"added":0}),
-        );
+        return Ok(json!({"selected":indices.len(),"changed":changed,"added":0}));
     }
     ensure!(
         batch.mask_source.is_none(),
@@ -114,7 +176,7 @@ pub(super) fn run(args: &Value) -> Result<Value> {
     );
     if let Some(folder) = batch.shared_ytd_folder {
         ensure!(
-            args.as_object().is_some_and(|o| o.len() == 4),
+            fields == 2,
             "Use shared_ytd_folder separately from other edits"
         );
         let tmp = tempfile::tempdir()?;
@@ -127,27 +189,30 @@ pub(super) fn run(args: &Value) -> Result<Value> {
         for (i, item) in edits {
             p.items[i] = item;
         }
-        create_directory(&batch.destination, |stage| {
-            project::stage_revision(stage, p, &source_file)
-        })?;
-        return Ok(
-            json!({"project":batch.destination.join("pack.vcloth"),"selected":indices.len(),"changed":changed,"added":0}),
-        );
+        scratch.push(tmp);
+        return Ok(json!({"selected":indices.len(),"changed":changed,"added":0}));
     }
     if let Some(start) = batch.move_to {
-        ensure!(
-            args.as_object().is_some_and(|o| o.len() == 4),
-            "Use move_to separately from other edits"
-        );
+        ensure!(fields == 2, "Use move_to separately from other edits");
         let order = crate::bulk::block_order(p.items.len(), &indices, start)?;
         let changed = indices.iter().filter(|&&i| order[i] != i).count();
         crate::bulk::apply_order(&mut p.items, order);
-        create_directory(&batch.destination, |stage| {
-            project::stage_revision(stage, p, &source_file)
-        })?;
-        return Ok(
-            json!({"project":batch.destination.join("pack.vcloth"),"selected":indices.len(),"changed":changed,"added":0,"move_to":start}),
+        return Ok(json!({"selected":indices.len(),"changed":changed,"added":0,"move_to":start}));
+    }
+    if let Some(source) = batch.copy_shop {
+        ensure!(batch.shop.is_none(), "Choose shop or copy_shop");
+        let item = p.items.get(source.item).context("Unknown shop source")?;
+        ensure!(
+            source.texture < item.textures.len(),
+            "Unknown shop variation"
         );
+        batch.shop = Some(crate::pack::shop::ShopEdit::read(item, source.texture)?);
+    }
+    if let Some(source) = batch.copy_fitting {
+        ensure!(batch.fitting.is_none(), "Choose fitting or copy_fitting");
+        batch.fitting = Some(crate::bulk::Fitting::read(
+            p.items.get(source).context("Unknown fitting source")?,
+        )?);
     }
     ensure!(
         p.addon || batch.collection.is_none(),
@@ -167,10 +232,6 @@ pub(super) fn run(args: &Value) -> Result<Value> {
         )
         .chain(batch.slot.as_deref().map(|s| (Operation::Category, s)))
         .chain(batch.flip_gender.then_some((Operation::Flip, "")));
-    ensure!(
-        indices.last().is_some_and(|i| *i < p.items.len()),
-        "Unknown garment"
-    );
     ensure!(
         !batch.split_overflow || p.addon,
         "Splitting requires an add-on project."
@@ -192,7 +253,7 @@ pub(super) fn run(args: &Value) -> Result<Value> {
         reviewed_options: batch.reviewed_options,
     };
     let (items, changed, added) = edit_batch_with_behavior(
-        p.items,
+        std::mem::take(&mut p.items),
         &indices,
         operations,
         batch.split_overflow,
@@ -200,12 +261,7 @@ pub(super) fn run(args: &Value) -> Result<Value> {
         batch.shop.as_ref(),
     )?;
     p.items = items;
-    create_directory(&batch.destination, |stage| {
-        project::stage_revision(stage, p, &source_file)
-    })?;
-    Ok(
-        json!({"project":batch.destination.join("pack.vcloth"),"selected":indices.len(),"changed":changed,"added":added}),
-    )
+    Ok(json!({"selected":indices.len(),"changed":changed,"added":added}))
 }
 
 #[cfg(test)]

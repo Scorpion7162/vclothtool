@@ -139,9 +139,10 @@ impl PlatformAtlas for DirectXAtlas {
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
-        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        let id = tile.texture_id;
 
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &mut lock.monochrome_textures,
@@ -165,6 +166,8 @@ impl PlatformAtlas for DirectXAtlas {
                     lock.spare = Some(texture);
                 }
             } else {
+                // Reclaim empty buckets while other images still pin this page.
+                texture.allocator.deallocate(tile.tile_id.into());
                 *texture_slot = Some(texture);
             }
         }
@@ -212,7 +215,14 @@ impl DirectXAtlasState {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        // Clamping an oversized request creates a GPU page that cannot hold
+        // its first tile, so no key would ever release it on eviction.
+        if !(1..=MAX_ATLAS_SIZE.width.0).contains(&min_size.width.0)
+            || !(1..=MAX_ATLAS_SIZE.height.0).contains(&min_size.height.0)
+        {
+            return None;
+        }
+        let size = min_size.max(&DEFAULT_ATLAS_SIZE);
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;

@@ -345,11 +345,13 @@ impl Project {
             let defaults = other.layout();
             let male = defaults.collection("", "male", 0);
             let female = defaults.collection("", "female", 0);
+            let current_male = self.layout().collection("", "male", 0);
+            let current_female = self.layout().collection("", "female", 0);
             for item in &mut other.items {
-                let inherited = if item.gender == "female" {
-                    &female
+                let (inherited, current) = if item.gender == "female" {
+                    (&female, &current_female)
                 } else {
-                    &male
+                    (&male, &current_male)
                 };
                 let incoming = if item.collection.is_empty() {
                     inherited
@@ -357,7 +359,6 @@ impl Project {
                     &item.collection
                 };
                 if !incoming.is_empty() {
-                    let current = self.layout().collection("", &item.gender, 0);
                     item.collection = if current.eq_ignore_ascii_case(incoming) {
                         String::new()
                     } else {
@@ -422,7 +423,7 @@ impl Project {
             {
                 ensure!(
                     existing.path == mesh.path
-                        || std::fs::read(&existing.path)? == std::fs::read(&mesh.path)?,
+                        || super::identical(Path::new(&existing.path), Path::new(&mesh.path))?,
                     "Conflicting tattoo placement meshes. Choose the same mesh in both projects."
                 );
             } else {

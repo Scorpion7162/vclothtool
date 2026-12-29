@@ -41,7 +41,7 @@ impl Budget {
             self.entries = remaining;
             return self.expand(nested, depth);
         }
-        let mut zip = ZipArchive::new(file.try_clone()?)?;
+        let mut zip = read_zip(&file, Some(root))?;
         ensure!(zip.len() <= self.entries, "Too many archive entries");
         self.entries -= zip.len();
         verify_entry_count(&mut file, zip.central_directory_start(), zip.len())?;
@@ -72,6 +72,7 @@ impl Budget {
             self.write(&path, entry.size(), &mut entry, &mut nested)?;
         }
         drop(zip);
+        drop(names);
         self.expand(nested, depth)
     }
 
@@ -94,16 +95,23 @@ impl Budget {
             fs::File::create_new(path)?
         };
         let mut remaining = size;
+        let name = || path.file_name().unwrap_or_default().to_string_lossy();
+        let failure = || extraction_error(&name());
         while remaining > 0 {
             progress::checkpoint()?;
             let chunk = remaining.min(1 << 20);
             ensure!(
-                io::copy(&mut data.take(chunk), &mut output)? == chunk,
-                "Truncated archive entry"
+                io::copy(&mut data.take(chunk), &mut output).with_context(failure)? == chunk,
+                "Truncated archive entry {}",
+                name()
             );
             remaining -= chunk;
         }
-        ensure!(data.read(&mut [0])? == 0, "Incorrect archive entry size");
+        ensure!(
+            data.read(&mut [0]).with_context(failure)? == 0,
+            "Incorrect archive entry size for {}",
+            name()
+        );
         Ok(())
     }
 
@@ -157,6 +165,29 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn damaged_zip_names_the_archive_and_suggests_recovery_without_publishing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let damaged = tmp.path().join("shirts.zip");
+        let wrapped = tmp.path().join("bundle.zip");
+        let dest = tmp.path().join("result");
+        let bytes = b"PK\x03\x04incomplete";
+        fs::write(&damaged, bytes)?;
+        zip(&wrapped, &[("shirts.zip", bytes)])?;
+        for (source, name) in [(&damaged, "shirts.zip"), (&wrapped, "inner ZIP")] {
+            let error = import_archive(source, &dest).unwrap_err().to_string();
+            assert!(
+                error.contains(name) && error.contains("Download"),
+                "{error}"
+            );
+            assert!(!dest.exists());
+        }
+        let error = expand(&[wrapped], &tmp.path().join("scratch")).unwrap_err();
+        assert!(format!("{error:#}").contains("Cannot read shirts.zip"));
+        assert_eq!(fs::read(damaged)?, bytes);
+        Ok(())
     }
 
     #[test]

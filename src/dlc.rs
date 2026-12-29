@@ -174,7 +174,9 @@ fn stream_paths(
         let filename = filename.as_str();
         let (archive, path) = if tattoos.contains(filename) {
             ("tattoos", filename.to_owned())
-        } else if crate::extras::validate_makeup_name(filename).is_ok() {
+        } else if filename.starts_with("mp_fm_faov_")
+            && crate::extras::validate_makeup_name(filename).is_ok()
+        {
             ("ped_mp_overlay_txds", filename.to_owned())
         } else if fps_mask_resource_version(filename).is_some() {
             (MASK_ARCHIVE, filename.to_owned())

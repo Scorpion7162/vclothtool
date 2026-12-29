@@ -2,7 +2,7 @@
 use crate::{
     Action, AssetHint, Studio, asset_leaf,
     tools::Tool,
-    ui::{self, BtnStyle},
+    ui::{self, BtnStyle, rgb},
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -57,9 +57,11 @@ pub(crate) struct BatchReview {
 // Match the two plan formats from the right so separators in filenames survive.
 fn cells(line: &str, export: bool) -> [String; 4] {
     if export {
-        if let Some((name, count)) = line.rsplit_once(" · ") {
+        if let Some((prefix, count)) = line.rsplit_once(" · ")
+            && let Some((row, name)) = prefix.split_once(" · ")
+        {
             return [
-                asset_leaf(name),
+                format!("{row} · {}", asset_leaf(name)),
                 count.to_owned(),
                 String::new(),
                 String::new(),
@@ -80,6 +82,46 @@ fn cells(line: &str, export: bool) -> [String; 4] {
 }
 
 impl BatchReview {
+    pub(crate) fn accessibility(&self) -> String {
+        let mut parts = vec![format!(
+            "{}. {}. Page {} of {}",
+            self.title,
+            self.summary,
+            self.page + 1,
+            self.pages()
+        )];
+        if self.refreshed {
+            parts.push("Changes detected. Review again".into());
+        }
+        let start = self.page * ROWS;
+        match &self.content {
+            BatchContent::Tool(_, rows) => {
+                parts.extend(rows.iter().skip(start).take(ROWS).cloned())
+            }
+            BatchContent::Folder(impact) => {
+                parts.push(format!(
+                    "{}. {} outfit warnings. Keys 1 to 3 change tabs",
+                    impact.headers().join(", "),
+                    impact.warnings
+                ));
+                parts.extend(
+                    impact.tables[impact.tab]
+                        .iter()
+                        .skip(start)
+                        .take(ROWS)
+                        .map(|row| row.join(", ")),
+                );
+            }
+        }
+        let hint = match &self.content {
+            BatchContent::Folder(_) => "Enter imports all pages. Escape goes back",
+            BatchContent::Tool(_, rows) if rows.is_empty() => "Apply disabled. Escape closes",
+            BatchContent::Tool(_, _) => "Enter applies all pages. Escape cancels",
+        };
+        parts.push(hint.into());
+        parts.join(". ")
+    }
+
     fn len(&self) -> usize {
         match &self.content {
             BatchContent::Tool(_, rows) => rows.len(),
@@ -192,6 +234,7 @@ impl BatchReview {
             if let Some(hint) = hint {
                 table = table.child(
                     row.id(("batch-review-row", start + n))
+                        .accessible_name(hint.clone())
                         .tooltip(move |_, cx| cx.new(|_| AssetHint(hint.clone())).into()),
                 );
             } else {
@@ -253,14 +296,15 @@ impl BatchReview {
         }
         footer = footer.child(div().flex_1());
         let actions = if folder {
-            [(false, "Back", 84.), (true, "Import", 100.)]
+            [(false, "Back   Esc", 88.), (true, "Import   Enter", 126.)]
         } else {
-            [(false, "Cancel", 84.), (true, "Apply all", 100.)]
+            [(false, "Cancel   Esc", 88.), (true, "Apply all   Enter", 126.)]
         };
         for (apply, label, w) in actions {
             let enabled = !apply || folder || self.len() > 0;
+            let style = if apply { BtnStyle::Primary } else { BtnStyle::Secondary };
             footer = footer.child(
-                ui::styled_button_enabled(label, label, BtnStyle::Secondary, enabled)
+                ui::styled_button_enabled(label, label, style, enabled)
                     .w(px(w))
                     .justify_center()
                     .when(enabled, |d| {
@@ -300,7 +344,7 @@ impl BatchReview {
                         d.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(ui::TEXT_MUTED))
+                                .text_color(rgb(ui::WARNING_TEXT))
                                 .child("Changes detected · Review again"),
                         )
                     }),
@@ -313,6 +357,7 @@ impl BatchReview {
                     .right(px(16.))
                     .text_xs()
                     .text_color(rgb(ui::TEXT_MUTED))
+                    .accessible_name(self.summary.clone())
                     .child(self.summary.clone()),
             )
             .when(folder, |body| {
@@ -336,6 +381,7 @@ impl BatchReview {
                             name,
                             BtnStyle::Chip(tab == impact.tab),
                         )
+                        .when(tab == impact.tab, |d| d.accessible_name(format!("{label}, {count}, selected")))
                         .h(px(24.))
                         .text_xs()
                         .when(tab == 2 && impact.warnings > 0, |d| {
@@ -356,6 +402,7 @@ impl BatchReview {
         div()
             .absolute()
             .inset_0()
+            .accessible_scope()
             .occlude()
             .bg(rgba(0x00000099))
             .child(
@@ -395,6 +442,7 @@ mod tests {
         assert_eq!((review.len(), review.page, review.pages()), (0, 0, 1));
         review.key("3");
         assert_eq!((review.len(), review.page), (1, 0));
+        assert!(review.accessibility().contains("Winter, Lost link"));
         review.key("1");
         assert_eq!((review.len(), review.page), (9, 0));
     }
@@ -425,8 +473,8 @@ mod tests {
             ["top · a.ytd", "2", "1024×512", "512×256"]
         );
         assert_eq!(
-            cells("mp_f_pack^top.ydd · 7 colours", true),
-            ["top.ydd", "7 colours", "", ""]
+            cells("Row 12 · winter/mp_f_pack^top · blue.ydd · 7 colours", true),
+            ["Row 12 · top · blue.ydd", "7 colours", "", ""]
         );
     }
 }

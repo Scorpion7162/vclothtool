@@ -29,6 +29,17 @@ fn item_index(path: &str) -> Option<usize> {
         .ok()
 }
 
+fn change_value(change: &Change, value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Number(n) if change.path.ends_with("/@position") => {
+            format!("#{}", n.as_u64().unwrap_or_default() + 1)
+        }
+        serde_json::Value::Null => "—".into(),
+        serde_json::Value::String(s) if !s.is_empty() => s.clone(),
+        _ => value.to_string(),
+    }
+}
+
 fn field_label(path: &str) -> String {
     if path.ends_with("/@position") {
         return "Project position".into();
@@ -131,6 +142,39 @@ impl Viewer {
             .or_else(|| self.matches.get(self.page * PAGE).copied())?;
         self.garments.get(&positions(&self.rows[row])?)?.current
     }
+    pub(super) fn accessibility(&self) -> String {
+        let pos = self.cursor();
+        let Some(&index) = self.matches.get(pos) else {
+            return format!(
+                "{}. No matching changes. Ctrl+Backspace clears the filter.",
+                self.title
+            );
+        };
+        let change = &self.rows[index];
+        let garment = positions(change)
+            .and_then(|i| self.garments.get(&i))
+            .map_or("", |g| g.title.as_str());
+        let open = if self.selected().is_some() {
+            " Enter opens garment."
+        } else {
+            ""
+        };
+        format!(
+            "{}. {} of {}. {garment} {}. Before {}. After {}. Up and Down move.{open}",
+            self.title,
+            pos + 1,
+            self.matches.len(),
+            field_label(&change.path),
+            change_value(change, &change.before),
+            change_value(change, &change.after)
+        )
+    }
+
+    fn cursor(&self) -> usize {
+        self.expanded
+            .and_then(|index| self.matches.binary_search(&index).ok())
+            .unwrap_or(self.page * PAGE)
+    }
     pub fn step(&mut self, step: i8) {
         self.page = self
             .page
@@ -145,38 +189,76 @@ impl Viewer {
             "f2" => return Some(Action::ExportChanges),
             "left" | "pageup" => return Some(Action::ChangePage(-1)),
             "right" | "pagedown" => return Some(Action::ChangePage(1)),
+            "up" | "down" if !self.matches.is_empty() => {
+                let pos = if key == "up" {
+                    self.cursor().saturating_sub(1)
+                } else {
+                    (self.cursor() + 1).min(self.matches.len() - 1)
+                };
+                self.page = pos / PAGE;
+                self.expanded = Some(self.matches[pos]);
+            }
             "home" | "end" => {
                 self.page = if key == "end" { self.last() } else { 0 };
                 self.expanded = None;
                 return None;
             }
             "backspace" => {
-                self.query.pop();
+                if self.query.pop().is_some() {
+                    self.filter(true);
+                }
             }
-            "space" if self.query.len() < 100 => self.query.push(' '),
-            k if k.chars().count() == 1 && self.query.len() < 100 => {
-                self.query.push_str(&k.to_lowercase())
-            }
-            _ => return None,
+            "space" => self.append(" "),
+            k if k.chars().count() == 1 => self.append(k),
+            _ => {}
         }
+        None
+    }
+    pub(super) fn clear(&mut self) {
+        self.query.clear();
+        self.filter(true);
+    }
+    pub(super) fn append(&mut self, text: &str) {
+        let old_len = self.query.len();
+        self.query.extend(
+            text.chars()
+                .filter(|c| !c.is_control())
+                .flat_map(char::to_lowercase)
+                .take(100usize.saturating_sub(self.query.chars().count())),
+        );
+        if self.query.len() != old_len {
+            self.filter(old_len == 0 || text.chars().count() > 1);
+        }
+    }
+    fn filter(&mut self, rebuild: bool) {
         self.page = 0;
         self.expanded = None;
-        self.matches.clear();
-        let terms: Vec<_> = self.query.split_whitespace().collect();
-        self.matches
-            .extend(self.rows.iter().enumerate().filter_map(|(index, change)| {
+        // Appending can only narrow the previous results. Backspace can
+        // restore removed rows, so start again from the complete report.
+        if rebuild {
+            self.matches.clear();
+            self.matches.extend(0..self.rows.len());
+        }
+        let query = if rebuild {
+            self.query.as_str()
+        } else {
+            self.query
+                .rsplit(char::is_whitespace)
+                .next()
+                .unwrap_or_default()
+        };
+        let terms: Vec<_> = query.split_whitespace().collect();
+        if !terms.is_empty() {
+            self.matches.retain(|&index| {
+                let change = &self.rows[index];
                 let item = positions(change).and_then(|i| self.garments.get(&i));
-                terms
-                    .iter()
-                    .all(|term| {
-                        change.path.contains(term)
-                            || item.is_some_and(|g| g.keywords.contains(term))
-                            || (!change.path.is_ascii()
-                                && change.path.to_lowercase().contains(term))
-                    })
-                    .then_some(index)
-            }));
-        None
+                terms.iter().all(|term| {
+                    change.path.contains(term)
+                        || item.is_some_and(|g| g.keywords.contains(term))
+                        || (!change.path.is_ascii() && change.path.to_lowercase().contains(term))
+                })
+            });
+        }
     }
     pub fn save(&self, path: &Path) -> Result<()> {
         anyhow::ensure!(
@@ -205,7 +287,7 @@ impl Viewer {
             .context("Choose a new report filename")?;
         Ok(())
     }
-    pub fn panel(&self, cx: &mut Context<Studio>) -> Div {
+    pub fn panel(&self, window: &mut Window, cx: &mut Context<Studio>) -> Div {
         use crate::Action::*;
         let mut heading = row()
             .child(Studio::button("Back   Esc", CloseChanges, false, cx))
@@ -237,6 +319,7 @@ impl Viewer {
             .flex_1()
             .min_h_0()
             .id(("change-list", self.page))
+            .track_scroll(&review_scroll(window, cx, self.page, self.cursor() % PAGE))
             .overflow_y_scroll();
         for &index in self.matches.iter().skip(self.page * PAGE).take(PAGE) {
             let change = &self.rows[index];
@@ -249,21 +332,24 @@ impl Viewer {
                     .when(!open, |d| d.truncate())
                     .child(text)
             };
-            let value = |v: &serde_json::Value| match v {
-                serde_json::Value::Number(n) if change.path.ends_with("/@position") => {
-                    format!("#{}", n.as_u64().unwrap_or_default() + 1)
-                }
-                serde_json::Value::Null => "—".into(),
-                serde_json::Value::String(s) if !s.is_empty() => s.clone(),
-                _ => v.to_string(),
-            };
+            let garment = positions(change).and_then(|i| self.garments.get(&i));
+            let before = change_value(change, &change.before);
+            let after = change_value(change, &change.after);
             list = list.child(
                 row()
                     .id(("change", index))
+                    .accessible_name(format!(
+                        "{} {}. Before {before}. After {after}",
+                        garment.map_or("", |g| g.title.as_str()),
+                        field_label(&change.path)
+                    ))
+                    .accessible_focused(self.matches.get(self.cursor()) == Some(&index))
                     .flex_none()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(if open { 0x40263a } else { PANEL }))
+                    .border_l_2()
+                    .border_color(rgb(if open { ui::FOCUS_RING } else { PANEL }))
+                    .bg(rgb(if open { ui::ACCENT_SOFT } else { PANEL }))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(0x393239)))
                     .child(
@@ -271,19 +357,14 @@ impl Viewer {
                             .gap_0()
                             .flex_1()
                             .min_w_0()
-                            .when_some(
-                                positions(change).and_then(|i| self.garments.get(&i)),
-                                |d, g| {
-                                    d.child(
-                                        div().when(!open, |d| d.truncate()).child(g.title.clone()),
-                                    )
-                                },
-                            )
+                            .when_some(garment, |d, g| {
+                                d.child(div().when(!open, |d| d.truncate()).child(g.title.clone()))
+                            })
                             .child(note(field_label(&change.path)).when(!open, |d| d.truncate()))
                             .when(open, |d| d.child(note(change.path.clone()))),
                     )
-                    .child(cell(value(&change.before), 0xffc7bc))
-                    .child(cell(value(&change.after), 0xb4ecd1))
+                    .child(cell(before, 0xffc7bc))
+                    .child(cell(after, 0xb4ecd1))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if let Some(view) = &mut s.changes {
                             view.expanded = (!open).then_some(index);
@@ -300,19 +381,50 @@ impl Viewer {
             }));
         }
         col()
+            .accessible_scope()
             .p_4()
             .flex_1()
             .min_h_0()
             .child(heading)
             .child(
                 row()
-                    .child(div().flex_1().rounded_md().bg(rgb(PANEL)).p_2().child(
-                        if self.query.is_empty() {
-                            "Filter by garment, filename or field".to_owned()
-                        } else {
-                            self.query.clone()
-                        },
-                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .rounded_md()
+                            .bg(rgb(PANEL))
+                            .p_2()
+                            .accessible_name("Filter changes")
+                            .accessible_value(self.query.clone())
+                            .accessible_typing(true)
+                            .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                                if let Some(view) = &mut s.changes {
+                                    view.clear();
+                                    view.append(text);
+                                    cx.notify();
+                                }
+                            }))
+                            .accessible_focused(self.matches.is_empty())
+                            .child(if self.query.is_empty() {
+                                "Type to filter by garment, filename or field".to_owned()
+                            } else {
+                                self.query.clone()
+                            }),
+                    )
+                    .when(!self.query.is_empty(), |r| {
+                        r.child(
+                            ui::styled_button("clear-change-filter", "Clear", ui::BtnStyle::Ghost)
+                                .accessible_name("Clear change filter")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Some(viewer) = &mut s.changes {
+                                        viewer.clear();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(note(format!(
                         "{} of {} changes   ·   Page {} of {}",
                         self.matches.len(),
@@ -324,7 +436,7 @@ impl Viewer {
             .child(
                 row()
                     .px_2()
-                    .child(note("Garment and field").flex_1())
+                    .child(note("Garment and field   ↑ ↓ Inspect").flex_1())
                     .child(note("Before").flex_1())
                     .child(note("After").flex_1()),
             )
@@ -405,6 +517,44 @@ mod tests {
         assert_eq!(super::field_label("/items/31/tags/0"), "Tags › #1");
     }
     #[test]
+    fn filtered_keyboard_navigation_uses_the_original_row_index() {
+        let rows = (0..25)
+            .map(|i| Change {
+                positions: None,
+                path: format!(
+                    "/items/{i}/{}",
+                    if i % 2 == 0 { "shop_entries" } else { "tags" }
+                ),
+                before: serde_json::Value::Null,
+                after: serde_json::json!(42),
+            })
+            .collect();
+        let items = vec![crate::pack::Item::default(); 25];
+        let mut view = Viewer::new(rows, &items, &items, false, "Test".into());
+        view.append("SHOP_");
+        view.append("entries Items");
+        assert_eq!(view.matches.len(), 13);
+        for _ in 0..10 {
+            view.key("down");
+        }
+        assert_eq!((view.page, view.expanded), (1, Some(20)));
+        assert!(view.accessibility().contains("11 of 13"));
+        assert!(view.accessibility().contains("After 42"));
+        assert!(matches!(
+            view.key("enter"),
+            Some(crate::Action::OpenChangedGarment(20))
+        ));
+        view.key("up");
+        assert_eq!((view.page, view.expanded), (0, Some(18)));
+        view.append(" Missing");
+        view.key("down");
+        assert!(view.key("enter").is_none());
+        view.clear();
+        assert_eq!(view.matches.len(), 25);
+        assert_eq!(view.selected(), Some(0));
+    }
+
+    #[test]
     fn filtering_and_paging_keep_complete_export() -> Result<()> {
         let rows = (0..33)
             .map(|i| Change {
@@ -428,6 +578,10 @@ mod tests {
         for key in ["R", "e", "v", "i", "e", "w", "space", "d"] {
             view.key(key);
         }
+        assert_eq!(view.matches, vec![32]);
+        view.key("x");
+        assert!(view.matches.is_empty());
+        view.key("backspace");
         assert_eq!(view.matches, vec![32]);
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("changes.json");

@@ -11,6 +11,13 @@ pub trait InputEvent: Sealed + 'static {
     fn to_platform_input(self) -> PlatformInput;
 }
 
+impl Sealed for crate::AccessibleRequest {}
+impl InputEvent for crate::AccessibleRequest {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::Accessible(self)
+    }
+}
+
 /// A key event from the platform.
 pub trait KeyEvent: InputEvent {}
 
@@ -608,6 +615,8 @@ impl MouseEvent for FileDropEvent {}
 /// An enum corresponding to all kinds of platform input events.
 #[derive(Clone, Debug)]
 pub enum PlatformInput {
+    /// An assistive technology request targeting a control in the current frame.
+    Accessible(crate::AccessibleRequest),
     /// A key was pressed.
     KeyDown(KeyDownEvent),
     /// A key was released.
@@ -633,6 +642,7 @@ pub enum PlatformInput {
 impl PlatformInput {
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
+            PlatformInput::Accessible(_) => None,
             PlatformInput::KeyDown { .. } => None,
             PlatformInput::KeyUp { .. } => None,
             PlatformInput::ModifiersChanged { .. } => None,
@@ -648,6 +658,7 @@ impl PlatformInput {
 
     pub(crate) fn keyboard_event(&self) -> Option<&dyn Any> {
         match self {
+            PlatformInput::Accessible(_) => None,
             PlatformInput::KeyDown(event) => Some(event),
             PlatformInput::KeyUp(event) => Some(event),
             PlatformInput::ModifiersChanged(event) => Some(event),

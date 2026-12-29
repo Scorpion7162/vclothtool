@@ -1,7 +1,7 @@
 //! Immutable garment records shared by adjacent undo and redo snapshots.
 use super::{ManagedPaths, Project, item_paths};
 use crate::pack::Item;
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
 pub(crate) struct Snapshot {
     pub metadata: Project,
@@ -48,16 +48,34 @@ impl Snapshot {
             link_assets: p.link_assets,
             female: p.female,
         };
+        Self::with_rows(metadata, p.items.iter(), previous, Item::clone)
+    }
+
+    // A decoded journal entry has no other owner. Move its new rows into
+    // history instead of cloning every string in a newly opened project.
+    pub(crate) fn from_owned(mut p: Project, previous: Option<&Self>) -> Self {
+        let rows = std::mem::take(&mut p.items);
+        Self::with_rows(p, rows, previous, std::convert::identity)
+    }
+
+    fn with_rows<T: Borrow<Item>>(
+        metadata: Project,
+        rows: impl IntoIterator<Item = T>,
+        previous: Option<&Self>,
+        into_item: impl Fn(T) -> Item,
+    ) -> Self {
         // Build the index only if a removal or a reorder shifted positions.
         let prior = previous.map_or(&[][..], |s| s.items.as_slice());
         let mut moved = None;
-        let items = p
-            .items
-            .iter()
+        let items = rows
+            .into_iter()
             .enumerate()
-            .map(|(i, item)| {
+            .map(|(i, row)| {
+                let item = row.borrow();
                 let mut old = prior.get(i);
-                if old.is_some_and(|candidate| candidate.model != item.model) {
+                if old.is_some_and(|candidate| candidate.model != item.model)
+                    || (old.is_none() && moved.is_some())
+                {
                     let models = moved.get_or_insert_with(|| {
                         prior
                             .iter()
@@ -68,7 +86,7 @@ impl Snapshot {
                 }
                 old.filter(|v| v.as_ref() == item)
                     .cloned()
-                    .unwrap_or_else(|| Arc::new(item.clone()))
+                    .unwrap_or_else(|| Arc::new(into_item(row)))
             })
             .collect();
         Self {
@@ -83,17 +101,17 @@ impl Snapshot {
     }
     // Visit the same paths as Project::map_assets without materialising a second
     // complete pack. Adjacent journal entries often share almost every row.
-    pub(crate) fn visit_assets(
-        &self,
+    pub(crate) fn visit_assets<'a>(
+        &'a self,
         seen: &mut std::collections::HashSet<*const Item>,
-        mut visit: impl FnMut(&str),
+        mut visit: impl FnMut(&'a str),
     ) {
-        for path in self.metadata.clone().asset_paths_mut() {
+        for path in self.metadata.asset_paths() {
             visit(path);
         }
         for item in self.garments() {
             if seen.insert(item) {
-                for path in item_paths(&mut item.clone()) {
+                for path in super::item_asset_paths(item) {
                     visit(path);
                 }
             }
@@ -114,15 +132,16 @@ impl Snapshot {
         &'a self,
         current: &'a Project,
     ) -> impl Iterator<Item = (&'a Item, &'a String)> {
-        self.model_links.iter().filter_map(|&[from, to]| {
-            Some((current.items.get(from)?, &self.items.get(to)?.model))
-        })
+        self.model_links
+            .iter()
+            .filter_map(|&[from, to]| Some((current.items.get(from)?, &self.items.get(to)?.model)))
     }
 
     #[cfg(test)]
     pub(crate) fn wardrobe_paths(&self, current: &Project) -> ManagedPaths {
         self.wardrobe_rows(current)
-            .map(|(item, target)| (item.model.clone(), target.clone())).collect()
+            .map(|(item, target)| (item.model.clone(), target.clone()))
+            .collect()
     }
 
     pub fn exchange(self, current: &mut Project) -> Self {
@@ -169,6 +188,27 @@ pub(crate) fn rebind<'a>(history: impl Iterator<Item = &'a mut Snapshot>, paths:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn journal_load_moves_new_strings_and_shares_rows_shifted_past_the_old_end() {
+        let mut p = Project::default();
+        p.items.push(Item {
+            model: "old.ydd".into(),
+            ..Default::default()
+        });
+        let first = Snapshot::capture(&p, None);
+        p.items.insert(
+            0,
+            Item {
+                model: "new.ydd".into(),
+                ..Default::default()
+            },
+        );
+        let owned = p.items[0].model.as_ptr();
+        let second = Snapshot::from_owned(p, Some(&first));
+        assert_eq!(second.items[0].model.as_ptr(), owned);
+        assert!(Arc::ptr_eq(&first.items[0], &second.items[1]));
+    }
+
     #[test]
     fn draft_shares_unchanged_rows_and_freezes_edits() {
         let mut p = Project {

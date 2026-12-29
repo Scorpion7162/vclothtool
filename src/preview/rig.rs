@@ -315,6 +315,27 @@ impl Skin {
         point: Vec3,
         normal: Vec3,
     ) -> (Vec3, Vec3) {
+        self.blend(point, normal, |bone| {
+            let (matrix, normal_matrix) = matrices[bone];
+            (matrix.transform_point3(point), normal_matrix * normal)
+        })
+    }
+
+    // A clipping scan only needs positions. Specialise the same blend so it
+    // uses identical weights and rounding without building normal matrices.
+    fn transform_point(self, matrices: &[Affine3A], point: Vec3) -> Vec3 {
+        self.blend(point, Vec3::ZERO, |bone| {
+            (matrices[bone].transform_point3(point), Vec3::ZERO)
+        }).0
+    }
+
+    #[inline]
+    fn blend(
+        self,
+        point: Vec3,
+        normal: Vec3,
+        transform: impl Fn(usize) -> (Vec3, Vec3),
+    ) -> (Vec3, Vec3) {
         let mut total = 0.;
         let mut position = Vec3::ZERO;
         let mut direction = Vec3::ZERO;
@@ -322,11 +343,11 @@ impl Skin {
             if weight == 0 {
                 continue;
             }
-            let (matrix, normal_matrix) = matrices[bone as usize];
+            let (p, n) = transform(bone as usize);
             let weight = f32::from(weight);
             total += weight;
-            position += matrix.transform_point3(point) * weight;
-            direction += normal_matrix * normal * weight;
+            position += p * weight;
+            direction += n * weight;
         }
         if total == 0. {
             (point, normal)
@@ -480,7 +501,7 @@ impl Preview {
             .or_else(|| {
                 clips
                     .iter()
-                    .position(|clip| self.animation_matches(clip) > 0)
+                    .position(|clip| self.bone_tags().any(|(tag, _)| clip.contains(tag)))
             })
     }
 

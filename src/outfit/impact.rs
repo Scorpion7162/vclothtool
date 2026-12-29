@@ -14,11 +14,11 @@ struct Link<'a> {
 fn resolve<'a>(
     piece: &Piece,
     alternate: Option<&Asset>,
-    items: &'a [Item],
+    rows: &mut OutfitRows<'a>,
     digests: &mut AssetDigests<'a>,
 ) -> Option<Link<'a>> {
-    let (row, texture) = piece.resolve_cached(items, digests, |_| {}).ok()?;
-    let item = &items[row];
+    let (row, texture) = piece.resolve_cached(rows, digests, |_| {}).ok()?;
+    let item = &rows.items[row];
     let alternate = match alternate {
         Some(asset) => Some(
             asset
@@ -79,6 +79,8 @@ pub(crate) fn saved_outfits(
     };
     let mut rows = Vec::new();
     let mut digests = AssetDigests::new();
+    let mut before_rows = OutfitRows::new(&before.items);
+    let mut after_rows = OutfitRows::new(&after.items);
     for name in names {
         crate::progress::checkpoint()?;
         let Ok(look) = manifest(path, &name) else {
@@ -101,8 +103,8 @@ pub(crate) fn saved_outfits(
             } else {
                 None
             };
-            let old = resolve(piece, alt, &before.items, &mut digests);
-            let new = resolve(piece, alt, &after.items, &mut digests);
+            let old = resolve(piece, alt, &mut before_rows, &mut digests);
+            let new = resolve(piece, alt, &mut after_rows, &mut digests);
             let status = match (old, new) {
                 (_, Some(link)) if !selected.insert(link.row) => "Conflict",
                 (Some(_), None) => "Lost link",
@@ -156,7 +158,8 @@ mod tests {
             },
         )?;
         let original = std::fs::read(&look)?;
-        let compare = |a: &Project, b: &Project| saved_outfits(Some(&project), a, b, &BTreeSet::new());
+        let compare =
+            |a: &Project, b: &Project| saved_outfits(Some(&project), a, b, &BTreeSet::new());
         assert!(compare(&before, &before)?.is_empty());
         let affected = saved_outfits(Some(&project), &before, &before, &[0].into())?;
         assert_eq!(affected.len(), 1);

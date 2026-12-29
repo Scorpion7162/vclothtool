@@ -1,37 +1,71 @@
 //! Compare decoded top-level RGBA, independent of dictionary name or compression.
 use super::*;
-use crate::texture::{TextureEditor, comparison_image};
+use crate::texture::{TextureEditor, comparison_entries};
 use image::RgbaImage;
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Source {
+    Model,
+    Alternate(usize),
+    Texture(usize),
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct Example {
+    item: usize,
+    source: Source,
+    entry: usize,
+    name: String,
+}
 
 #[derive(Default)]
 struct Matches {
     rows: BTreeSet<usize>,
-    examples: Vec<String>,
+    examples: Vec<Example>,
     count: usize,
 }
 
 impl Matches {
-    fn add(&mut self, row: usize, source: &str, name: &str) {
-        self.rows.insert(row);
+    fn add(&mut self, item: usize, source: Source, entry: usize, name: &str) {
+        self.rows.insert(item);
         self.count += 1;
         if self.examples.len() < 3 {
-            self.examples.push(format!(
-                "#{} {source} {}",
-                row + 1,
-                name.chars().take(44).collect::<String>()
-            ));
+            self.examples.push(Example {
+                item,
+                source,
+                entry,
+                name: name.chars().take(44).collect(),
+            });
         }
     }
     fn group(self, label: &str) -> Option<Group> {
         (self.count > 1).then(|| {
+            let examples = self
+                .examples
+                .iter()
+                .map(|example| {
+                    let source = match example.source {
+                        Source::Model => "model".to_owned(),
+                        Source::Alternate(i) => format!("alt {}", i + 1),
+                        Source::Texture(i) => format!("var {}", i + 1),
+                    };
+                    let name = format!("[{}] {}", example.entry + 1, example.name);
+                    format!(
+                        "#{} {source} {}",
+                        example.item + 1,
+                        name.chars().take(44).collect::<String>()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             (
                 self.rows.into_iter().collect(),
-                format!(
-                    "{label} · {} entries · {}",
-                    self.count,
-                    self.examples.join(", ")
-                )
-                .into(),
+                Detail {
+                    label: format!("{label} · {} entries · {examples}", self.count),
+                    examples: self.examples,
+                    variations: Vec::new(),
+                },
             )
         })
     }
@@ -174,8 +208,12 @@ struct Index {
 }
 
 impl Index {
+    #[cfg(test)]
     fn insert(&mut self, image: &RgbaImage, kind: Kind) -> usize {
-        let key = pixels(image);
+        self.insert_hashed(image, kind, pixels(image))
+    }
+
+    fn insert_hashed(&mut self, image: &RgbaImage, kind: Kind, key: Hash) -> usize {
         if let Some(&index) = self.exact.get(&key) {
             return index;
         }
@@ -213,12 +251,12 @@ pub(super) fn scan(items: &[Item], kind: Kind) -> Result<Review> {
         .filter(|(_, item)| !item.reserved_drawable)
     {
         progress::checkpoint()?;
-        let sources = std::iter::once((&item.model, "model".to_owned()))
+        let sources = std::iter::once((&item.model, Source::Model))
             .chain(
                 item.alternates
                     .iter()
                     .enumerate()
-                    .map(|(n, path)| (path, format!("alt {}", n + 1))),
+                    .map(|(n, path)| (path, Source::Alternate(n))),
             )
             .chain(
                 item.textures
@@ -227,7 +265,7 @@ pub(super) fn scan(items: &[Item], kind: Kind) -> Result<Review> {
                     .filter(|(n, _)| {
                         !item.texture_gaps.contains(n) && !item.reserved_textures.contains(n)
                     })
-                    .map(|(n, path)| (path, format!("var {}", n + 1))),
+                    .map(|(n, path)| (path, Source::Texture(n))),
             );
         for (path, source) in sources {
             files
@@ -252,37 +290,34 @@ pub(super) fn scan(items: &[Item], kind: Kind) -> Result<Review> {
                 .iter()
                 .any(|&s| ext.eq_ignore_ascii_case(s))
         });
-        let names = if standalone {
-            vec![String::new()]
-        } else if let Ok(names) = TextureEditor::entries(path) {
-            names
-        } else {
-            skipped += 1;
-            continue;
-        };
-        for (entry, name) in names.iter().enumerate() {
-            progress::checkpoint()?;
-            let image = if standalone {
-                TextureEditor::variation_pixels(path)
-            } else {
-                comparison_image(path, entry)
-            };
+        let mut compare = |entry: usize, name: &str, image: Result<RgbaImage>| {
             let Ok(image) = image else {
                 skipped += 1;
-                continue;
+                return;
             };
             if image.width() == 0 || image.height() == 0 {
                 skipped += 1;
-                continue;
+                return;
             }
-            let label = format!("[{}] {name}", entry + 1);
+            let key = pixels(&image);
             for (&gender, rows) in &uses {
                 let index = indexes.entry(gender).or_insert_with(Index::default);
-                let id = index.insert(&image, kind);
+                let id = index.insert_hashed(&image, kind, key);
                 for (row, source) in rows {
-                    index.groups[id].add(*row, source, &label);
+                    index.groups[id].add(*row, *source, entry, name);
                 }
             }
+        };
+        if standalone {
+            compare(0, "", TextureEditor::variation_pixels(path));
+        } else if let Ok(entries) = comparison_entries(path) {
+            progress::checkpoint()?;
+            for (entry, (name, image)) in entries.enumerate() {
+                compare(entry, &name, image);
+                progress::checkpoint()?;
+            }
+        } else {
+            skipped += 1;
         }
     }
     let label = if kind == Kind::Visual {
@@ -408,6 +443,27 @@ mod tests {
                 assert_eq!(groups, [vec![0, 2, 4], vec![1, 3, 5]]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_entries_use_one_snapshot_and_match_individual_opens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("multi.ytd");
+        crate::texture::dictionary_fixture(&path, false, *b"DXT1", 4, 96)?;
+        let entries = comparison_entries(&path)?;
+        let names = TextureEditor::entries(&path)?;
+        let expected = (0..names.len())
+            .map(|i| crate::texture::comparison_image(&path, i))
+            .collect::<Result<Vec<_>>>()?;
+        std::fs::remove_file(&path)?;
+        let mut count = 0;
+        for (i, (name, image)) in entries.enumerate() {
+            assert_eq!(name, names[i]);
+            assert_eq!(image?, expected[i]);
+            count += 1;
+        }
+        assert_eq!(count, 2);
         Ok(())
     }
 

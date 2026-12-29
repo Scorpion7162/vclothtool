@@ -15,13 +15,132 @@ pub(crate) struct SizeDraft {
 }
 
 mod clipping_scan;
+pub(crate) use clipping_scan::refine_phases;
 mod auto_clipping;
 mod encoding_batch;
 #[cfg(all(test, windows))]
 mod headless_defaults;
-mod motion_slots;
+pub(crate) mod motion_slots;
 mod numeric;
 mod ped_defaults;
+
+pub(super) fn scroll_page(handle: &ScrollHandle, key: &str, cx: &mut Context<Studio>) {
+    let h = handle.bounds().size.height * 0.8;
+    let mut pos = handle.offset();
+    pos.y = match key {
+        "pageup" => pos.y + h,
+        "pagedown" => pos.y - h,
+        "home" => px(0.),
+        "end" => -handle.max_offset().height,
+        _ => return,
+    };
+    handle.set_offset(pos);
+    cx.notify();
+}
+
+// A virtual list only paints visible rows, so F7 needs a way to expose later actions.
+fn list_pager(label: &str, list: &UniformListScrollHandle, cx: &Context<Studio>) -> Div {
+    let scroll = &list.0.borrow().base_handle;
+    let y = scroll.offset().y;
+    let page = |title: &'static str, key: &'static str, enabled| {
+        let handle = scroll.clone();
+        ui::styled_button_enabled(title, title, ui::BtnStyle::Secondary, enabled)
+            .accessible_name(format!("{title} {label}"))
+            .when(enabled, |d| d.on_click(cx.listener(move |_, _, _, cx| scroll_page(&handle, key, cx))))
+    };
+    row()
+        .child(page("Previous", "pageup", y < px(0.)))
+        .child(page("Next", "pagedown", scroll.bounds().size.height == px(0.) || y > -scroll.max_offset().height))
+}
+
+fn selected_name(name: &str) -> ui::TextInput {
+    let mut input = ui::TextInput::new(name);
+    input.anchor = Some(0);
+    input
+}
+
+pub(super) enum InlineValue<'a> {
+    Name(&'a mut ui::TextInput),
+    Short(&'a mut String),
+}
+
+pub(super) struct InlineEdit<'a> {
+    pub value: InlineValue<'a>,
+    pub limit: usize,
+    pub allowed: fn(char) -> bool,
+    pub submit: Option<Tool>,
+}
+
+impl State {
+    // Keyboard entry, paste and assistive replacement share one set of constraints.
+    pub(super) fn inline_edit(&mut self) -> Option<InlineEdit<'_>> {
+        use InlineValue::*;
+        let name_char = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
+        let text_char = |c: char| !c.is_control();
+        let (value, limit, allowed, submit): (InlineValue, usize, fn(char) -> bool, Option<Tool>) =
+            if let Some(value) = &mut self.rename {
+                (Name(value), 80, text_char, None)
+            } else if let Some(value) = &mut self.mask_name {
+                (Short(value), 96, |c| c.is_ascii_graphic(), Some(Tool::MaskName))
+            } else if let Some((target, value)) = &mut self.collection_draft {
+                (Short(value), 48, |c| c.is_ascii_alphanumeric() || "-_".contains(c), Some(Tool::CollectionName(*target)))
+            } else if let Some(value) = &mut self.embedded_draft {
+                (Short(value), 255, name_char, Some(Tool::RenameEmbedded))
+            } else if let Some(value) = &mut self.order_draft {
+                (Short(value), 10, |c| c.is_ascii_digit(), Some(Tool::LoadOrder))
+            } else if let Some((_, _, fields, focus)) = &mut self.equip_edit {
+                (Short(&mut fields[*focus]), 128, name_char, Some(Tool::ApplyEquip))
+            } else if let Some(value) = &mut self.cycle_name {
+                (Short(value), 96, |c| c.is_ascii_graphic(), Some(Tool::CustomCycle))
+            } else if let Some(value) = &mut self.tag {
+                (Name(value), usize::MAX, text_char, Some(Tool::SubmitTag))
+            } else {
+                return None;
+            };
+        Some(InlineEdit { value, limit, allowed, submit })
+    }
+}
+
+fn inline_field(element: Div, label: &str, value: &str, cx: &Context<Studio>) -> Div {
+    element
+        .accessible_name(label.to_owned())
+        .accessible_value(value.to_owned())
+        .accessible_focused(true)
+        .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+            let Some(edit) = s.tools.inline_edit() else { return };
+            let text = text.trim_end_matches(['\r', '\n']);
+            if text.len() <= edit.limit && text.chars().all(edit.allowed) {
+                match edit.value {
+                    InlineValue::Name(input) => input.set_text(text),
+                    InlineValue::Short(input) => text.clone_into(input),
+                }
+            } else {
+                s.message = "Can't enter that value. Check the length and characters.".into();
+            }
+            cx.notify();
+        }))
+}
+
+fn name_field(input: &ui::TextInput, cx: &Context<Studio>) -> Div {
+    row()
+        .flex_1()
+        .min_w_0()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(ui::BG_INPUT))
+        .border_1()
+        .border_color(rgb(ui::FOCUS_RING))
+        .child(input.render("Type a name", true, cx, |s| s.tools.rename.as_mut().or(s.tools.tag.as_mut())))
+}
+
+fn name_prompt(input: &ui::TextInput, label: &str, cx: &Context<Studio>, expose: bool) -> Div {
+    let field = name_field(input, cx).when(expose, |field| inline_field(field, label, &input.text, cx));
+    col()
+        .gap_1()
+        .child(note(label.to_owned()).truncate())
+        .child(row().child(field).child(note("Enter to apply").text_xs()))
+}
 
 fn encoding_controls(
     marked: bool,
@@ -80,6 +199,21 @@ fn encoding_controls(
                 field,
                 initial as f32,
                 div()
+                    .accessible_name(if axis == 0 { "Width in pixels" } else { "Height in pixels" })
+                    .accessible_value(value.clone())
+                    .accessible_focused(axis == edit.axis)
+                    .on_accessible_value(cx.listener(move |s, text: &SharedString, _, cx| {
+                        if let Some(draft) = &mut s.tools.size_draft {
+                            if text.len() <= 4 && text.bytes().all(|c| c.is_ascii_digit()) {
+                                draft.axis = axis;
+                                draft.replace = false;
+                                text.as_str().clone_into(&mut draft.values[axis]);
+                            } else {
+                                s.message = "Enter up to four digits for the size in pixels.".into();
+                            }
+                            cx.notify();
+                        }
+                    }))
                     .p_2()
                     .rounded_md()
                     .bg(rgb(if axis == edit.axis { ACTIVE } else { 0x393939 }))
@@ -134,10 +268,16 @@ fn encoding_controls(
     panel
         .child(
             row()
-                .child(btn("DXT1", compression(Some(Dxt1))))
-                .child(btn("DXT5", compression(Some(Dxt5))))
-                .child(btn("Auto DXT", compression(Some(AutoAlpha))))
-                .child(btn("Default", compression(None))),
+                .children(
+                    [("DXT1", Some(Dxt1)), ("DXT5", Some(Dxt5)), ("Auto DXT", Some(AutoAlpha)), ("Default", None)]
+                        .into_iter()
+                        .map(|(label, mode)| {
+                            btn(label, compression(mode)).accessible_name(format!(
+                                "Compression, {label}{}",
+                                if value.compression == mode { ", selected" } else { "" }
+                            ))
+                        }),
+                ),
         )
         .child(
             row()
@@ -193,6 +333,7 @@ pub enum LayerAction {
     Opacity(i16),
     Redo,
     Reload,
+    Discard,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum CollectionTarget {
@@ -375,6 +516,7 @@ pub enum Tool {
     Light(preview::lighting::LightingPreset),
     LightHour(i8),
     SkinLight(preview::lighting::SkinHighlights),
+    MeshPick,
     MeshStep(i32),
     MeshVisibility(preview::Visibility),
     LightHdr,
@@ -904,6 +1046,8 @@ fn issue_tool(p: &Project, id: usize, finding: Option<&audit::Finding>) -> (&'st
             Some(row) => ("Compare", DuplicateFor(f.item, row)),
             None => review,
         }
+    } else if d.starts_with("Open tab conflict") {
+        ("IDs", EditIssue(id, ItemSection::Identifiers))
     } else if d.starts_with("Replacement conflicts") {
         ("Slot", EditIssue(id, ItemSection::Identifiers))
     } else if p.addon && d.contains("splits textures") {
@@ -953,7 +1097,9 @@ fn issue_label(detail: &str) -> &str {
 }
 
 fn finding_cause(detail: &str) -> &'static str {
-    if detail.contains("mipmap") || detail.contains("px") {
+    if detail.starts_with("Open tab conflict") {
+        "Tab conflicts"
+    } else if detail.contains("mipmap") || detail.contains("px") {
         "Texture size and mipmaps"
     } else if detail.contains("Replacement conflicts") {
         "Slot conflicts"
@@ -980,6 +1126,11 @@ struct CheckResults {
     findings: Vec<audit::Finding>,
     totals: audit::SourceTotals,
     expansion: pack::ExpansionSummary,
+}
+
+pub(super) struct BuildSummary {
+    totals: audit::SourceTotals,
+    warnings: usize,
 }
 
 // Limit extra resident snapshots per tab. A typical 1,500-row library with
@@ -1095,6 +1246,7 @@ pub struct State {
     pub duplicate_index: usize,
     pub makeup_layers: Vec<extras::MakeupLayer>,
     pub makeup_index: usize,
+    pub(super) makeup_dirty: bool,
     makeup_target: Option<(String, String, usize)>,
     reference: Option<(String, usize)>,
     pub comparison: Option<TextureComparison>,
@@ -1106,7 +1258,7 @@ pub struct State {
     pub(super) tattoo: tattoo::TattooSpec,
     pub(super) placement: placement::Placement,
     template: Option<(PathBuf, Vec<String>, usize)>,
-    pub rename: Option<String>,
+    pub rename: Option<ui::TextInput>,
     pub page: u8,
     pub categories: bool,
     pub marked_categories: bool,
@@ -1123,7 +1275,7 @@ pub struct State {
     pub selected: BTreeSet<usize>,
     pub(super) last_clicked_row: Option<usize>,
     pub marked_rows: Option<Arc<Vec<usize>>>,
-    pub tag: Option<String>,
+    pub tag: Option<ui::TextInput>,
     pub(super) catalog: Option<Vec<(String, usize)>>,
     pub(super) group_catalog: bool,
     metadata_tag: Option<String>,
@@ -1167,7 +1319,7 @@ pub struct State {
     body_choices: BTreeMap<usize, usize>,
     body_list: bool,
     assets: Option<tempfile::TempDir>,
-    layer: usize,
+    pub(super) layer: usize,
 
     pub(super) frames: Vec<PathBuf>,
     pub(super) frame: usize,
@@ -1184,7 +1336,7 @@ pub struct State {
     shared_maps: Option<Arc<preview::MapLibrary>>,
     library_key: Option<preview::layer_cache::LibraryKey>,
     highlight_missing: bool,
-    render_mode: preview::RenderMode,
+    pub(crate) render_mode: preview::RenderMode,
     lighting: preview::lighting::Lighting,
     root_motion: bool,
     uv_material: usize,
@@ -1229,19 +1381,21 @@ pub struct State {
     pub lod_model: Option<String>,
     pub names: Vec<String>,
     embedded_names: Vec<String>,
-    embedded_preview: Option<(usize, [u32; 2], Arc<RenderImage>)>,
+    pub(super) embedded_preview: Option<(usize, [u32; 2], Arc<RenderImage>)>,
     literal_halves: bool,
     embedded_entry: usize,
     pub lods: Vec<preview::LodStats>,
     pub verification: Option<String>,
     enhanced: bool,
     pub painting: bool,
-    restoring: bool,
+    pub(super) brush_cursor: Option<[f32; 2]>,
+    pub(super) mesh_cursor: Option<[f32; 2]>,
+    pub(super) restoring: bool,
     original: bool,
     brush: Option<[u8; 4]>,
     pub hex: Option<String>,
     pub sampling: bool,
-    brush_size: Option<u32>,
+    pub(super) brush_size: Option<u32>,
     stroke_active: bool,
 }
 fn encoding_model(item: &pack::Item, slot: usize) -> Option<&String> {
@@ -1355,6 +1509,103 @@ mod drawable_tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn makeup_commands_follow_active_skin_and_opacity(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut s = crate::Studio::blank(cx.focus_handle());
+            s.path = Some("preview.vcloth".into());
+            s.p.items.push(pack::Item {
+                slot: "head".into(),
+                model: "head.ydd".into(),
+                textures: vec!["skin.ytd".into()],
+                ..Default::default()
+            });
+            let has = |s: &crate::Studio, label: &str| s.commands("").iter().any(|(name, _)| *name == label);
+            assert!(!has(&s, "Remove last makeup layer"));
+            s.tools.makeup_target = Some(("head.ydd".into(), "skin.ytd".into(), 0));
+            s.tools.makeup_layers.push(crate::extras::MakeupLayer::new(
+                "Brows".into(), image::RgbaImage::new(4, 4)
+            ));
+            assert!(has(&s, "Decrease makeup opacity"));
+            assert!(!has(&s, "Increase makeup opacity"));
+            s.tools.makeup_layers[0].opacity = 0;
+            assert!(has(&s, "Increase makeup opacity"));
+            assert!(!has(&s, "Decrease makeup opacity"));
+            assert!(!has(&s, "Export makeup layers PNG"));
+            s.tools.entry = 1;
+            assert!(!has(&s, "Remove last makeup layer"));
+            assert!(!has(&s, "Increase makeup opacity"));
+            assert!(has(&s, "Save makeup stack"));
+        });
+    }
+
+    #[test]
+    fn makeup_changes_survive_reload_and_failed_or_conflicting_stack_saves() {
+        use crate::extras;
+        let mut state = State::default();
+        let target = Some(("head.ydd".into(), "skin.ytd".into(), 1));
+        state.makeup_target = target.clone();
+        state.makeup_layers.push(extras::MakeupLayer::new(
+            "Brows".into(), image::RgbaImage::new(4, 4)
+        ));
+        state.makeup_dirty = true;
+        state.reset_for_reload();
+        assert_eq!(state.makeup_target, target);
+        assert!(state.makeup_dirty);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.vmakeup");
+        std::fs::write(&path, b"other stack").unwrap();
+        assert!(state.save_makeup(&path, Some(&path)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other stack");
+        assert!(state.save_makeup(&dir.path().join("wrong.png"), None).is_err());
+        assert!(state.makeup_dirty);
+        state.save_makeup(&path, None).unwrap();
+        assert_eq!(extras::open_stack(&path).unwrap()[0].name, "Brows");
+        assert!(!state.makeup_dirty);
+        assert!(state.confirm_makeup(None, None).unwrap());
+    }
+
+    #[test]
+    fn makeup_preview_pauses_on_navigation_and_follows_managed_saves() {
+        use crate::extras;
+        use std::path::Path;
+        let mut state = State::default();
+        let mut head = pack::Item {
+            slot: "head".into(),
+            model: "head.ydd".into(),
+            textures: vec!["skin.ytd".into(), "other.ytd".into()],
+            ..Default::default()
+        };
+        let active = |state: &State, item: &pack::Item, index: usize| {
+            state.makeup_active(item, item.textures.get(index).map(Path::new))
+        };
+        state.makeup_target = Some((head.model.clone(), head.textures[0].clone(), 0));
+        state.makeup_layers.push(extras::MakeupLayer::new(
+            "Brows".into(), image::RgbaImage::new(4, 4)
+        ));
+        state.sync_asset(&head, 0);
+        assert!(active(&state, &head, 0));
+        state.entry = 1;
+        assert!(!active(&state, &head, 0));
+        state.sync_asset(&head, 1);
+        assert!(!active(&state, &head, 1));
+        let mut other = head.clone();
+        other.model = "other.ydd".into();
+        state.sync_asset(&other, 0);
+        assert!(!active(&state, &other, 0));
+        assert_eq!(state.makeup_layers[0].name, "Brows");
+        state.rebind(&[
+            (head.model.clone(), "saved/head.ydd".into()),
+            (head.textures[0].clone(), "saved/skin.ytd".into()),
+        ].into());
+        head.model = "saved/head.ydd".into();
+        head.textures[0] = "saved/skin.ytd".into();
+        state.sync_asset(&head, 0);
+        assert!(active(&state, &head, 0));
+        assert!(!active(&State::default(), &head, 0));
     }
 
     #[test]
@@ -1493,6 +1744,17 @@ impl State {
 impl State {
     pub fn visible_bodies(&self) -> usize {
         self.base.len() - self.hidden_bodies.len()
+    }
+
+    pub(super) fn fit_body(&self) -> Option<&Path> {
+        if self.only_active || self.visible_bodies() != 1 {
+            return None;
+        }
+        let (_, body) = self.base.iter().enumerate().find(|(idx, path)| {
+            !self.hidden_bodies.contains(idx)
+                && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ydd"))
+        })?;
+        Some(body)
     }
 
     fn body_layer(&self, idx: usize, zoom: f32) -> Result<preview::Preview> {
@@ -1692,26 +1954,23 @@ impl State {
                 })
                 .collect();
             if let Some((column, descending)) = self.issue_sort {
-                order.sort_by_cached_key(|&id| {
-                    let f = self.findings.get(id);
-                    match column {
-                        IssueColumn::Severity => {
-                            if f.is_some_and(|f| f.fatal) {
-                                "0".into()
-                            } else {
-                                "1".into()
-                            }
-                        }
-                        IssueColumn::Asset => f.map_or_else(
+                match column {
+                    IssueColumn::Severity => order.sort_by_key(|&id| {
+                        !self.findings.get(id).is_some_and(|f| f.fatal)
+                    }),
+                    IssueColumn::Asset => order.sort_by_cached_key(|&id| {
+                        self.findings.get(id).map_or_else(
                             || "project".into(),
                             |f| asset_leaf(f.source_asset()).to_lowercase(),
-                        ),
-                        IssueColumn::Cause => f.map_or_else(
-                            || self.warnings[id - self.findings.len()].clone(),
-                            |f| issue_label(&f.detail).to_owned(),
-                        ),
-                    }
-                });
+                        )
+                    }),
+                    IssueColumn::Cause => order.sort_by_cached_key(|&id| {
+                        self.findings.get(id).map_or_else(
+                            || self.warnings[id - self.findings.len()].as_str(),
+                            |f| issue_label(&f.detail),
+                        )
+                    }),
+                }
                 if descending {
                     order.reverse();
                 }
@@ -1786,6 +2045,25 @@ impl State {
         self.rename_tag = None;
         self.creating_name = false;
     }
+    fn tag_text(&self) -> &str {
+        self.tag.as_ref().map_or("", |input| &input.text)
+    }
+    fn tag_prompt(&self, cx: &Context<Studio>) -> Option<Div> {
+        let input = self.tag.as_ref()?;
+        let label = if self.creating_name {
+            "New name"
+        } else if let Some(old) = &self.rename_tag {
+            return Some(name_prompt(input, &format!("Rename {old} everywhere"), cx, true));
+        } else {
+            match self.tag_operation {
+                bulk::Operation::Remove => "Remove tag",
+                bulk::Operation::Group if self.group_target.is_some() => "One garment · Set group",
+                bulk::Operation::Group => "Set group",
+                _ => "Add tag",
+            }
+        };
+        Some(name_prompt(input, label, cx, true))
+    }
     pub(super) fn cancel_check(&mut self) {
         if let Some(job) = self.check_job.take() {
             job.cancel();
@@ -1827,18 +2105,29 @@ impl State {
     pub fn check_fivem_export<'a>(
         &mut self,
         p: &'a Project,
-    ) -> Result<(tempfile::TempDir, std::borrow::Cow<'a, Project>)> {
+    ) -> Result<(tempfile::TempDir, std::borrow::Cow<'a, Project>, BuildSummary)> {
         // Reserved models live in scratch until the checked build is published.
         let scratch = tempfile::tempdir()?;
         let (build, indices) = p.fivem_build(scratch.path())?;
-        self.collect_checks(&build, false)?;
+        let mut results = CheckResults::scan(&build, None, None)?;
+        crate::progress::checkpoint()?;
+        let summary = BuildSummary {
+            totals: results.totals,
+            warnings: results.findings.len(),
+        };
         if let Some(indices) = indices {
-            for finding in &mut self.findings {
+            // A passing subset says nothing about omitted garments. Keep the
+            // full project diagnostics, including if the destination is cancelled.
+            if !results.findings.first().is_some_and(|f| f.fatal) {
+                return Ok((scratch, build, summary));
+            }
+            for finding in &mut results.findings {
                 finding.remap(&indices);
             }
         }
+        self.apply_checks(results);
         self.ensure_export_valid()?;
-        Ok((scratch, build))
+        Ok((scratch, build, summary))
     }
 
     pub fn check_export(&mut self, p: &Project) -> Result<()> {
@@ -1846,8 +2135,9 @@ impl State {
         self.ensure_export_valid()
     }
 
-    fn ensure_export_valid(&self) -> Result<()> {
+    fn ensure_export_valid(&mut self) -> Result<()> {
         if let Some(issue) = self.findings.first().filter(|issue| issue.fatal) {
+            self.page = 2;
             anyhow::bail!("Export stopped. {}", issue.message());
         }
         Ok(())
@@ -1897,6 +2187,7 @@ impl State {
     }
 
     pub fn end_texture_edit(&mut self) {
+        self.brush_cursor = None;
         self.size_draft = None;
         self.embedded_draft = None;
         self.editor = None;
@@ -1929,7 +2220,8 @@ impl State {
                 Arc::make_mut(&mut self.known_assets).extend(moved);
             }
         }
-        for name in self.dictionary.iter_mut().chain(self.lod_model.iter_mut()) {
+        let makeup = self.makeup_target.iter_mut().flat_map(|(model, skin, _)| [model, skin]);
+        for name in self.dictionary.iter_mut().chain(self.lod_model.iter_mut()).chain(makeup) {
             if let Some(dest) = paths.get(name) {
                 name.clone_from(dest);
             }
@@ -1941,6 +2233,67 @@ impl State {
         }
         self.placement.rebind(paths);
     }
+    // Reload and restore replace the clothing data, not the separate preview stack.
+    pub(super) fn reset_for_reload(&mut self) {
+        *self = Self {
+            makeup_layers: std::mem::take(&mut self.makeup_layers),
+            makeup_target: self.makeup_target.take(),
+            makeup_dirty: self.makeup_dirty,
+            ..Self::default()
+        };
+    }
+
+    fn save_makeup(&mut self, path: &Path, opening: Option<&Path>) -> Result<()> {
+        ensure!(
+            !project::open_paths::occupied(path, opening.into_iter()),
+            "Choose a different filename to preserve the stack you are opening."
+        );
+        extras::save_stack(path, &self.makeup_layers)?;
+        self.makeup_dirty = false;
+        Ok(())
+    }
+
+    fn choose_makeup_save(&mut self, opening: Option<&Path>) -> Result<Option<PathBuf>> {
+        let path = FileDialog::new()
+            .set_title("Save makeup stack")
+            .add_filter("Editable makeup", &["vmakeup"])
+            .set_file_name("layers.vmakeup")
+            .save_file();
+        if let Some(path) = &path {
+            self.save_makeup(path, opening)?;
+        }
+        Ok(path)
+    }
+
+    pub(super) fn confirm_makeup(&mut self, project: Option<&Path>, opening: Option<&Path>) -> Result<bool> {
+        if !self.makeup_dirty {
+            return Ok(true);
+        }
+        let name = project.map(|p| p.display().to_string()).unwrap_or_default();
+        let choice = rfd::MessageDialog::new()
+            .set_title("Save makeup changes?")
+            .set_description(format!(
+                "{name}\n\nThe clothing project does not include the editable makeup stack.\n\nChoose Yes to save a .vmakeup file, No to discard makeup changes or Cancel to keep editing."
+            ))
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show();
+        match choice {
+            rfd::MessageDialogResult::Yes => Ok(self.choose_makeup_save(opening)?.is_some()),
+            // Keep the original marked until the replacement or close actually succeeds.
+            rfd::MessageDialogResult::No => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    // Keep unsaved layers in this tab while browsing, but never paint another skin.
+    pub(super) fn makeup_active(&self, item: &pack::Item, texture: Option<&Path>) -> bool {
+        !self.makeup_layers.is_empty()
+            && item.slot == "head"
+            && self.makeup_target.as_ref().is_some_and(|(model, skin, entry)| {
+                item.model == *model && texture == Some(Path::new(skin)) && self.entry == *entry
+            })
+    }
+
     pub fn sync_asset(&mut self, item: &pack::Item, variation: usize) {
         let female = item.gender == "female";
         if self
@@ -1978,12 +2331,6 @@ impl State {
             self.alt = 0;
         }
         let dictionary = item.textures.get(variation);
-        if self.makeup_target.as_ref().is_some_and(|(model, tex, _)| {
-            model != &item.model || dictionary != Some(tex) || item.slot != "head"
-        }) {
-            self.makeup_target = None;
-            self.makeup_layers.clear();
-        }
         if self.dictionary.as_ref() != dictionary {
             self.entry = 0;
             self.names.clear();
@@ -2117,6 +2464,15 @@ impl State {
             return true;
         }
         false
+    }
+    pub(crate) fn clear_marks(&mut self) {
+        self.before_review = None;
+        self.last_clicked_row = None;
+        self.marked_rows = None;
+        self.bulk_only = false;
+        self.selected.clear();
+        self.hidden_layers.clear();
+        self.variations.clear();
     }
     fn visible_marks(&self) -> BTreeSet<usize> {
         if self.bulk_only {
@@ -2564,13 +2920,14 @@ impl Studio {
     pub fn confirm_build(
         &self,
         build: &Project,
+        checked: BuildSummary,
         target: &Path,
         action: &str,
         inspector: bool,
         enhanced: Option<&Path>,
     ) -> Result<bool> {
         let dual = enhanced.is_some();
-        let totals = self.tools.source_totals;
+        let totals = checked.totals;
         let mode = if self.p.addon {
             "Add-on"
         } else {
@@ -2583,11 +2940,14 @@ impl Studio {
             target.display(),
             build.items.len(),
             build.tattoos.len(),
-            self.p.makeup.len(),
-            self.tools.findings.len() + self.tools.warnings.len(),
+            build.makeup.len(),
+            checked.warnings,
             totals.references,
             totals.bytes as f64 / 1048576.
         );
+        if !self.tools.warnings.is_empty() {
+            summary.push_str(&format!("\n{} import warnings in the project.", self.tools.warnings.len()));
+        }
         if self.p.addon {
             let extra: usize = build
                 .items
@@ -2741,11 +3101,11 @@ impl Studio {
     }
     pub fn rename_layer(&mut self) {
         if let (Some(ed), Some(name)) = (&mut self.tools.editor, self.tools.rename.take())
-            && !name.trim().is_empty()
+            && !name.text.trim().is_empty()
         {
             ed.set_layer_name(
                 self.tools.layer.min(ed.layers().len().saturating_sub(1)),
-                name.trim().to_string(),
+                name.text.trim().to_string(),
             );
         }
     }
@@ -2807,6 +3167,25 @@ impl Studio {
         }
     }
     pub fn scene(&self, i: &pack::Item, tex: Option<&Path>) -> Result<preview::Preview> {
+        // Zoom, texture entry and makeup changes rebuild the visible side of Fit A/B.
+        if self.fit.open && self.fit.show_after {
+            let t = &self.tools;
+            ensure!(
+                t.selection_model(i) == self.fit.garment_path.as_deref(),
+                "The fitted garment changed. Run Fit again."
+            );
+            let model = self.fit.scratch_ydd.as_deref().context("Run Fit again.")?;
+            let zoom = self.camera[2];
+            let view = preview::Preview::load_with_maps(
+                model,
+                tex,
+                t.lod,
+                t.entry,
+                zoom,
+                t.shared_maps.as_deref(),
+            )?;
+            return t.finish_scene(&self.p.items, self.index, (i, tex), zoom, view, None, None);
+        }
         self.tools
             .compose(&self.p.items, self.index, i, tex, self.camera[2], None)
     }
@@ -2958,25 +3337,20 @@ impl State {
         (scene.index, scene.texture, scene.camera, scene.pan)
     }
 
-    pub(crate) fn saved_outfit(
-        items: &[pack::Item],
-        path: &Path,
-    ) -> Result<(preview::Preview, preview::ViewportCamera)> {
-        Self::compose_outfit(items, outfit::load(path, items)?)
-    }
-    pub(crate) fn available_outfit(
-        items: &[pack::Item],
-        path: &Path,
-    ) -> Result<(preview::Preview, preview::ViewportCamera)> {
-        let (loaded, _) = outfit::load_available(path, items)?;
-        Self::compose_outfit(items, loaded)
-    }
     pub(crate) fn compose_outfit(
         items: &[pack::Item],
         loaded: outfit::Loaded,
     ) -> Result<(preview::Preview, preview::ViewportCamera)> {
+        Self::compose_outfit_for_scan(items, loaded, false)
+    }
+    pub(crate) fn compose_outfit_for_scan(
+        items: &[pack::Item],
+        loaded: outfit::Loaded,
+        between_garments: bool,
+    ) -> Result<(preview::Preview, preview::ViewportCamera)> {
         let mut state = Self::default();
         let (index, texture, camera, pan) = state.apply_outfit(loaded, items);
+        state.between_garments = between_garments;
         state.sync_switches(items, index, 0);
         let item = &items[index];
         state.sync_asset(item, texture);
@@ -3039,14 +3413,14 @@ impl State {
     ) -> impl FnOnce() -> Result<SelectionResult> + Send + 'static + use<> {
         let rows = self.preview_rows();
         // Never reuse a static image for a painted texture or a rule-driven change.
-        let allow_still =
-            self.library.is_none() && self.makeup_layers.is_empty() && !self.preview_rules;
+        let makeup = self.makeup_active(&items[index], texture.as_deref());
+        let allow_still = self.library.is_none() && !makeup && !self.preview_rules;
         let mut state = Box::new(State {
             base: self.base.clone(),
             preview_rules: self.preview_rules,
             alt: self.alt,
-            makeup_target: self.makeup_target.clone(),
-            makeup_layers: self.makeup_layers.clone(),
+            makeup_target: if makeup { self.makeup_target.clone() } else { None },
+            makeup_layers: if makeup { self.makeup_layers.clone() } else { Vec::new() },
             body_textures: self.body_textures.clone(),
             body_choices: self.body_choices.clone(),
             hidden_bodies: self.hidden_bodies.clone(),
@@ -3249,17 +3623,13 @@ impl State {
     ) -> Result<preview::Preview> {
         let row_number = |local: usize| project_rows.map_or(local, |rows| rows[local]) + 1;
         let t = self;
-        if !t.makeup_layers.is_empty()
-            && let Some((base, skin, entry)) = &t.makeup_target
-            && i.slot == "head"
-            && &i.model == base
-            && tex == Some(Path::new(skin))
-            && *entry == t.entry
+        if let Some(skin) = tex
+            && t.makeup_active(i, tex)
         {
-            let pixels = texture::comparison_image(Path::new(skin), *entry)?;
+            let pixels = texture::comparison_image(skin, t.entry)?;
             let painted = extras::composite_makeup(pixels, &t.makeup_layers);
             ensure!(
-                v.set_texture_entry(*entry, false, painted),
+                v.set_texture_entry(t.entry, false, painted),
                 "Choose the head diffuse texture entry."
             );
         }
@@ -3487,6 +3857,83 @@ impl State {
     }
 }
 impl Studio {
+    pub(super) fn texture_key(
+        &mut self,
+        event: &KeyDownEvent,
+        direction: Option<[f32; 2]>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let plain = mods == Modifiers::default();
+        let shift = mods == Modifiers::shift();
+        if shift && matches!(key, "left" | "right") && self.tools.wipe.is_some() {
+            return false;
+        }
+        if (self.tools.painting || self.tools.sampling)
+            && (direction.is_some() || key == "space")
+            && (plain || shift || mods == Modifiers::alt())
+        {
+            if self.awaiting_selection_frame || self.frame.is_none() || self.tools.comparing {
+                return true;
+            }
+            let bounds = *self.tools.bounds.lock().unwrap();
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            if w < 1. || h < 1. {
+                return true;
+            }
+            let mut cursor = self.tools.brush_cursor.unwrap_or([0.5, 0.5]);
+            if let Some([x, y]) = direction {
+                let step = if mods.alt { 16. } else { 1. };
+                cursor[0] = (cursor[0] + x * step / w).clamp(0., 1.);
+                cursor[1] = (cursor[1] + y * step / h).clamp(0., 1.);
+            }
+            let visible = self.tools.brush_cursor.replace(cursor).is_some();
+            let draw = shift && direction.is_some() && self.tools.painting;
+            if visible && (draw || (plain && key == "space" && !event.is_held)) {
+                let pos = bounds.origin + point(px(cursor[0] * w), px(cursor[1] * h));
+                self.paint(pos, draw && event.is_held, cx);
+            } else {
+                self.tools.stroke_active = false;
+            }
+            cx.notify();
+            return true;
+        }
+        let action = match key {
+            "b" if plain => Tool::Paint,
+            "e" if plain => Tool::RestoreBrush,
+            "i" if plain => Tool::PickColor,
+            "c" if plain => Tool::Color,
+            "o" if plain => Tool::Compare,
+            "f2" if plain => Tool::Layer(LayerAction::Rename),
+            "v" if plain => Tool::Layer(LayerAction::Toggle),
+            "pageup" if plain => Tool::Layer(LayerAction::Prev),
+            "pagedown" if plain => Tool::Layer(LayerAction::Next),
+            "pageup" if shift => Tool::Layer(LayerAction::Up),
+            "pagedown" if shift => Tool::Layer(LayerAction::Down),
+            "[" if plain => Tool::Layer(LayerAction::Radius(-1)),
+            "]" if plain => Tool::Layer(LayerAction::Radius(1)),
+            "enter" | "delete" if mods == Modifiers::control() => {
+                if self.tools.editor.as_ref().is_none_or(|ed| ed.layers().is_empty()) {
+                    self.message = "No layers to apply or discard.".into();
+                    cx.notify();
+                    return true;
+                }
+                if key == "enter" { Tool::Apply } else { Tool::Layer(LayerAction::Discard) }
+            }
+            // Keep library navigation from silently closing an empty editor.
+            "up" | "down" | "space" | "delete" if plain || shift => return true,
+            _ => return false,
+        };
+        if !event.is_held || matches!(action, Tool::Layer(LayerAction::Radius(_))) {
+            self.act(Action::Tool(action), cx);
+            if self.tools.painting || self.tools.sampling {
+                self.tools.brush_cursor.get_or_insert([0.5, 0.5]);
+            }
+        }
+        true
+    }
+
     pub fn paint(&mut self, pos: Point<Pixels>, drag: bool, cx: &mut Context<Self>) {
         if self.awaiting_selection_frame || (!self.tools.painting && !self.tools.sampling) {
             return;
@@ -3494,9 +3941,16 @@ impl Studio {
         if !drag {
             self.tools.stroke_active = false;
         }
-        let b = *self.tools.bounds.lock().unwrap();
         let size = self.displayed_size();
-        let Some(uv) = contained_point(b, pos, size) else {
+        let Some(uv) = self.live_point(pos, size) else {
+            if self.tools.stroke_active && let Some(ed) = &mut self.tools.editor {
+                ed.break_stroke();
+            }
+            if !drag && self.tools.wipe.is_some() {
+                self.orbit = None;
+                self.message = "Edit the live garment to the right of the divider.".into();
+                cx.notify();
+            }
             return;
         };
         let camera = self.frame_camera;
@@ -3524,6 +3978,9 @@ impl Studio {
                 return;
             }
             let Some(p) = view.pick_viewport_texture_uv(camera, size, uv, entry, embedded) else {
+                if !drag && self.tools.brush_cursor.is_some() {
+                    self.message = "Move the brush onto the selected texture.".into();
+                }
                 if self.tools.stroke_active {
                     ed.break_stroke()
                 }
@@ -4061,6 +4518,12 @@ impl Studio {
             t.size_draft = None;
         }
         match action {
+            MarkMatches if t.reviewing_duplicates() => {
+                let rows = self.filtered_rows().unwrap_or_default();
+                self.tools.selected.extend(rows.iter().copied());
+                self.message = format!("Marked {} visible garments in this comparison.", rows.len());
+                return Ok(());
+            }
             MarkMatches if t.marked_rows.is_some() => {
                 self.message = "All visible garments are already marked.".into();
                 return Ok(());
@@ -4417,10 +4880,12 @@ impl Studio {
                         t.selected.clone()
                     };
                     let (items, count) =
-                        bulk::edit(&self.p.items, &rows, bulk::Operation::Collection, &value)?;
+                        bulk::edit_selected(&self.p.items, &rows, bulk::Operation::Collection, &value)?;
                     if count > 0 {
                         self.edit();
-                        self.p.items = items;
+                        for (&idx, item) in rows.iter().zip(items) {
+                            self.p.items[idx] = item;
+                        }
                     }
                     self.message = format!("Updated collection for {count} garments.");
                 } else {
@@ -4655,11 +5120,12 @@ impl Studio {
                     self.generated_variations.extend(generated);
                     self.edit();
                     self.p.tattoos[i] = design;
+                    self.message = format!("Updated {}. Ctrl+S saves the project.", self.p.tattoos[i].spec.name);
                 } else {
                     self.edit();
                     self.p.tattoos.remove(i);
+                    self.message = format!("Removed {}. Ctrl+Z to undo.", design.spec.name);
                 }
-                self.message = "Tattoo list updated. Save the project to keep changes.".into();
                 return Ok(());
             }
             TattooClear => {
@@ -4681,7 +5147,7 @@ impl Studio {
                 return Ok(());
             }
             TattooBody | TattooMesh => {
-                let mut files = if matches!(action, TattooBody) {
+                let files = if matches!(action, TattooBody) {
                     let Some(folder) = dialog
                         .set_title("Choose body set with male or female folders")
                         .pick_folder()
@@ -4700,18 +5166,7 @@ impl Studio {
                         path: path.to_string_lossy().into_owned(),
                     }]
                 };
-                files.extend(
-                    self.p
-                        .zone_meshes
-                        .iter()
-                        .filter(|m| {
-                            !files
-                                .iter()
-                                .any(|f| f.zone == m.zone && f.female == m.female)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                );
+                let files = placement::merge_set(files, &self.p.zone_meshes);
                 t.placement
                     .load_with_defaults(&files, default_freemode_zone_meshes())?;
                 t.placement.draw(&t.tattoo);
@@ -4730,10 +5185,13 @@ impl Studio {
                             return Ok(());
                         };
                         t.placement.load_png(&png)?;
+                        if let Some(i) = t.tattoo.saved_index(&self.p.tattoos)
+                            && t.template.as_ref().is_some_and(|(path, _, _)| path == Path::new(&self.p.tattoos[i].template))
+                        {
+                            t.template = None;
+                        }
+                        t.tattoo.reset_artwork();
                         t.tattoo.collection = None;
-                        t.tattoo.shop_id = None;
-                        t.tattoo.name.clear();
-                        t.tattoo.labels.clear();
                     }
                     TattooGrid => t.placement.grid = !t.placement.grid,
                     TattooFlat => t.placement.flat = !t.placement.flat,
@@ -4759,6 +5217,10 @@ impl Studio {
                 return Ok(());
             }
             TattooAdd => {
+                ensure!(
+                    t.tattoo.saved_index(&self.p.tattoos).is_none(),
+                    "Use Update (U) to keep changes or choose a new PNG (P)."
+                );
                 let png = t
                     .placement
                     .png()
@@ -4792,6 +5254,7 @@ impl Studio {
                 return Ok(());
             }
             TattooExport => {
+                ensure!(!self.p.tattoos.is_empty(), "Add a design to the project before exporting saved tattoos.");
                 let Some(dest) = dialog
                     .set_title("New tattoo resource folder")
                     .set_file_name("tattoo_pack")
@@ -4933,6 +5396,7 @@ impl Studio {
             Page(page) => {
                 t.marked_behavior = None;
                 self.expanded = false;
+                self.inspector_collapsed = false;
                 t.page = page;
                 t.categories = false;
                 t.cancel_tag();
@@ -5102,7 +5566,9 @@ impl Studio {
                 else {
                     return Ok(());
                 };
-                let report = crate::verify::verify_pack(&root)?;
+                t.verification = None;
+                let report = crate::verify::verify_pack(&root)
+                    .with_context(|| format!("Could not verify {}", root.display()))?;
                 self.message = format!(
                     "{} collections · {} assets · {} errors · {} warnings",
                     report.collections,
@@ -5113,8 +5579,10 @@ impl Studio {
                 let mut lines = vec![root.display().to_string(), self.message.clone()];
                 lines.extend(report.errors.iter().map(|e| format!("Error: {e}")));
                 lines.extend(report.warnings.iter().map(|e| format!("Warning: {e}")));
-                let result = lines.join("\n");
-                t.verification = Some(result.clone());
+                let result = t.verification.insert(lines.join("\n"));
+                if let Some(first) = report.errors.first() {
+                    self.message.push_str(&format!(" · {first}"));
+                }
                 if self.p.items.is_empty() {
                     rfd::MessageDialog::new()
                         .set_title("Resource verification")
@@ -5129,15 +5597,20 @@ impl Studio {
                         .show();
                 }
                 if let Some(path) = FileDialog::new()
+                    .add_filter("Verification report", &["txt"])
                     .set_file_name("resource-check.txt")
                     .save_file()
                 {
-                    std::fs::write(path, result)?;
+                    audit::write_text_report(&path, result)?;
+                    self.message.push_str(&format!(" · Report saved to {}", path.display()));
                 }
                 return Ok(());
             }
             MakeupExport(build) => {
-                ensure!(!t.makeup_layers.is_empty(), "Preview a makeup layer first.");
+                ensure!(
+                    t.makeup_layers.iter().any(|layer| layer.visible && layer.opacity > 0),
+                    "Show at least one makeup layer with nonzero opacity before exporting."
+                );
                 let template = if build {
                     let Some(template) = FileDialog::new()
                         .set_title("Choose replacement makeup YTD")
@@ -5173,15 +5646,9 @@ impl Studio {
                 return Ok(());
             }
             MakeupStack(true) => {
-                let Some(path) = dialog
-                    .set_title("Save makeup stack")
-                    .add_filter("Editable makeup", &["vmakeup"])
-                    .set_file_name("layers.vmakeup")
-                    .save_file()
-                else {
+                let Some(path) = t.choose_makeup_save(None)? else {
                     return Ok(());
                 };
-                extras::save_stack(&path, &t.makeup_layers)?;
                 self.message = format!(
                     "Saved {} editable layers · {}",
                     t.makeup_layers.len(),
@@ -5202,6 +5669,7 @@ impl Studio {
                     .context("Attach a head YTD first.")?;
                 let previous = t.makeup_layers.clone();
                 let previous_target = t.makeup_target.clone();
+                let active = t.makeup_active(item, Some(Path::new(skin)));
                 if matches!(action, MakeupStack(false)) {
                     let Some(path) = dialog
                         .set_title("Open makeup stack")
@@ -5211,21 +5679,15 @@ impl Studio {
                         return Ok(());
                     };
                     let layers = extras::open_stack(&path)?;
-                    if !previous.is_empty() && rfd::MessageDialog::new().set_title("Replace makeup layers?")
-                        .set_description("Opening this stack replaces the current preview layers. Unsaved layer edits will be lost.")
-                        .set_buttons(rfd::MessageButtons::YesNo).show()!=rfd::MessageDialogResult::Yes{return Ok(());}
+                    if !t.confirm_makeup(self.path.as_deref(), Some(&path))? {
+                        return Ok(());
+                    }
                     t.makeup_layers = layers;
                     t.makeup_target = Some((item.model.clone(), skin.clone(), t.entry));
                 } else if matches!(action, MakeupTry(true)) {
                     ensure!(
-                        t.makeup_layers.len() < 8,
+                        !active || t.makeup_layers.len() < 8,
                         "Remove a layer before adding another."
-                    );
-                    ensure!(
-                        t.makeup_target
-                            .as_ref()
-                            .is_none_or(|(_, _, entry)| *entry == t.entry),
-                        "Return to the original skin entry or remove the existing layers."
                     );
                     let Some(path) = dialog
                         .set_title("Choose makeup PNG, DDS or YTD")
@@ -5236,7 +5698,7 @@ impl Studio {
                     };
                     let layer = extras::makeup_image(&path)?;
                     ensure!(
-                        t.makeup_layers
+                        !active || t.makeup_layers
                             .iter()
                             .map(|l| l.pixels.len())
                             .sum::<usize>()
@@ -5244,6 +5706,12 @@ impl Studio {
                             <= 128 * 1024 * 1024,
                         "Makeup preview exceeds 128 MiB. Remove a layer first."
                     );
+                    if !active {
+                        if !t.confirm_makeup(self.path.as_deref(), None)? {
+                            return Ok(());
+                        }
+                        t.makeup_layers.clear();
+                    }
                     t.makeup_target = Some((item.model.clone(), skin.clone(), t.entry));
                     let name = path
                         .file_name()
@@ -5251,15 +5719,18 @@ impl Studio {
                         .to_string_lossy()
                         .into_owned();
                     t.makeup_layers.push(extras::MakeupLayer::new(name, layer));
-                } else if let MakeupEdit(index, op) = action {
-                    op.apply(&mut t.makeup_layers, index)?;
                 } else {
-                    t.makeup_layers
-                        .pop()
-                        .context("No makeup layers to remove.")?;
+                    ensure!(active, "Return to the original head, skin and texture entry to edit these layers.");
+                    if let MakeupEdit(index, op) = action {
+                        op.apply(&mut t.makeup_layers, index)?;
+                    } else {
+                        t.makeup_layers.pop().context("No makeup layers to remove.")?;
+                    }
                 }
                 match self.scene(item, Some(Path::new(skin))) {
                     Ok(view) => {
+                        self.tools.makeup_dirty = !self.tools.makeup_layers.is_empty()
+                            && !matches!(action, MakeupStack(false));
                         if self.tools.makeup_layers.is_empty() {
                             self.tools.makeup_target = None;
                         }
@@ -5563,13 +6034,13 @@ impl Studio {
                 t.group_catalog = groups;
                 t.catalog = Some(self.p.name_catalog(groups));
                 t.creating_name = true;
-                t.tag = Some(String::new());
+                t.tag = Some(ui::TextInput::default());
                 self.message = "Type a name. Enter creates it. Esc cancels.".into();
                 return Ok(());
             }
             SubmitTag if t.creating_name => {
                 let groups = t.group_catalog;
-                let name = t.tag.as_deref().unwrap_or_default().trim().to_string();
+                let name = t.tag_text().trim().to_string();
                 self.p.validate_new_name(groups, &name)?;
                 self.edit();
                 if groups {
@@ -5660,12 +6131,12 @@ impl Studio {
                     } else {
                         bulk::Operation::Add
                     };
-                    t.tag = Some(label);
+                    t.tag = Some(ui::TextInput::new(label));
                     self.message =
                         "Press Enter to apply to marked garments or the current garment.".into();
                 } else if matches!(action, RenameTag(_)) {
+                    t.tag = Some(selected_name(&label));
                     t.rename_tag = Some(label);
-                    t.tag = Some(String::new());
                     self.message = format!("Renaming across {count} garments. Esc cancels.");
                 } else {
                     let prefix = if t.group_catalog { "group:" } else { "tag:" };
@@ -5686,7 +6157,7 @@ impl Studio {
             }
             SubmitTag if t.rename_tag.is_some() => {
                 let old = t.rename_tag.clone().unwrap();
-                let new = t.tag.as_deref().unwrap_or_default().trim().to_owned();
+                let new = t.tag_text().trim().to_owned();
                 let groups = t.group_catalog;
                 if groups {
                     bulk::check_group_names(&old, &new)?;
@@ -5757,25 +6228,25 @@ impl Studio {
             }
             ExportZip => {
                 let _snapshot = crate::snapshot::begin();
-                let (_scratch, build) = t.check_fivem_export(&self.p)?;
+                let name = publish::project_resource_name(self.path.as_deref(), &self.p, t.inspector)?;
+                let (_scratch, build, checked) = t.check_fivem_export(&self.p)?;
                 let Some(file) = dialog
                     .add_filter("FiveM ZIP", &["zip"])
-                    .set_file_name("resource.zip")
+                    .set_file_name(format!("{name}.zip"))
                     .save_file()
                 else {
                     return Ok(());
                 };
-                let name = self
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.file_stem())
-                    .and_then(|n| n.to_str())
-                    .context("Invalid project name")?;
+                ensure!(
+                    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")),
+                    "Choose a .zip filename for the FiveM resource archive."
+                );
                 let Some(enhanced) = self.tools.enhanced_for_build() else {
                     return Ok(());
                 };
                 if !self.confirm_build(
                     &build,
+                    checked,
                     &file,
                     "Create resource ZIP",
                     self.tools.inspector,
@@ -5792,6 +6263,28 @@ impl Studio {
                 )?;
                 self.tools.record_output(file.clone());
                 self.message = format!("Packaged {}", file.display());
+                return Ok(());
+            }
+            MeshPick => {
+                if t.mesh_cursor.take().is_some() {
+                    self.message = "Mesh inspection closed.".into();
+                } else {
+                    let available = if let Some(quick) = &self.quick {
+                        quick.view.has_geometry()
+                    } else {
+                        !t.comparing && !t.tattoo_open && t.editor.is_none() && !self.awaiting_selection_frame
+                            && self.frame.is_some() && self.view.as_ref().is_some_and(|v| v.has_geometry())
+                    };
+                    ensure!(available, "Open a live 3D preview to inspect a surface.");
+                    self.turntable = None;
+                    self.keyboard_region = None;
+                    self.start_focus = None;
+                    t.view_panel = false;
+                    t.motion_panel = false;
+                    if let Some(query) = &mut self.query { query.editing = false; }
+                    t.mesh_cursor = Some([0.5, 0.5]);
+                    self.message = "Move the target with arrows. Enter inspects the surface.".into();
+                }
                 return Ok(());
             }
             CancelCheck => {
@@ -5851,7 +6344,7 @@ impl Studio {
                     }
                 } else {
                     let _snapshot = copy.then(crate::snapshot::begin);
-                    let (_scratch, build) = t.check_fivem_export(&self.p)?;
+                    let (_scratch, build, checked) = t.check_fivem_export(&self.p)?;
                     if copy {
                         let mut dialog = FileDialog::new()
                             .set_title("Choose a parent folder for the new resource");
@@ -5864,6 +6357,7 @@ impl Studio {
                         let target = profile.copy_target(&parent, &self.p)?;
                         if !self.confirm_build(
                             &build,
+                            checked,
                             &target,
                             "Build new resource from profile",
                             profile.inspector,
@@ -5877,6 +6371,7 @@ impl Studio {
                     }
                     if !self.confirm_build(
                         &build,
+                        checked,
                         &profile.target,
                         "Update managed resource",
                         profile.inspector,
@@ -6214,7 +6709,7 @@ impl Studio {
                     return Ok(());
                 };
                 let _snapshot = crate::snapshot::begin();
-                let (_scratch, build) = t.check_fivem_export(&self.p)?;
+                let (_scratch, build, _) = t.check_fivem_export(&self.p)?;
                 let out = publish::export_collections(
                     parent,
                     name,
@@ -6824,9 +7319,11 @@ impl Studio {
                         .map(|&idx| {
                             let item = &self.p.items[idx];
                             format!(
-                                "{} · {} colours",
-                                crate::filename(&item.model),
-                                item.textures.len()
+                                "Row {} · {} · {} {}",
+                                idx + 1,
+                                item.model,
+                                item.textures.len(),
+                                if item.textures.len() == 1 { "colour" } else { "colours" }
                             )
                         })
                         .collect::<Vec<_>>();
@@ -6837,8 +7334,9 @@ impl Studio {
                     if !confirm_batch(
                         "Preview export limits",
                         format!(
-                            "{change} · {} garments · Explicit sizes take priority",
-                            rows.len()
+                            "{change} · {} {} · Explicit sizes take priority",
+                            rows.len(),
+                            if rows.len() == 1 { "garment" } else { "garments" }
                         ),
                         lines,
                         &BTreeMap::new(),
@@ -6851,10 +7349,11 @@ impl Studio {
                         self.p.items[idx].build_map_limits = limits;
                     }
                 }
-                self.message = format!(
-                    "Updated export limits for {} garments. Explicit sizes take priority.",
-                    rows.len()
-                );
+                self.message = match rows.len() {
+                    0 => "No changes. Selected rows are reserved or already use these export limits.".into(),
+                    1 => "Updated export limits for 1 garment. Ctrl+Z to undo.".into(),
+                    n => format!("Updated export limits for {n} garments. Ctrl+Z to undo."),
+                };
                 return Ok(());
             }
             AutoCompress(enable) => {
@@ -7246,12 +7745,14 @@ impl Studio {
                     [self.index].into()
                 };
                 let (items, count) =
-                    bulk::edit(&self.p.items, &rows, bulk::Operation::Category, slot)?;
+                    bulk::edit_selected(&self.p.items, &rows, bulk::Operation::Category, slot)?;
                 t.categories = false;
                 t.marked_categories = false;
                 if count > 0 {
                     self.edit();
-                    self.p.items = items;
+                    for (&idx, item) in rows.iter().zip(items) {
+                        self.p.items[idx] = item;
+                    }
                 }
                 self.message = format!("Changed category for {count} of {} garments.", rows.len());
             }
@@ -7456,15 +7957,7 @@ impl Studio {
                         "More than 32 layers marked. Preview shows the active garment.".into();
                 }
             }
-            Clear => {
-                t.before_review = None;
-                t.last_clicked_row = None;
-                t.marked_rows = None;
-                t.bulk_only = false;
-                t.selected.clear();
-                t.hidden_layers.clear();
-                t.variations.clear();
-            }
+            Clear => t.clear_marks(),
             RenameCurrentGroup | ClearCurrentGroup => {
                 let old = self
                     .p
@@ -7488,8 +7981,8 @@ impl Studio {
                     t.catalog = None;
                     t.group_catalog = true;
                     t.cancel_tag();
+                    t.tag = Some(selected_name(&old));
                     t.rename_tag = Some(old);
-                    t.tag = Some(String::new());
                     self.message = "Enter a new group name. Esc cancels.".into();
                 }
                 return Ok(());
@@ -7508,7 +8001,7 @@ impl Studio {
                         }
                         _ => Operation::Add,
                     };
-                    t.tag = Some(String::new());
+                    t.tag = Some(ui::TextInput::default());
                     t.page = 5;
                     t.folded.remove("Tags and groups");
                     return Ok(());
@@ -7533,16 +8026,18 @@ impl Studio {
                     None
                 };
                 let indices = t.edit_targets(single, self.index, self.p.items.len())?;
-                let (items, count) = bulk::edit(
+                let (items, count) = bulk::edit_selected(
                     &self.p.items,
                     &indices,
                     op,
-                    t.tag.as_deref().unwrap_or_default(),
+                    t.tag_text(),
                 )?;
                 t.cancel_tag();
                 if count > 0 {
                     self.edit();
-                    self.p.items = items;
+                    for (&idx, item) in indices.iter().zip(items) {
+                        self.p.items[idx] = item;
+                    }
                 }
                 self.message = format!("Updated {count} of {} garments.", indices.len());
                 return Ok(());
@@ -7631,7 +8126,7 @@ impl Studio {
                     t.side_by_side = false;
                     t.wipe = t.wipe.is_none().then_some(0.5);
                     self.message = if t.wipe.is_some() {
-                        "Drag the divider to compare the pinned render with the live view."
+                        "Pinned left · Live right · Drag or use Shift+Left/Right · Esc to close"
                     } else {
                         "Live view."
                     }
@@ -7674,6 +8169,12 @@ impl Studio {
                 t.dragging_wipe = false;
                 t.side_by_side = false;
                 t.comparing = !t.comparing;
+                if t.comparing {
+                    t.view_panel = false;
+                    self.message = "Pinned reference · Press Esc to return to the live garment.".into();
+                } else {
+                    self.message = "Live view. The reference is still pinned.".into();
+                }
                 return Ok(());
             }
             FaceTemplate | FaceLoad | FaceClear | FaceStep(_) => {
@@ -7732,12 +8233,12 @@ impl Studio {
                     .gender
                     == "female";
                 t.motion_presets = motion_slots::catalogue(&motion_slots::directory(female)?)?;
-                self.palette = Some(("Presets > ".into(), 0));
+                self.palette = Some(crate::shortcuts::Palette::prompt("Presets > "));
                 return Ok(());
             }
             BrowseClips => {
                 ensure!(self.view.is_some(), "Load an outfit first");
-                self.palette = Some(("Clips > ".into(), 0));
+                self.palette = Some(crate::shortcuts::Palette::prompt("Clips > "));
                 return Ok(());
             }
             Clips | LoadRun | LoadMotion(_) | ClipStep(_) | ClipSeek(_) | ClipClear => {
@@ -8117,6 +8618,9 @@ impl Studio {
                 ensure!(total > 0, "No meshes in this preview");
                 v.selected_section =
                     (v.selected_section as i64 + delta as i64).rem_euclid(total as i64) as usize;
+                if let Some((label, hidden)) = v.section_info() {
+                    self.message = if hidden { format!("{label} · Hidden") } else { label };
+                }
                 return Ok(());
             }
             MeshVisibility(mode) => {
@@ -8644,11 +9148,23 @@ impl Studio {
                 use texture_export::Format;
                 let label = match format {
                     Format::All => "source files",
-                    Format::Ydd => "models",
-                    _ => "textures",
+                    Format::Ydd => "YDD models",
+                    Format::Ytd => "YTD files",
+                    Format::Dds => "DDS images",
+                    Format::Png => "PNG images",
                 };
+                let current = BTreeSet::from([self.index]);
+                let (selection, scope) = if self.tools.selected.is_empty() {
+                    (&current, "current garment".to_owned())
+                } else {
+                    (
+                        &self.tools.selected,
+                        format!("{} marked", self.tools.selected.len()),
+                    )
+                };
+                texture_export::check_selection(&self.p.items, selection, format)?;
                 let Some(dest) = dialog
-                    .set_title(format!("Choose a new folder for {label}"))
+                    .set_title(format!("Choose a new folder for {label} · {scope}"))
                     .set_file_name(match format {
                         Format::All => "garment_sources",
                         Format::Ydd => "models_ydd",
@@ -8660,15 +9176,9 @@ impl Studio {
                 else {
                     return Ok(());
                 };
-                let current = BTreeSet::from([self.index]);
-                let selection = if self.tools.selected.is_empty() {
-                    &current
-                } else {
-                    &self.tools.selected
-                };
                 let count = texture_export::export(&self.p.items, selection, &dest, format)?;
                 self.tools.record_output(dest);
-                self.message = format!("Saved {count} {} and an index.", label);
+                self.message = format!("Exported {label} · {count} total plus index · {scope}.");
                 return Ok(());
             }
             ThumbnailAlternates => {
@@ -8890,7 +9400,7 @@ impl Studio {
                         .set_file_name("server-report.txt")
                         .save_file()
                     {
-                        std::fs::write(out, &report)?;
+                        audit::write_text_report(&out, &report)?;
                     }
                     self.message = report.lines().next().unwrap_or_default().into();
                 }
@@ -9083,13 +9593,33 @@ impl Studio {
                 }
                 return Ok(());
             }
-            Cancel => {
+            Cancel | Layer(LayerAction::Discard) => {
+                if matches!(action, Layer(LayerAction::Discard))
+                    && rfd::MessageDialog::new()
+                        .set_title("Discard texture layers?")
+                        .set_description("This closes the editor and removes the layer history. Unsaved edits cannot be recovered. Choose Cancel to keep editing.")
+                        .set_buttons(rfd::MessageButtons::OkCancel)
+                        .show() != rfd::MessageDialogResult::Ok
+                {
+                    return Ok(());
+                }
                 t.end_texture_edit();
                 self.message.clear();
             }
             Layer(_) | Compare | Paint | RestoreBrush | Color | PickColor | BrushPreset(_)
             | UndoPaint | Optimize | Png | Replace | SaveStack | LoadStack | LinkPng
             | OpenLinked | Apply => {
+                if t.rename.is_some() {
+                    if matches!(action, Layer(LayerAction::Rename)) {
+                        self.rename_layer();
+                        return Ok(());
+                    }
+                    // Switching or removing a layer would retarget the pending name.
+                    ensure!(
+                        matches!(action, Compare | Png | OpenLinked),
+                        "Finish the layer name with Enter or cancel with Esc first."
+                    );
+                }
                 let ed = t.editor.as_mut().context("Open a texture first")?;
                 if !matches!(action, PickColor) {
                     t.sampling = false;
@@ -9160,7 +9690,9 @@ impl Studio {
                             }
                             Redo => ed.redo(),
                             Rename => {
-                                t.rename = Some(String::new());
+                                t.painting = false;
+                                t.stroke_active = false;
+                                t.rename = ed.layers().get(k).map(|layer| selected_name(&layer.name));
                                 return Ok(());
                             }
                             Reload => {
@@ -9171,8 +9703,11 @@ impl Studio {
                                 }
                             }
                             _ if n == 0 => return Ok(()),
-                            Next => t.layer = (k + 1) % n,
-                            Prev => t.layer = (k + n - 1) % n,
+                            Next | Prev => {
+                                t.layer = if matches!(command, Next) { (k + 1) % n } else { (k + n - 1) % n };
+                                self.message = format!("Layer {} of {n} · {}", t.layer + 1, ed.layers()[t.layer].name);
+                                return Ok(());
+                            }
                             Up if k + 1 < n => {
                                 if ed.move_layer(k, k + 1) {
                                     t.layer = k + 1
@@ -9207,19 +9742,32 @@ impl Studio {
                         t.layer = ed.layers().len() - 1;
                     }
                     Png => {
-                        if let Some(path) = dialog.add_filter("PNG", &["png"]).save_file() {
-                            ed.export_png(&path)?
+                        let entry = if ed.is_embedded() { t.embedded_entry } else { t.entry };
+                        if let Some(path) = dialog
+                            .set_title("Export texture with visible layers")
+                            .set_file_name(format!("{}_{}.png", ed.source_stem(), entry + 1))
+                            .add_filter("PNG", &["png"])
+                            .save_file()
+                        {
+                            ed.export_png(&path)?;
+                            self.message = format!("Exported PNG to {}", path.display());
                         }
                         return Ok(());
                     }
                     Replace => {
+                        let (w, h) = ed.dimensions();
                         if let Some(path) = dialog
-                            .set_title("Link texture image")
+                            .set_title(format!("Link image · New layers require {w}×{h} pixels"))
                             .add_filter("PNG, JPEG or DDS", &["png", "jpg", "jpeg", "dds"])
                             .pick_file()
                         {
                             ed.reload_external_image(&path)?;
                             t.layer = ed.linked_index(&path).context("Missing linked layer")?;
+                            self.message = format!(
+                                "Linked image on layer {} · {}",
+                                t.layer + 1,
+                                path.display()
+                            );
                         } else {
                             return Ok(());
                         }
@@ -9319,11 +9867,12 @@ impl Studio {
                             item.texture_gaps.remove(&self.texture);
                         }
                         self.load();
-                        if embedded {
-                            self.message =
-                                "Assigned the painted YDD. Undo restores the original model."
-                                    .into();
+                        self.message = if embedded {
+                            "Assigned the painted YDD. Undo restores the original model."
+                        } else {
+                            "Assigned the painted YTD. Undo restores the original texture."
                         }
+                        .into();
                         return Ok(());
                     }
                     _ => unreachable!(),
@@ -9493,18 +10042,19 @@ impl Studio {
             cx.notify()
         }
     }
-    pub fn tattoo_panel(&self, cx: &mut Context<Self>) -> Div {
+    pub fn tattoo_panel(
+        &self,
+        scroll: &ScrollHandle,
+        designs: &UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> Div {
         use Tool::*;
         let btn = |label, a| {
-            Self::button(
-                label,
-                Action::Tool(a),
-                matches!(a, TattooBuild)
-                    || matches!(a, TattooOutput(output) if self.p.tattoo_outputs.0.contains(&output))
-                    || matches!(a, DesignOutput(None) if self.tools.tattoo.companion_formats.is_none())
-                    || matches!(a, DesignOutput(Some(output)) if self.tools.tattoo.companion_formats.as_ref().is_none_or(|set| set.0.contains(&output))),
-                cx,
-            )
+            let enabled = matches!(a, TattooOutput(output) if self.p.tattoo_outputs.0.contains(&output))
+                || matches!(a, DesignOutput(None) if self.tools.tattoo.companion_formats.is_none())
+                || matches!(a, DesignOutput(Some(output)) if self.tools.tattoo.companion_formats.as_ref().is_none_or(|set| set.0.contains(&output)));
+            Self::button(label, Action::Tool(a), enabled || matches!(a, TattooAdd | TattooUpdate(_)), cx)
+                .when(matches!(a, TattooOutput(_) | DesignOutput(_)), |d| d.accessible_checked(enabled))
         };
         let t = &self.tools;
         let spec = &t.tattoo;
@@ -9516,7 +10066,25 @@ impl Studio {
                 .child(note(
                     "Use letters, numbers and underscores. Ctrl+A clears the field.",
                 ))
-                .child(div().bg(rgb(0x121419)).p_3().child(format!("{value}▏")))
+                .child(
+                    div()
+                        .accessible_name("Tattoo update group")
+                        .accessible_value(value.clone())
+                        .accessible_focused(true)
+                        .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                            if let Some(group) = &mut s.tools.tattoo_group {
+                                if text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                                    text.as_str().clone_into(group);
+                                } else {
+                                    s.message = "Use letters, numbers and underscores.".into();
+                                }
+                                cx.notify();
+                            }
+                        }))
+                        .bg(rgb(0x121419))
+                        .p_3()
+                        .child(format!("{value}▏")),
+                )
                 .child(
                     row()
                         .child(btn("Apply   Enter", TattooGroupApply))
@@ -9525,20 +10093,23 @@ impl Studio {
                 )
                 .child(note("Use Update on the saved design to keep this change."));
         }
+        let editing = spec.saved_index(&self.p.tattoos);
+        let has_art = t.placement.png().is_some();
         let mut panel = col()
             .w_full()
             .min_w_0()
             .child(div().text_2xl().child("Create tattoo overlay"))
             .child(note(
-                "Choose a transparent PNG. You can also link a matching texture dictionary (YTD).",
+                "Choose a transparent PNG. For automatic YTD creation, use power-of-two dimensions from 4 to 4096 px. A matching texture dictionary (YTD) is optional.",
             ))
             .child(
                 row()
                     .flex_wrap()
                     .child(btn("Choose PNG", TattooArt))
                     .child(crate::ui::kbd("P"))
-                    .child(btn("Folder", TattooFolder))
-                    .child(crate::ui::kbd("F"))
+                    .when(self.p.addon, |r| {
+                        r.child(btn("Import folder", TattooFolder)).child(crate::ui::kbd("F"))
+                    })
                     .child(btn("Select YTD", TattooTemplate))
                     .when(t.template.is_some(), |d| {
                         d.child(btn("Auto YTD", TattooAuto))
@@ -9565,11 +10136,13 @@ impl Studio {
                         if spec.female { "Female" } else { "Male" },
                         TattooGender,
                     ))
+                    .child(crate::ui::kbd("X"))
                     .child(btn("Change zone", TattooZone))
+                    .child(crate::ui::kbd("Z"))
                     .child(spec.zone.label()),
             )
             .child(crate::ui::divider())
-            .child(note("Placement"));
+            .child(note("Arrows move · Ctrl+arrows resize · Q/E rotate · Shift for fine movement or rotation"));
         for (index, (title, value, less, more)) in [
             ("Horizontal", spec.position[0], "Left", "Right"),
             ("Vertical", spec.position[1], "Up", "Down"),
@@ -9583,7 +10156,8 @@ impl Studio {
             let step = if index == 4 { 15. } else { 0.01 };
             panel = panel.child(
                 row()
-                    .child(div().flex_1().child(format!("{title}   {value:.2}")))
+                    .child(div().flex_1().accessible_name(format!("{title} {value:.3}"))
+                        .child(format!("{title}   {value:.3}")))
                     .child(btn(less, TattooAdjust(index, -step)))
                     .child(btn(more, TattooAdjust(index, step))),
             );
@@ -9636,6 +10210,9 @@ impl Studio {
                         },
                         TattooConfigsOnly,
                     ))
+                    .when(spec.configs_only, |p| p.child(note(
+                        "Include this design in selected companion files only. It will stay out of the GTA shop."
+                    )))
                     .child(
                         row().child(btn("Change facing   C", TattooFacing)).child(
                             spec.facing
@@ -9690,44 +10267,42 @@ impl Studio {
                         )
                 },
             )
-            .child(note(
-                "Select a design (1–9) and use Update (U) to keep changes.",
-            ))
-            .child(
-                row()
-                    .child(btn("Add to project (A)", TattooAdd))
-                    .child(btn("Export saved tattoos", TattooExport)),
-            )
             .when(!self.p.tattoos.is_empty(), |d| {
-                d.child(
-                    row()
+                let count = self.p.tattoos.len();
+                let list = uniform_list(
+                    "saved-tattoos",
+                    count,
+                    cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                        range.map(|i| {
+                            let design = &s.p.tattoos[i].spec;
+                            let label = format!("{} · {} · {} · {}", i + 1, design.name,
+                                design.zone.label(), design.collection_name());
+                            let button = |title, action| {
+                                Self::button(title, Action::Tool(action), false, cx)
+                                    .id((title, i))
+                                    .accessible_name(format!("{title} tattoo {} {}", i + 1, design.name))
+                            };
+                            col().id(("tattoo", i)).gap_1().h(px(62.))
+                                .child(div().truncate().child(label.clone()))
+                                .tooltip(move |_, cx| cx.new(|_| AssetHint(label.clone())).into())
+                                .child(row()
+                                    .child(button(if editing == Some(i) { "Reload" } else { "Select" }, TattooPick(i)))
+                                    .child(button("Details", TattooDetails(i)))
+                                    .child(button("Build", BuildDesign(i)))
+                                    .child(button("Remove", TattooRemove(i))))
+                        }).collect()
+                    }),
+                ).track_scroll(designs).h(px(count.min(4) as f32 * 62.)).flex_none();
+                d.child(crate::ui::divider())
+                    .child(note(format!("Saved designs ({count}) · Keys 1–9 select the first nine")))
+                    .child(list)
+                    .when(count > 4, |d| d.child(list_pager("saved designs", designs, cx)))
+                    .child(row().flex_wrap()
+                        .child(btn("Export saved tattoos", TattooExport))
                         .child(btn("Export catalogue", Catalog(false)))
-                        .child(btn("Import translations", Catalog(true))),
-                )
+                        .child(btn("Import translations", Catalog(true))))
             });
-        for (i, d) in self.p.tattoos.iter().enumerate() {
-            let selected = spec.identity() == d.spec.identity();
-            let mut item = row().child(div().flex_1().truncate().child(format!(
-                "{} · {} · {}",
-                d.spec.name,
-                d.spec.zone.label(),
-                d.spec.collection_name()
-            )));
-            for (label, a) in [
-                ("Select", TattooPick(i)),
-                ("Details", TattooDetails(i)),
-                ("Update", TattooUpdate(i)),
-                ("Build", BuildDesign(i)),
-                ("Remove", TattooRemove(i)),
-            ] {
-                if label == "Update" && !selected {
-                    continue;
-                }
-                item = item.child(btn(label, a).id((label, i)));
-            }
-            panel = panel.child(item);
-        }
-        panel = panel.child(note("Project files"));
+        panel = panel.child(note("Project files · Companion formats for listed tattoos"));
         for chunk in tattoo::OUTPUTS.chunks(3) {
             let mut choices = row();
             for &(output, label) in chunk {
@@ -9750,22 +10325,27 @@ impl Studio {
             }
             panel = panel.child(choices);
         }
-        let form = div()
-            .id("tattoo-form")
+        let form = col()
+            .gap_0()
             .w(px(400.))
             .flex_none()
             .h_full()
             .bg(rgb(PANEL))
             .border_l_1()
             .border_color(rgb(crate::ui::BORDER_SUBTLE))
-            .overflow_y_scroll()
-            .p_4()
+            .child(div().id("tattoo-form").flex_1().min_h_0().overflow_y_scroll().track_scroll(scroll).p_4().child(panel))
             .child(
-                panel.child(
-                    row()
+                col().flex_none().gap_1().p_3().border_t_1().border_color(rgb(crate::ui::BORDER_SUBTLE))
+                    .child(row()
                         .child(btn("Back to project", TattooPanel))
-                        .child(btn("Build this design", TattooBuild)),
-                ),
+                        .child(crate::ui::kbd("Esc"))
+                        .when(has_art, |r| r.child(btn("Build this design", TattooBuild))))
+                    .when(has_art, |r| r.child(match editing {
+                        Some(i) => row().child(btn("Update (U)", TattooUpdate(i)))
+                            .child(note(format!("{} · {}", i + 1, spec.name)).truncate()),
+                        None => row().child(btn("Add to project (A)", TattooAdd))
+                            .child(note("Uses the PNG filename")),
+                    })),
             );
         let zone_loaded = self
             .p
@@ -9773,9 +10353,11 @@ impl Studio {
             .iter()
             .any(|m| m.female == spec.female && m.zone == spec.zone);
         let load_set = row()
+            .flex_wrap()
             .child(btn("Load zone set", TattooBody))
             .when(zone_loaded, |d| d.child(btn("Remove zone", TattooClear)));
         let controls = row()
+            .flex_wrap()
             .child(btn("Zone mesh", TattooMesh))
             .child(btn(
                 if t.placement.grid {
@@ -9870,9 +10452,9 @@ impl Studio {
             .child(div().text_lg().truncate().child(format!("{} · {title}",spec.zone.label())))
             .child(load_set.child(note(format!("{} / 6 zones · {}", self.p.zone_meshes.iter().filter(|m|m.female==spec.female).count(),if zone_loaded{"Assigned"}else{"Unassigned"}))))
 .child(controls).child(viewport)
-            .child(note(if t.placement.is_3d(){"Drag to place · Right-drag to orbit · Scroll to zoom. Placement follows this mesh’s UVs."}else{"Drag to place. Load a matching YDD or OBJ zone mesh to check the design in 3D."}))).child(form))
+            .child(note(if t.placement.is_3d(){"Drag to place · Right-drag or Ctrl+Shift+arrows orbit · Scroll or +/− zoom"}else{"Drag to place. Load a matching YDD or OBJ zone mesh to check the design in 3D."}))).child(form))
     }
-    fn name_list(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn name_list(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use Tool::*;
         let t = &self.tools;
         t.catalog.as_ref().filter(|_| t.page == 5).map(|tags| {
@@ -9884,6 +10466,12 @@ impl Studio {
                 })
                 .into_any_element();
             }
+            let scroll = window
+                .use_keyed_state(("catalogue-scroll", usize::from(t.group_catalog)), cx, |_, _| {
+                    UniformListScrollHandle::default()
+                })
+                .read(cx)
+                .clone();
             let list = uniform_list(
                 "project-tags",
                 tags.len(),
@@ -9891,6 +10479,10 @@ impl Studio {
                     range
                         .filter_map(|idx| {
                             let (name, count) = s.tools.catalog.as_ref()?.get(idx)?;
+                            let button = |label, action, selected| {
+                                Self::button(label, Action::Tool(action), selected, cx)
+                                    .accessible_name(format!("{} {name}", label.trim_end_matches(" ✓")))
+                            };
                             Some(
                                 row()
                                     .id(("tag-row", idx))
@@ -9898,6 +10490,10 @@ impl Studio {
                                     .child(
                                         div()
                                             .id(("tag-filter", idx))
+                                            .accessible_name(format!(
+                                                "{} {name}, {count} garments",
+                                                if s.p.items.is_empty() { "Rename" } else { "Filter by" }
+                                            ))
                                             .flex_1()
                                             .truncate()
                                             .cursor_pointer()
@@ -9915,60 +10511,37 @@ impl Studio {
                                             })),
                                     )
                                     .when(!s.p.items.is_empty(), |d| {
-                                        d.child(Self::button(
-                                            "Use",
-                                            Action::Tool(UseName(idx)),
-                                            false,
-                                            cx,
-                                        ))
+                                        d.child(button("Use", UseName(idx), false))
                                     })
                                     .when(*count == 0, |d| {
-                                        d.child(Self::button(
-                                            "Remove",
-                                            Action::Tool(ForgetName(idx)),
-                                            false,
-                                            cx,
-                                        ))
+                                        d.child(button("Remove", ForgetName(idx), false))
                                     })
                                     .when(s.p.addon && !s.tools.group_catalog, |d| {
                                         let remove = s.p.removes_tag_from_build(name);
                                         let keep = s.p.keeps_tag_as_empty_slot(name);
-                                        d.child(Self::button(
-                                            if remove {
-                                                "Skip build ✓"
-                                            } else {
-                                                "Skip build"
-                                            },
-                                            Action::Tool(ToggleRemoveFromBuild(idx)),
+                                        d.child(button(
+                                            if remove { "Skip build ✓" } else { "Skip build" },
+                                            ToggleRemoveFromBuild(idx),
                                             remove,
-                                            cx,
-                                        ))
-                                        .child(Self::button(
+                                        ).accessible_checked(remove))
+                                        .child(button(
                                             if keep { "Keep slot ✓" } else { "Keep slot" },
-                                            Action::Tool(ToggleKeepEmptySlot(idx)),
+                                            ToggleKeepEmptySlot(idx),
                                             keep,
-                                            cx,
+                                        ).accessible_checked(keep))
+                                        .child(button(
+                                            "Metadata",
+                                            SelectMetadataTag(idx),
+                                            s.tools.metadata_tag.as_ref() == Some(name),
                                         ))
-                                        .child(
-                                            Self::button(
-                                                "Metadata",
-                                                Action::Tool(SelectMetadataTag(idx)),
-                                                s.tools.metadata_tag.as_ref() == Some(name),
-                                                cx,
-                                            ),
-                                        )
                                     })
-                                    .child(Self::button(
-                                        "Rename",
-                                        Action::Tool(RenameTag(idx)),
-                                        false,
-                                        cx,
-                                    )),
+                                    .child(button("Rename", RenameTag(idx), false)),
                             )
                         })
                         .collect()
                 }),
             )
+            .track_scroll(&scroll)
             .h(px(164.));
             let active = t
                 .metadata_tag
@@ -9976,18 +10549,19 @@ impl Studio {
                 .and_then(|name| tags.iter().enumerate().find(|(_, (tag, _))| tag == name));
             col()
                 .child(list)
+                .when(tags.len() > 4 || scroll.is_scrollable(), |d| {
+                    d.child(list_pager(if t.group_catalog { "groups" } else { "tags" }, &scroll, cx))
+                })
                 .when_some(
                     active.filter(|_| self.p.addon && !t.group_catalog),
                     |d, (idx, (name, _))| {
                         d.child(note(format!("Omit from build metadata for {name}")))
                             .child(row().flex_wrap().children(
                                 crate::project::MetadataRule::ALL.into_iter().map(|rule| {
-                                    Self::button(
-                                        rule.label(),
-                                        Action::Tool(ToggleMetadataRule(idx, rule)),
-                                        self.p.omits_metadata_for_tag(rule, name),
-                                        cx,
-                                    )
+                                    let omit = self.p.omits_metadata_for_tag(rule, name);
+                                    Self::button(rule.label(), Action::Tool(ToggleMetadataRule(idx, rule)), omit, cx)
+                                        .accessible_name(format!("Omit {} metadata for {name}", rule.label()))
+                                        .accessible_checked(omit)
                                 }),
                             ))
                     },
@@ -9995,7 +10569,7 @@ impl Studio {
                 .into_any_element()
         })
     }
-    pub(super) fn empty_catalog_panel(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn empty_catalog_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         use Tool::*;
         let t = &self.tools;
         let g = t.group_catalog;
@@ -10019,10 +10593,10 @@ impl Studio {
                         )),
                 )
                 .child(if g { "Garment groups" } else { "Project tags" })
-                .when_some(self.name_list(cx), |d, list| d.child(list))
+                .when_some(self.name_list(window, cx), |d, list| d.child(list))
                 .child(if let Some(name) = &t.tag {
                     row()
-                        .child(div().flex_1().truncate().child(format!("{name}│")))
+                        .child(inline_field(name_field(name, cx), if g { "Group name" } else { "Tag name" }, &name.text, cx))
                         .child(Self::button(
                             if t.creating_name { "Create" } else { "Rename" },
                             Action::Tool(SubmitTag),
@@ -10071,6 +10645,7 @@ impl Studio {
             .is_some_and(|clip| clip.fitting_pose().is_some());
         col()
             .id("motion-settings")
+            .accessible_scope()
             .occlude()
             .absolute()
             .right_1()
@@ -10520,44 +11095,6 @@ impl Studio {
                 false,
                 cx,
             ))
-            .child(
-                row()
-                    .child(Self::button(
-                        if self.p.camera.is_some() {
-                            "View 1 •"
-                        } else {
-                            "View 1"
-                        },
-                        Action::CameraSlot(0),
-                        self.camera_slot == 0,
-                        cx,
-                    ))
-                    .child(Self::button(
-                        if self.p.detail_views[0].is_some() {
-                            "View 2 •"
-                        } else {
-                            "View 2"
-                        },
-                        Action::CameraSlot(1),
-                        self.camera_slot == 1,
-                        cx,
-                    ))
-                    .child(Self::button(
-                        if self.p.detail_views[1].is_some() {
-                            "View 3 •"
-                        } else {
-                            "View 3"
-                        },
-                        Action::CameraSlot(2),
-                        self.camera_slot == 2,
-                        cx,
-                    )),
-            )
-            .child(
-                row()
-                    .child(Self::button("Save camera", Action::SaveCamera, false, cx))
-                    .child(Self::button("Recall", Action::RecallCamera, false, cx)),
-            )
             .when(self.view.as_ref().is_some_and(|v| v.has_geometry()), |d| {
                 d.child(Self::button(
                     "Save four views PNG",
@@ -10593,6 +11130,7 @@ impl Studio {
             );
         col()
             .id("viewport-settings")
+            .accessible_scope()
             .occlude()
             .absolute()
             .top(px(36.))
@@ -10613,6 +11151,34 @@ impl Studio {
                     .child(ui::icon("\u{e722}"))
                     .child(div().flex_1().child("Camera and lighting"))
                     .child(btn("Close", OutfitSection(1))),
+            )
+            .child(note("Drag to orbit · Right-drag to pan · Scroll to zoom"))
+            .child(note("Ctrl+arrows pan · Ctrl+Shift+arrows orbit · +/− zoom"))
+            .child(
+                row().flex_wrap().children(
+                    [
+                        ("View 1", "View 1 •", self.p.camera.is_some()),
+                        ("View 2", "View 2 •", self.p.detail_views[0].is_some()),
+                        ("View 3", "View 3 •", self.p.detail_views[1].is_some()),
+                    ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(slot, (empty, saved, occupied))| {
+                            Self::button(
+                                if occupied { saved } else { empty },
+                                Action::CameraSlot(slot),
+                                self.camera_slot == slot,
+                                cx,
+                            )
+                        }),
+                ),
+            )
+            .child(
+                row()
+                    .child(Self::button("Save camera", Action::SaveCamera, false, cx))
+                    .when(self.selected_camera().is_some(), |r| {
+                        r.child(Self::button("Recall", Action::RecallCamera, false, cx))
+                    }),
             )
             .child(note(if t.lighting.panorama.is_some() {
                 "HDR panorama".to_owned()
@@ -10696,7 +11262,10 @@ impl Studio {
                 self.view.as_ref().and_then(|v| v.section_info()),
                 |d, (description, hidden)| {
                     use preview::Visibility;
-                    d.child(note(description))
+                    d.child(note(description.clone()).accessible_name(description))
+                        .when(!t.comparing && t.editor.is_none(), |d| {
+                            d.child(btn("Inspect surface   M", MeshPick).accessible_checked(t.mesh_cursor.is_some()))
+                        })
                         .child(
                             row()
                                 .child(btn("Prev mesh", MeshStep(-1)))
@@ -10864,6 +11433,15 @@ impl Studio {
             };
             div()
                 .id(label)
+                .accessible_name(format!(
+                    "Sort issues by {}{}",
+                    if column == IssueColumn::Severity { "severity" } else { label },
+                    match t.issue_sort {
+                        Some((key, true)) if key == column => ", descending",
+                        Some((key, false)) if key == column => ", ascending",
+                        _ => "",
+                    }
+                ))
                 .cursor_pointer()
                 .truncate()
                 .text_color(rgb(MUTED))
@@ -10920,6 +11498,7 @@ impl Studio {
                 "{} · {detail}",
                 if fatal { "Blocking" } else { "Warning" }
             ));
+            let target = format!("{file}. {hint}");
             let linked = f.is_some_and(|f| f.linked_to(&self.p.items));
             let (label, action) = issue_fix(&self.p, j, f);
             let comparing = matches!(action, Action::Tool(DuplicateFor(index, peer))
@@ -10971,23 +11550,28 @@ impl Studio {
                         };
                         div()
                             .w(px(66.))
-                            .child(Self::button(label, action, false, cx))
+                            .child(
+                                Self::button(label, action, false, cx)
+                                    .accessible_name(format!("{label}. {target}")),
+                            )
                     })
                     .child(
                         div()
                             .w(px(26.))
-                            .when(linked, |d| d.child(btn("→", ShowFinding(j)))),
+                            .when(linked, |d| {
+                                d.child(btn("→", ShowFinding(j)).accessible_name(format!("Go to {target}")))
+                            }),
                     ),
             );
         }
         table
     }
 
-    fn batch_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn batch_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         use Tool::*;
         let t = &self.tools;
         let i = &self.p.items[self.index];
-        let catalog = self.name_list(cx);
+        let catalog = self.name_list(window, cx);
         let marked = t.selected.len();
         let btn = |label, action| {
             Self::button(label, Action::Tool(action), false, cx)
@@ -11134,41 +11718,13 @@ impl Studio {
                     CreateName(t.group_catalog),
                 ))
             })
-            .when(t.creating_name, |d| {
-                d.child(note(format!(
-                    "New name · {}  | Enter",
-                    t.tag.as_deref().unwrap_or_default()
-                )))
-            })
-            .when_some(t.rename_tag.as_ref(), |d, old| {
-                d.child(note(format!(
-                    "Rename {old} everywhere → {}  ·  Enter",
-                    t.tag.as_deref().unwrap_or_default()
-                )))
-            })
             .child(
                 row()
                     .flex_wrap()
                     .child(btn("Add tag", Tag))
                     .child(btn("Remove tag", RemoveTag)),
             )
-            .when_some(
-                t.tag
-                    .clone()
-                    .filter(|_| t.rename_tag.is_none() && !t.creating_name),
-                |d, s| {
-                    d.child(note(format!(
-                        "{}  {s} | Enter to apply",
-                        match t.tag_operation {
-                            bulk::Operation::Remove => "Remove tag",
-                            bulk::Operation::Group if t.group_target.is_some() =>
-                                "One garment · Set group",
-                            bulk::Operation::Group => "Set group",
-                            _ => "Add tag",
-                        }
-                    )))
-                },
-            );
+            .when_some(t.tag_prompt(cx), |d, prompt| d.child(prompt));
         let organisation = ui::section_card_plain()
             .child(
                 row()
@@ -11218,12 +11774,19 @@ impl Studio {
         advanced: Div,
         texture_detail: Div,
         scroll: &ScrollHandle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         use Tool::*;
         let t = &self.tools;
         let i = &self.p.items[self.index];
-        let session = col()
+        let (_, inspector_width) = self.sidebar_widths(window.viewport_size().width.into());
+        let entry_lists = window.use_state(cx, |_, _| {
+            std::array::from_fn::<_, 2, _>(|_| {
+                (UniformListScrollHandle::default(), std::cell::Cell::new(None))
+            })
+        });
+        let session = || col()
             .child(Self::button(
                 "Project details",
                 Action::ProjectDetails,
@@ -11309,25 +11872,31 @@ impl Studio {
                 ))
             });
 
-        let entry_list = |embedded: bool, names: &[String], selected: usize| {
-            let id = if embedded {
-                "ydd-entries"
-            } else {
-                "ytd-entries"
-            };
-            div().id(id).max_h(px(148.)).overflow_y_scroll().children(
-                names
-                    .iter()
-                    .enumerate()
-                    .map(|(index, name)| {
+        let entry_list = |embedded: bool, count: usize, selected: usize| {
+            let id = if embedded { "ydd-entries" } else { "ytd-entries" };
+            let (handle, previous) = &entry_lists.read(cx)[usize::from(embedded)];
+            let current = Some((self.active, self.index, t.alt, self.texture, selected));
+            if previous.replace(current) != current && selected < count {
+                handle.scroll_to_item(selected, ScrollStrategy::Center);
+            }
+            uniform_list(
+                id,
+                count,
+                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                    let names = if embedded { &s.tools.embedded_names } else { &s.tools.names };
+                    range.filter_map(|index| {
+                        let name = names.get(index)?.clone();
                         let step = index as i32 - selected as i32;
-                        let tool = if embedded {
-                            EmbeddedEntry(step)
-                        } else {
-                            Entry(step)
-                        };
-                        div()
+                        let tool = if embedded { EmbeddedEntry(step) } else { Entry(step) };
+                        let marker = if selected == index { "✓ " } else { "" };
+                        Some(div()
                             .id((id, index))
+                            .accessible_name(format!(
+                                "{} texture {} of {count}, {name}{}",
+                                if embedded { "YDD" } else { "YTD" }, index + 1,
+                                if selected == index { ", selected" } else { "" }
+                            ))
+                            .h(px(28.))
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -11335,16 +11904,16 @@ impl Studio {
                             .truncate()
                             .bg(rgb(if selected == index { ACTIVE } else { PANEL }))
                             .hover(|s| s.bg(rgb(0x454545)))
-                            .child(format!("{}   {}", index + 1, name))
-                            .on_click(cx.listener(move |s, _, _, cx| s.act(Action::Tool(tool), cx)))
-                    })
-                    .collect::<Vec<_>>(),
+                            .child(format!("{marker}{}   {name}", index + 1))
+                            .tooltip(move |_, cx| cx.new(|_| AssetHint(name.clone())).into())
+                            .on_click(cx.listener(move |s, _, _, cx| s.act(Action::Tool(tool), cx))))
+                    }).collect()
+                }),
             )
+            .track_scroll(handle)
+            .h(px(count.min(5) as f32 * 28.))
+            .flex_none()
         };
-        let external_list = (t.page == 3 && t.editor.is_none() && !t.names.is_empty())
-            .then(|| entry_list(false, &t.names, t.entry));
-        let embedded_list = (t.page == 3 && t.editor.is_none() && !t.embedded_names.is_empty())
-            .then(|| entry_list(true, &t.embedded_names, t.embedded_entry));
         // Primary 4-tab segmented bar for beginners; Project (4) and Batch (5) stay accessible
         // via Settings, Bulk Action Bar, Ctrl+5/6, and the Command Palette.
         let primary_tabs: [(u8, &str, &str); 4] = [
@@ -11365,6 +11934,11 @@ impl Studio {
             tab_bar = tab_bar.child(
                 row()
                     .id(("inspector-tab", page as usize))
+                    .accessible_name(format!(
+                        "{label} tab{}, Ctrl+{}{}",
+                        if active { ", selected" } else { "" }, page + 1,
+                        if show_dot { format!(", {err_count} blocking, {warn_count} warnings") } else { String::new() }
+                    ))
                     .flex_1()
                     .justify_center()
                     .gap(px(3.))
@@ -11385,8 +11959,10 @@ impl Studio {
                     }))
                     .hover(|s| s.bg(rgb(ui::BG_CONTROL)))
                     .child(ui::icon(glyph))
-                    .when(self.inspector_width >= 308., |d| d.child(label))
-                    .tooltip(move |_, cx| cx.new(|_| ButtonHint(label.into())).into())
+                    .when(inspector_width >= 308., |d| d.child(label))
+                    .tooltip(move |_, cx| cx.new(|_| ButtonHint(
+                        format!("{label} · Ctrl+{} · Alt+PgUp/PgDn scrolls inspector", page + 1).into()
+                    )).into())
                     .when(show_dot, |r| {
                         r.child(crate::ui::dot(if err_count > 0 {
                             crate::ui::Tone::Danger
@@ -11405,6 +11981,7 @@ impl Studio {
                     .child(div().flex_1().min_w_0().child(tab_bar))
                     .child(
                         crate::ui::styled_button("insp-collapse", "▸", crate::ui::BtnStyle::Ghost)
+                            .accessible_name("Collapse inspector")
                             .on_click(
                                 cx.listener(|s, _, _, cx| s.act(Action::ToggleSidebar(false), cx)),
                             ),
@@ -11442,53 +12019,10 @@ impl Studio {
             .behavior
             .pending_durty_audio
             .map(|_| Self::button("Recover from FiveM", Action::RecoverAudio, false, cx));
-        let save_look = Self::button("Save look", Action::SaveLook, false, cx);
-        let open_look = Self::button("Open look", Action::OpenLook, false, cx);
-        let rename_look = Self::button("Rename look", Action::RenameLook, false, cx);
-        let delete_look = Self::button("Delete look", Action::DeleteLook, false, cx);
-        let remove_gap = Self::button("Remove gap", Action::RemoveLookGap, false, cx);
-        let repack_uv = Self::button("Repack UVs", Action::RepackUv, false, cx);
-        let repack_optimized = Self::button("UVs + auto DXT", Action::RepackUvOptimized, false, cx);
-        let fit_to_body = Self::button(
-            if self.fit.open {
-                "Close Fit to Body"
-            } else {
-                "Fit to Body"
-            },
-            Action::Fit(crate::FitAction::TogglePanel),
-            self.fit.open,
-            cx,
-        );
-        let fit_panel = (t.page == 3 && self.fit.open).then(|| self.fit_body_panel(cx));
-        let hide_hair_toggle =
+        let hide_hair_toggle = || {
             crate::ui::toggle_row("mask-hide-hair", "Hide hair under mask", "", i.hides_hair())
-                .on_click(cx.listener(|s, _, _, cx| s.act(Action::Tool(HideHair), cx)));
-        let auto_dxt_toggle =
-            crate::ui::toggle_row("tex-auto-dxt", "DXT compression", "", i.auto_compress).on_click(
-                cx.listener(|s, _, _, cx| {
-                    let next = !s.p.items[s.index].auto_compress;
-                    s.act(Action::Tool(AutoCompress(next)), cx);
-                }),
-            );
-        let adv_tex_header = crate::ui::accordion_header(
-            "adv-tex-toggle",
-            "Encoding, UVs and specular",
-            self.advanced_texture || t.encoding_panel == Some(false),
-        )
-        .on_click(cx.listener(|s, _, _, cx| s.act(Action::ToggleAdvanced(1), cx)));
-        let run_full_check_btn = Self::button("Run full check", Action::Tool(Check), true, cx);
-        let fix_split_26_btn = Self::button("Split all over 26", Action::Tool(SplitAll), true, cx);
-        let edit_paint_btn = Self::button("Edit / paint", Action::Tool(Start), false, cx);
-        let optimize_btn = Self::button(
-            if t.selected.is_empty() {
-                "Optimise garment"
-            } else {
-                "Optimise marked"
-            },
-            Action::Tool(BatchResources),
-            false,
-            cx,
-        );
+                .on_click(cx.listener(|s, _, _, cx| s.act(Action::Tool(HideHair), cx)))
+        };
         let show_layers = t.page == 1 && t.outfit_section == 0;
         let saved_looks = self
             .path
@@ -11502,6 +12036,7 @@ impl Studio {
             .map(|(idx, name)| {
                 div()
                     .id(("saved-look-row", idx))
+                    .accessible_name(format!("Wear saved outfit {name}"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -11571,6 +12106,9 @@ impl Studio {
                                 .child(
                                     row()
                                         .id(("ped-part-toggle", slot_idx))
+                                        .accessible_name(format!("{label}, {}", replacement.unwrap_or(&stem)))
+                                        .accessible_checked(!hidden)
+                                        .accessible_disabled(replacement.is_some())
                                         .flex_1()
                                         .min_w_0()
                                         .gap_2()
@@ -11615,6 +12153,7 @@ impl Studio {
                                                     "‹",
                                                     crate::ui::BtnStyle::Chip(false),
                                                 )
+                                                .accessible_name(format!("Previous {label} variant"))
                                                 .on_click(cx.listener(move |s, _, _, cx| {
                                                     s.act(Action::Tool(CyclePedSlot(slot, -1)), cx)
                                                 })),
@@ -11625,6 +12164,7 @@ impl Studio {
                                                     "›",
                                                     crate::ui::BtnStyle::Chip(false),
                                                 )
+                                                .accessible_name(format!("Next {label} variant"))
                                                 .on_click(cx.listener(move |s, _, _, cx| {
                                                     s.act(Action::Tool(CyclePedSlot(slot, 1)), cx)
                                                 })),
@@ -11655,10 +12195,7 @@ impl Studio {
                 )
             });
         let mut btn = |label, a| {
-            Self::button(
-                label,
-                Action::Tool(a),
-                matches!(a,PickColor if t.sampling)
+            let selected = matches!(a,PickColor if t.sampling)
                     || matches!(a,KeepPreview if i.keep_preview.is_some())
                     || matches!(a,CharacterMode(mode) if Some(mode)==character_mode)
                     || matches!(a,Paint if t.painting && !t.restoring)
@@ -11674,9 +12211,73 @@ impl Studio {
                     || matches!(a,TextureLimit(n) if n==self.p.texture_limit.unwrap_or(1024))
                     || matches!(a,MapLimit(role,n) if self.p.map_limits[role]==n)
                     || matches!(a,ProjectSection(p) if t.project_section==p)
-                    || matches!(a,OutfitSection(p) if t.outfit_section==p),
-                cx,
-            )
+                    || matches!(a,OutfitSection(p) if t.outfit_section==p);
+            let button = Self::button(label, Action::Tool(a), selected, cx);
+            match a {
+                ToggleSquareSnap => button
+                    .accessible_name("Snap square to power of two")
+                    .accessible_checked(!t.literal_halves),
+                PickColor | KeepPreview | DrawableFlag(_) | Paint | RestoreBrush | MarkedCategories => {
+                    button.accessible_checked(selected)
+                }
+                ProjectSection(_) | OutfitSection(_) | CharacterMode(_) | SoundChannel(_)
+                | Sound(_) | SecondarySound(_) | PropRender(_) | Slot(_) | MarkedBehavior(_)
+                    if selected => button.accessible_name(format!("{label}, selected")),
+                ToggleLayer(index) | SelectLayer(index) | UnmarkLayer(index)
+                | Unpin(index) | LayerTexture(index, _) => {
+                    let layer = &self.p.items[index];
+                    let model = asset_leaf(&layer.model);
+                    if let LayerTexture(_, step) = a {
+                        button.accessible_name(format!(
+                            "{} texture for {model}, {} of {}",
+                            if step < 0 { "Previous" } else { "Next" },
+                            t.preview_variation(&self.p.items, index) + 1,
+                            layer.textures.len()
+                        ))
+                    } else {
+                        button.accessible_name(format!("{label} {model}"))
+                    }
+                }
+                CycleSkin(index, _) | BodyTextures(index) | ClearSkin(index)
+                | ToggleBody(index) | RemoveBody(index) | CycleBody(index, _)
+                | SaveBodyDefault(index) | ClearSlotDefault(index) => {
+                    let part = filename(&t.base[index].to_string_lossy());
+                    let action = match a {
+                        CycleSkin(_, step) if step < 0 => "Previous texture",
+                        CycleSkin(..) => "Next texture",
+                        ClearSkin(_) => "Clear textures",
+                        BodyTextures(_) => "Choose textures",
+                        _ => label,
+                    };
+                    button.accessible_name(format!("{action}, {part}"))
+                }
+                MakeupEdit(index, op) => {
+                    let layer = &t.makeup_layers[index];
+                    let action = match op {
+                        extras::LayerEdit::Dim => "Decrease opacity",
+                        extras::LayerEdit::Brighten => "Increase opacity",
+                        _ => label,
+                    };
+                    button.accessible_name(format!(
+                        "{action}, makeup layer {} of {}, {}, {}% opacity",
+                        index + 1, t.makeup_layers.len(), layer.name, layer.opacity
+                    ))
+                }
+                Fit(_) => button.accessible_name(format!(
+                    "{} {label}", if i.slot == "feet" { "Heel height" } else { "Hair compression" }
+                )),
+                Shine(delta) | Falloff(delta) => {
+                    let field = if matches!(a, Shine(_)) { "intensity" } else { "falloff" };
+                    let direction = if delta < 0. { "Decrease" } else { "Increase" };
+                    button.accessible_name(format!("{direction} {field} by {}", delta.abs()))
+                }
+                ShaderStep(step) => button.accessible_name(if step < 0 {
+                    "Previous shader"
+                } else {
+                    "Next shader"
+                }),
+                _ => button,
+            }
         };
 
         let panel = match t.page {
@@ -11687,7 +12288,7 @@ impl Studio {
                     .child(div().text_lg().child("Texture name"))
                     .child(div().truncate().child(filename(&i.textures[index])))
                     .child(
-                        div()
+                        rename::label_field("Texture name", &draft.value, false, true, cx)
                             .p_2()
                             .rounded_md()
                             .bg(rgb(if draft.selected { ACTIVE } else { 0x393939 }))
@@ -11706,8 +12307,10 @@ impl Studio {
             }
             0 if t.label.is_some() => {
                 let draft = t.label.as_ref().unwrap();
-                let field = |text: &str, active: bool| {
-                    div()
+                let field = |label: &'static str, text: &str, code: bool| {
+                    let active = draft.editing_code == code
+                        && draft.series.as_ref().is_none_or(|series| series.jump.is_none());
+                    rename::label_field(label, text, code, active, cx)
                         .p_2()
                         .rounded_md()
                         .bg(rgb(if active && draft.selected {
@@ -11729,7 +12332,7 @@ impl Studio {
                         filename(&i.model)
                     }))
                     .child(btn("Language code", NameField(true)))
-                    .child(field(&draft.language, draft.editing_code))
+                    .child(field("Language code", &draft.language, true))
                     .child(note(if draft.series.is_some() || i.labels.is_empty() {
                         "Examples · en, fr, pt-br".to_owned()
                     } else {
@@ -11746,7 +12349,11 @@ impl Studio {
                         },
                         NameField(false),
                     ))
-                    .child(field(&draft.value, !draft.editing_code))
+                    .child(field(
+                        if draft.series.is_some() { "Name prefix" } else { "Display name" },
+                        &draft.value,
+                        false,
+                    ))
                     .when_some(draft.series.as_ref(), |d, series| {
                         d.child(self.rename_review(draft, series, cx))
                     })
@@ -11835,6 +12442,7 @@ impl Studio {
                                             .to_owned();
                                         div()
                                             .id("garment-subfolder")
+                                            .accessible_name(format!("Subfolder, {path}"))
                                             .flex_1()
                                             .min_w_0()
                                             .text_xs()
@@ -11884,7 +12492,9 @@ impl Studio {
                                         CollectionTarget::Current | CollectionTarget::Marked
                                     )
                                 }),
-                                |d, (_, name)| d.child(note(format!("{name}▏  Enter to apply"))),
+                                |d, (_, name)| d.child(inline_field(
+                                    note(format!("{name}▏  Enter to apply")), "Collection name", name, cx
+                                )),
                             )
                             .child(crate::ui::divider())
                             .child(
@@ -11914,23 +12524,7 @@ impl Studio {
                                     )
                                     .child(btn("+ Tag", Tag)),
                             )
-                            .when_some(
-                                t.tag
-                                    .clone()
-                                    .filter(|_| t.rename_tag.is_none() && !t.creating_name),
-                                |d, s| {
-                                    d.child(note(format!(
-                                        "{}  {s}▏  Enter to apply",
-                                        match t.tag_operation {
-                                            bulk::Operation::Remove => "Remove tag",
-                                            bulk::Operation::Group if t.group_target.is_some() =>
-                                                "One garment · Subfolder name",
-                                            bulk::Operation::Group => "Subfolder name",
-                                            _ => "Add tag",
-                                        }
-                                    )))
-                                },
-                            ),
+                            .when_some(t.tag_prompt(cx), |d, prompt| d.child(prompt)),
                         cx,
                     ),
                 )
@@ -12137,18 +12731,17 @@ impl Studio {
                                 } else {
                                     ((val + 1.0) / 2.0).clamp(0.0, 1.0)
                                 };
+                                let label = if i.slot == "feet" {
+                                    "Heel height"
+                                } else {
+                                    "Hair compression"
+                                };
+                                let value = amount.map_or_else(|| "Off".into(), |n| format!("{n:.2}"));
+                                let name = format!("{label} {value}");
                                 d.child(numeric::bind(
                                     field,
                                     original.unwrap_or_default(),
-                                    crate::ui::slider_bar(
-                                        if i.slot == "feet" {
-                                            "Heel height"
-                                        } else {
-                                            "Hair compression"
-                                        },
-                                        amount.map_or_else(|| "Off".into(), |n| format!("{n:.2}")),
-                                        frac,
-                                    ),
+                                    crate::ui::slider_bar(label, value, frac).accessible_name(name),
                                     cx,
                                 ))
                                 .when(i.slot == "feet", |d| {
@@ -12180,7 +12773,7 @@ impl Studio {
                             .when(matches!(i.slot.as_str(), "berd" | "p_head"), |d| {
                                 d.child(btn("Try with hair", TryHair))
                             })
-                            .when(i.slot == "berd", |d| d.child(hide_hair_toggle))
+                            .when(i.slot == "berd", |d| d.child(hide_hair_toggle()))
                             .when(
                                 !t.selected.is_empty()
                                     && matches!(i.slot.as_str(), "feet" | "p_head" | "berd"),
@@ -12190,7 +12783,7 @@ impl Studio {
                     ),
                 )
                 .child(advanced),
-            5 => self.batch_panel(cx),
+            5 => self.batch_panel(window, cx),
             1 => col()
                 .gap_0()
                 .child(
@@ -12274,11 +12867,16 @@ impl Studio {
                                             .iter()
                                             .enumerate()
                                     {
-                                        d = d.child(note(format!(
+                                        let field = note(format!(
                                             "{label}  {}{}",
                                             fields[n],
                                             if n == *focus { "▏" } else { "" }
-                                        )));
+                                        ));
+                                        d = d.child(if n == *focus {
+                                            inline_field(field, label, &fields[n], cx)
+                                        } else {
+                                            field.accessible_name(*label).accessible_value(fields[n].clone())
+                                        });
                                     }
                                     d.child(
                                         row()
@@ -12314,9 +12912,10 @@ impl Studio {
                                         d
                                     })
                                     .when_some(t.mask_name.clone(), |d, name| {
-                                        d.child(note(format!(
-                                            "{name}▏   Enter to set · Esc to cancel"
-                                        )))
+                                        d.child(inline_field(
+                                            note(format!("{name}▏   Enter to set · Esc to cancel")),
+                                            "First-person mask model", &name, cx,
+                                        ))
                                     })
                                     .when_some(i.first_person_mask.as_ref(), |d, m| {
                                         let mut d = d.child(note(format!(
@@ -12413,9 +13012,10 @@ impl Studio {
                                 .when_some(
                                     t.cycle_name.clone(),
                                     |d, name| {
-                                        d.child(note(format!(
-                                            "{name}▏  Enter to set · Esc to cancel"
-                                        )))
+                                        d.child(inline_field(
+                                            note(format!("{name}▏  Enter to set · Esc to cancel")),
+                                            "Timecycle modifier", &name, cx,
+                                        ))
                                     },
                                 )
                             },
@@ -12536,32 +13136,28 @@ impl Studio {
                             }
                             let (page, pages, rows) = t.layer_window(self.index);
                             if pages > 1 {
+                                let page_button = |label, name, target| {
+                                    let button = if target == page {
+                                        ui::styled_button_enabled(label, label, ui::BtnStyle::Secondary, false)
+                                    } else {
+                                        btn(label, LayerPage(target))
+                                    };
+                                    button.accessible_name(format!("{name} layer page, {} of {pages}", page + 1))
+                                };
                                 layers = layers.child(
                                     row()
                                         .id("outfit-pager")
                                         .flex_wrap()
                                         .gap_1()
-                                        .child(
-                                            btn("First", LayerPage(0))
-                                                .when(page == 0, |b| b.opacity(0.45)),
-                                        )
-                                        .child(
-                                            btn("‹", LayerPage(page.saturating_sub(1)))
-                                                .when(page == 0, |b| b.opacity(0.45)),
-                                        )
+                                        .child(page_button("First", "First", 0))
+                                        .child(page_button("‹", "Previous", page.saturating_sub(1)))
                                         .child(
                                             note(format!("Layers {} / {}", page + 1, pages))
                                                 .flex_1()
                                                 .text_center(),
                                         )
-                                        .child(
-                                            btn("›", LayerPage((page + 1).min(pages - 1)))
-                                                .when(page + 1 == pages, |b| b.opacity(0.45)),
-                                        )
-                                        .child(
-                                            btn("Last", LayerPage(pages - 1))
-                                                .when(page + 1 == pages, |b| b.opacity(0.45)),
-                                        ),
+                                        .child(page_button("›", "Next", (page + 1).min(pages - 1)))
+                                        .child(page_button("Last", "Last", pages - 1)),
                                 );
                             }
                             for idx in rows {
@@ -12775,6 +13371,11 @@ impl Studio {
                                     ),
                             );
                         }
+                        let save_look = Self::button("Save look", Action::SaveLook, false, cx);
+                        let open_look = Self::button("Open look", Action::OpenLook, false, cx);
+                        let rename_look = Self::button("Rename look", Action::RenameLook, false, cx);
+                        let delete_look = Self::button("Delete look", Action::DeleteLook, false, cx);
+                        let remove_gap = Self::button("Remove gap", Action::RemoveLookGap, false, cx);
                         let looks_card = self.fold(
                             "Saved outfits",
                             ui::section_card_plain()
@@ -12831,6 +13432,8 @@ impl Studio {
                     }
                 }),
             2 => {
+                let run_full_check_btn = Self::button("Run full check", Action::Tool(Check), true, cx);
+                let fix_split_26_btn = Self::button("Split all over 26", Action::Tool(SplitAll), true, cx);
                 let raw_total = t.findings.len() + t.warnings.len();
                 let total = t.issue_order().len();
                 let pages = total.div_ceil(CHECK_ROWS);
@@ -12979,6 +13582,12 @@ impl Studio {
                         for (role, name) in
                             ["Diffuse", "Normal", "Specular"].into_iter().enumerate()
                         {
+                            let limit = |label, value| {
+                                btn(label, MapLimit(role, value)).accessible_name(format!(
+                                    "{name} warning limit, {label}{}",
+                                    if self.p.map_limits[role] == value { ", selected" } else { "" }
+                                ))
+                            };
                             d = d
                                 .child(note(format!(
                                     "{name} · {} px",
@@ -12988,11 +13597,11 @@ impl Studio {
                                     row()
                                         .flex_wrap()
                                         .id(("map-warning-limit", role))
-                                        .child(btn("Auto", MapLimit(role, None)))
-                                        .child(btn("512", MapLimit(role, Some(512))))
-                                        .child(btn("1K", MapLimit(role, Some(1024))))
-                                        .child(btn("2K", MapLimit(role, Some(2048))))
-                                        .child(btn("4K", MapLimit(role, Some(4096)))),
+                                        .child(limit("Auto", None))
+                                        .child(limit("512", Some(512)))
+                                        .child(limit("1K", Some(1024)))
+                                        .child(limit("2K", Some(2048)))
+                                        .child(limit("4K", Some(4096))),
                                 );
                         }
                         d.child(note(if !t.selected.is_empty() {
@@ -13068,6 +13677,10 @@ impl Studio {
                         "",
                         ui::BtnStyle::Chip(!t.issue_filter.is_empty() || t.issue_filter_open),
                     )
+                    .accessible_name(format!(
+                        "{filter_label}, {}",
+                        if t.issue_filter_open { "expanded" } else { "collapsed" }
+                    ))
                     .w_full()
                     .justify_between()
                     .child(
@@ -13093,6 +13706,8 @@ impl Studio {
                             |id: ElementId, label: String, checked: bool, action: Tool| {
                                 div()
                                     .id(id)
+                                    .accessible_name(label.clone())
+                                    .accessible_checked(checked)
                                     .flex()
                                     .items_center()
                                     .gap_2()
@@ -13137,8 +13752,7 @@ impl Studio {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_color(rgb(ui::TEXT_PRIMARY))
-                                            .when(checked, |c| c.child(ui::icon("\u{e73e}"))),
+                                            .when(checked, |c| c.text_color(ui::on_accent()).child(ui::icon("\u{e73e}"))),
                                     )
                                     .child(div().flex_1().truncate().child(label))
                                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -13235,6 +13849,11 @@ impl Studio {
             }
             3 => {
                 if let Some(ed) = &t.editor {
+                    let (kind, entry) = if ed.is_embedded() {
+                        ("YDD", t.embedded_entry)
+                    } else {
+                        ("YTD", t.entry)
+                    };
                     col()
                         .when(ed.layers().is_empty(), |d| {
                             d.child(btn("Back to textures · Esc", Cancel))
@@ -13251,9 +13870,13 @@ impl Studio {
                                         },
                                         Apply,
                                     ))
-                                    .child(btn("Discard layers", Cancel)),
+                                    .child(btn("Discard layers…", Layer(LayerAction::Discard))),
                             )
                         })
+                        .child(
+                            note(format!("{kind} · Entry {} · {}", entry + 1, ed.source_stem()))
+                                .truncate(),
+                        )
                         .child(note(ed.summary()))
                         .when_some(ed.channel_hint(), |d, hint| d.child(note(hint)))
                         .child(row().flex_wrap().child(btn(
@@ -13309,7 +13932,7 @@ impl Studio {
                                     btn(label, BrushPreset(i))
                                         .px_2()
                                         .border_b_4()
-                                        .border_color(rgb(u32::from_be_bytes([0, r, g, b]))),
+                                        .border_color(gpui::rgb(u32::from_be_bytes([0, r, g, b]))),
                                 );
                             }
                             col()
@@ -13324,7 +13947,7 @@ impl Studio {
                                                 .rounded_sm()
                                                 .border_1()
                                                 .border_color(rgb(MUTED))
-                                                .bg(rgb(u32::from_be_bytes([0, r, g, b]))),
+                                                .bg(gpui::rgb(u32::from_be_bytes([0, r, g, b]))),
                                         )
                                         .child(format!("#{r:02X}{g:02X}{b:02X}"))
                                         .child(btn("Hex", Color))
@@ -13412,9 +14035,10 @@ impl Studio {
                                     l.name,
                                     l.opacity as u16 * 100 / 255
                                 )))
-                                .child(btn("Rename layer", Layer(Rename)))
-                                .when_some(t.rename.clone(), |d, name| {
-                                    d.child(note(format!("{name} | Enter to apply")))
+                                .child(btn(if t.rename.is_some() { "Apply name" } else { "Rename layer" }, Layer(Rename)))
+                                .child(note("PgUp/PgDn select · Shift reorders · F2 renames · V toggles visibility · O compares"))
+                                .when_some(t.rename.as_ref(), |d, name| {
+                                    d.child(name_prompt(name, "Layer name", cx, false))
                                 })
                                 .child(
                                     row()
@@ -13448,7 +14072,55 @@ impl Studio {
                         )
                         .child(btn("Halve resolution", Optimize))
                 } else {
-                    col().gap_0().child(texture_detail)
+                    let external_list = (t.dictionary.is_some()
+                        && !t.folded.contains("External texture · YTD")
+                        && !t.names.is_empty())
+                    .then(|| entry_list(false, t.names.len(), t.entry));
+                    let embedded_list = (!t.folded.contains("Embedded textures · YDD")
+                        && !t.embedded_names.is_empty())
+                    .then(|| entry_list(true, t.embedded_names.len(), t.embedded_entry));
+                    let repack_uv = Self::button("Repack UVs", Action::RepackUv, false, cx);
+                    let repack_optimized = Self::button("UVs + auto DXT", Action::RepackUvOptimized, false, cx);
+                    let fit_to_body = Self::button(
+                        if self.fit.open {
+                            "Close Fit to Body"
+                        } else {
+                            "Fit to Body"
+                        },
+                        Action::Fit(crate::FitAction::TogglePanel),
+                        self.fit.open,
+                        cx,
+                    );
+                    let auto_dxt_toggle =
+                        crate::ui::toggle_row("tex-auto-dxt", "DXT compression", "", i.auto_compress).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                let next = !s.p.items[s.index].auto_compress;
+                                s.act(Action::Tool(AutoCompress(next)), cx);
+                            }),
+                        );
+                    let adv_tex_header = crate::ui::accordion_header(
+                        "adv-tex-toggle",
+                        "Encoding, UVs and specular",
+                        self.advanced_texture || t.encoding_panel == Some(false),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.act(Action::ToggleAdvanced(1), cx)));
+                    let edit_paint_btn = Self::button("Edit / paint", Action::Tool(Start), false, cx);
+                    let optimize_btn = Self::button(
+                        if t.selected.is_empty() {
+                            "Optimise garment"
+                        } else {
+                            "Optimise marked"
+                        },
+                        Action::Tool(BatchResources),
+                        false,
+                        cx,
+                    );
+                    col().gap_0()
+                        .when(self.fit.open || self.fit.garment_path.is_some(), |d| {
+                            d.child(row().px_2().py_1().child(fit_to_body))
+                        })
+                        .when(self.fit.open, |d| d.child(self.fit_body_panel(cx)))
+                        .child(texture_detail)
 .child(
         self.fold("Embedded textures · YDD", ui::section_card_plain()
                 .when(!i.alternates.is_empty(),|d|d.child(row().flex_wrap()
@@ -13479,7 +14151,7 @@ impl Studio {
                     }))
                     .when(!i.reserved_drawable,|d|d.child(row().flex_wrap().child(btn("Replace this map",ReplaceEmbedded(false))).child(btn("Match by name",ReplaceEmbedded(true)))))
                     .when(!i.reserved_drawable,|d|d.child(btn(if t.embedded_draft.is_some() {"Save renamed copy"} else {"Rename embedded texture"},RenameEmbedded))
-                    .when_some(t.embedded_draft.as_ref(),|d,v|d.child(note(format!("New name  {v}▏")))))
+                    .when_some(t.embedded_draft.as_ref(),|d,v|d.child(inline_field(note(format!("New name  {v}▏")), "Embedded texture name", v, cx))))
                     .child(btn("Edit embedded texture",StartEmbedded)).child(btn("Export embedded DDS",Dds(Some(true))))
         ),cx))
 .child(
@@ -13519,10 +14191,8 @@ impl Studio {
                     .flex_wrap()
                     .gap_1()
                     .child(repack_uv)
-                    .child(repack_optimized)
-                    .child(fit_to_body),
+                    .child(repack_optimized),
             )
-            .when_some(fit_panel, |d, panel| d.child(panel))
             .when(self.texture<i.textures.len(),|d|{
                 let current=i.build_ytd_limits.get(&self.texture).copied();
                 d.child(note(format!("Legacy export · Colour {} · {}",self.texture+1,current.map_or_else(||"Original".to_owned(),|limit|format!("Max {limit} px")))))
@@ -13549,10 +14219,18 @@ impl Studio {
                     .child(btn("‹", ShaderStep(-1)))
                     .child(v.shine_selection.map_or_else(||"All shaders".to_string(),|i|format!("Shader {} / {}",i+1,v.shine_values.len())))
                     .child(btn("›", ShaderStep(1)))))
-                .child(numeric::bind(numeric::Field::Shine, pair[0], crate::ui::slider_bar("Intensity", format!("{intensity:.2}"), intensity / 2.0), cx))
-                .child(row().flex_wrap().gap_1().child(btn("Light −",Shine(-0.1))).child(btn("Light +",Shine(0.1))))
-                .child(numeric::bind(numeric::Field::Falloff, pair[1], crate::ui::slider_bar("Falloff", format!("{falloff:.1}"), falloff / 100.0), cx))
-                .child(row().flex_wrap().gap_1().child(btn("Falloff −",Falloff(-1.))).child(btn("Falloff +",Falloff(1.))))
+                .child(numeric::bind(numeric::Field::Shine, pair[0], crate::ui::slider_bar("Intensity", format!("{intensity:.2}"), intensity / 2.0).accessible_name(format!("Intensity {intensity:.2}")), cx))
+                .child(row().flex_wrap().gap_1()
+                    .child(btn("− 0.1", Shine(-0.1)))
+                    .child(btn("− 0.01", Shine(-0.01)))
+                    .child(btn("+ 0.01", Shine(0.01)))
+                    .child(btn("+ 0.1", Shine(0.1))))
+                .child(numeric::bind(numeric::Field::Falloff, pair[1], crate::ui::slider_bar("Falloff", format!("{falloff:.1}"), falloff / 100.0).accessible_name(format!("Falloff {falloff:.1}")), cx))
+                .child(row().flex_wrap().gap_1()
+                    .child(btn("− 1", Falloff(-1.)))
+                    .child(btn("− 0.5", Falloff(-0.5)))
+                    .child(btn("+ 0.5", Falloff(0.5)))
+                    .child(btn("+ 1", Falloff(1.))))
                 .child(btn("Apply to new YDD",WriteMaterial))
             })
     )
@@ -13612,7 +14290,7 @@ impl Studio {
                                 .child(btn("Publish revision", Publish))
                                 .child(btn("Pull latest", Pull)),
                         )
-                        .child(session)
+                        .child(session())
                         .child(btn("Open numbered revision", CheckoutRevision))
                         .child(note("Paired revisions open in a new folder.")),
                     2 => col()
@@ -13645,15 +14323,31 @@ impl Studio {
                         .child(btn("Open makeup stack", MakeupStack(false)))
                         .when(!t.makeup_layers.is_empty(), |mut d| {
                             use extras::LayerEdit::*;
+                            let active = self.p.items.get(self.index).is_some_and(|item| {
+                                t.makeup_active(item, item.textures.get(self.texture).map(Path::new))
+                            });
+                            let visible = t.makeup_layers.iter()
+                                .filter(|l| l.visible && l.opacity > 0).count();
                             d = d
+                                .child(note(if t.makeup_dirty {
+                                    "Unsaved makeup · Save the stack separately."
+                                } else {
+                                    "Makeup stack saved separately from the project."
+                                }))
                                 .child(btn("Save makeup stack", MakeupStack(true)))
-                                .child(note("Visible layers · top first"))
-                                .child(
-                                    row()
+                                .child(note(format!("{visible} of {} layers visible · top first", t.makeup_layers.len())))
+                                .when(visible > 0, |d| {
+                                    d.child(row()
                                         .gap_1()
                                         .child(btn("Save PNG", MakeupExport(false)))
-                                        .child(btn("Build makeup", MakeupExport(true))),
-                                );
+                                        .child(btn("Build makeup", MakeupExport(true))))
+                                });
+                            if !active && let Some((model, skin, entry)) = &t.makeup_target {
+                                return d.child(note(format!(
+                                    "Preview paused. Return to {} · {} · entry {} to edit.",
+                                    asset_leaf(model), asset_leaf(skin), entry + 1
+                                )));
+                            }
                             for (index, layer) in t.makeup_layers.iter().enumerate().rev() {
                                 let edit = |op| MakeupEdit(index, op);
                                 d = d.child(
@@ -13668,9 +14362,9 @@ impl Studio {
                                                     if layer.visible { "Hide" } else { "Show" },
                                                     edit(Toggle),
                                                 ))
-                                                .child(btn("−", edit(Dim)))
+                                                .when(layer.opacity > 0, |r| r.child(btn("−", edit(Dim))))
                                                 .child(note(format!("{}%", layer.opacity)))
-                                                .child(btn("+", edit(Brighten))),
+                                                .when(layer.opacity < 100, |r| r.child(btn("+", edit(Brighten)))),
                                         )
                                         .child(
                                             row()
@@ -13695,15 +14389,16 @@ impl Studio {
                         .when(!self.p.makeup.is_empty(), |d| {
                             let n = self.p.makeup.len();
                             let k = t.makeup_index.min(n - 1);
-                            d.child(note(self.p.makeup.keys().nth(k).unwrap().clone()))
-                                .child(btn("Replace YTD", ReplaceMakeup(k)))
+                            let file = self.p.makeup.keys().nth(k).unwrap();
+                            d.child(note(file.clone()))
+                                .child(btn("Replace YTD", ReplaceMakeup(k)).accessible_name(format!("Replace YTD {file}")))
                                 .child(
                                     row()
-                                        .child(btn("‹", MakeupIndex((k + n - 1) % n)))
+                                        .child(btn("‹", MakeupIndex((k + n - 1) % n)).accessible_name("Previous makeup file"))
                                         .child(format!("{} / {n}", k + 1))
-                                        .child(btn("›", MakeupIndex((k + 1) % n)))
-                                        .child(btn("Build", BuildMakeup(k)))
-                                        .child(btn("Remove", RemoveMakeup(k))),
+                                        .child(btn("›", MakeupIndex((k + 1) % n)).accessible_name("Next makeup file"))
+                                        .child(btn("Build", BuildMakeup(k)).accessible_name(format!("Build makeup {file}")))
+                                        .child(btn("Remove", RemoveMakeup(k)).accessible_name(format!("Remove makeup {file}"))),
                                 )
                         })
                         .child(btn("PNG/DDS folder to YTD", MakeupPngs))
@@ -13728,20 +14423,19 @@ impl Studio {
                                     "Same collection",
                                 ),
                             ] {
-                                let text = if let Some((_, draft)) =
+                                let field = div().flex_1().overflow_hidden();
+                                let field = if let Some((_, draft)) =
                                     t.collection_draft.as_ref().filter(|(f, _)| *f == female)
                                 {
-                                    format!("{draft}▏")
-                                } else if value.is_empty() {
-                                    default.to_owned()
+                                    inline_field(field.child(format!("{draft}▏")), label, draft, cx)
                                 } else {
-                                    value.clone()
+                                    field.child(if value.is_empty() { default.to_owned() } else { value.clone() })
                                 };
                                 d = d.child(
                                     row()
                                         .justify_between()
                                         .child(btn(label, CollectionName(female)))
-                                        .child(div().flex_1().overflow_hidden().child(text)),
+                                        .child(field),
                                 );
                             }
                             d.when(t.collection_draft.is_some(), |d| {
@@ -13795,15 +14489,13 @@ impl Studio {
                                     row()
                                         .justify_between()
                                         .child(btn("Load order", LoadOrder))
-                                        .child(t.order_draft.as_ref().map_or_else(
-                                            || {
-                                                self.p
-                                                    .single_player_order
-                                                    .unwrap_or(100)
-                                                    .to_string()
-                                            },
-                                            |s| format!("{s}▏"),
-                                        )),
+                                        .child(if let Some(value) = &t.order_draft {
+                                            inline_field(
+                                                div().child(format!("{value}▏")), "Load order", value, cx,
+                                            )
+                                        } else {
+                                            div().child(self.p.single_player_order.unwrap_or(100).to_string())
+                                        }),
                                 )
                                 .when(t.order_draft.is_some(), |d| {
                                     d.child(note("Enter to save · Empty resets to 100"))
@@ -13816,7 +14508,7 @@ impl Studio {
                 }),
         };
         col()
-            .w(px(self.inspector_width))
+            .w(px(inspector_width))
             .flex_none()
             .bg(rgb(PANEL))
             .border_l_1()
@@ -13830,13 +14522,123 @@ impl Studio {
                     .overflow_y_scroll()
                     .track_scroll(scroll)
                     .flex_1()
-                    .child(panel),
+                    .min_h_0()
+                    .debug_selector(|| "inspector-window".to_owned())
+                    .child(panel.flex_none().debug_selector(|| "inspector-body".to_owned())),
             )
     }
 }
 
 #[cfg(test)]
 mod rule_tests {
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn accessible_catalogue_pages_reveal_more_tag_actions(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let (_, view) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.path = Some("tags.vcloth".into());
+            s.tools.page = 5;
+            s.tools.catalog = Some((0..40).map(|n| (format!("test-tag-{n}"), 0)).collect());
+            s
+        });
+        view.simulate_resize(gpui::size(px(1280.), px(900.)));
+        view.run_until_parked();
+        let before = view.update(|window, _| window.accessible_controls());
+        assert!(before.iter().any(|c| c.name.as_str() == "Remove test-tag-0"));
+        view.simulate_event(gpui::AccessibleRequest {
+            selection: None,
+            id: before.iter().find(|c| c.name.as_str() == "Next tags").unwrap().id,
+            focus: false,
+            value: None,
+        });
+        let after = view.update(|window, _| window.accessible_controls());
+        assert!(after.iter().any(|c| c.name.as_str() == "Previous tags" && c.invokable));
+        assert!(after.iter().any(|c| {
+            c.name.starts_with("Remove test-tag-") && !before.iter().any(|old| old.name == c.name)
+        }));
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn accessible_label_replacement_validates_before_changing_the_draft(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.path = Some("labels.vcloth".into());
+            let item = pack::Item {
+                model: "coat.ydd".into(),
+                slot: "jbib".into(),
+                gender: "female".into(),
+                ..Default::default()
+            };
+            s.tools.label = Some(catalog::LabelDraft::new(&item.labels));
+            s.p.items.push(item);
+            s
+        });
+        view.simulate_resize(gpui::size(px(1280.), px(900.)));
+        view.run_until_parked();
+        let controls = view.update(|window, _| window.accessible_controls());
+        let request = |field: &str, value: &'static str| gpui::AccessibleRequest {
+            selection: None,
+            id: controls.iter().find(|c| c.name.as_str() == field && c.writable).unwrap().id,
+            focus: false,
+            value: Some(value.into()),
+        };
+        view.simulate_event(request("Display name", "Café coat"));
+        view.simulate_event(request("Language code", "invalid code"));
+        view.simulate_event(request("Display name", "multi\nline"));
+        editor.update(view, |s, _| {
+            let draft = s.tools.label.as_ref().unwrap();
+            assert_eq!(draft.value, "Café coat");
+            assert_eq!(draft.language, "en");
+            assert!(!draft.editing_code);
+            assert!(s.p.items[0].labels.is_empty());
+        });
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn inspector_paging_keeps_selection_and_returns_to_top(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let mut s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s.path = Some("inspector.vcloth".into());
+            s.tools.folded.insert("Fit & behaviour");
+            s.p.items = vec![pack::Item {
+                model: "coat.ydd".into(),
+                slot: "jbib".into(),
+                gender: "female".into(),
+                ..Default::default()
+            }; 2];
+            s
+        });
+        view.simulate_resize(gpui::size(px(1024.), px(320.)));
+        view.run_until_parked();
+        let controls = view.update(|window, _| window.accessible_controls());
+        for tab in ["Garment tab, selected", "Textures tab", "Outfit tab", "Issues tab"] {
+            assert!(controls.iter().any(|c| c.invokable && c.name.starts_with(tab)), "{tab}");
+        }
+        let viewport = view.debug_bounds("inspector-window").unwrap();
+        let content = view.debug_bounds("inspector-body").unwrap();
+        assert!(content.size.height > viewport.size.height, "{content:?} in {viewport:?}");
+        let top = content.top();
+        view.simulate_keystrokes("alt-pagedown");
+        let page = view.debug_bounds("inspector-body").unwrap().top();
+        assert!(page < top, "page {page:?}, original {content:?} in {viewport:?}");
+        view.simulate_keystrokes("alt-end");
+        let end = view.debug_bounds("inspector-body").unwrap().top();
+        assert!(end <= page);
+        view.simulate_keystrokes("alt-pageup");
+        assert!(view.debug_bounds("inspector-body").unwrap().top() > end);
+        view.simulate_keystrokes("alt-home");
+        assert_eq!(view.debug_bounds("inspector-body").unwrap().top(), top);
+        editor.update(view, |s, _| assert_eq!((s.index, s.tools.page), (0, 0)));
+    }
+
     #[cfg(feature = "ui-tests")]
     #[gpui::test]
     fn warning_edits_keep_duplicate_review_until_exit(cx: &mut gpui::TestAppContext) {
@@ -13910,8 +14712,17 @@ mod rule_tests {
                 model: format!("shirt_{n}.ydd"),
                 ..Default::default()
             }).collect();
-            s.tools.selected.extend(0..12);
+            s.p.items[10].model = "summer/shirt.ydd".into();
+            s.p.items[11].model = "winter/shirt.ydd".into();
+            s.tools.selected.insert(10);
             let original = s.p.items.clone();
+            s.tool(Tool::ApplyMapLimits(true)).unwrap();
+            s.tools.selected = [11].into();
+            s.finish_batch_review(true).unwrap();
+            assert!(s.batch_review.as_ref().unwrap().refreshed);
+            assert!(s.undo.is_empty() && s.p.items == original);
+            s.finish_batch_review(false).unwrap();
+            s.tools.selected.extend(0..12);
             s.tool(Tool::ApplyMapLimits(true)).unwrap();
             let rows = |s: &mut Studio| {
                 let review = s.batch_review.as_mut().unwrap();
@@ -13941,6 +14752,8 @@ mod rule_tests {
             assert_eq!(s.undo.len(), 1);
             let expected = Some(s.p.check_limits().0);
             assert!(s.p.items.iter().all(|item| item.build_map_limits == expected));
+            s.tool(Tool::ApplyMapLimits(true)).unwrap();
+            assert!(s.message.starts_with("No changes.") && s.undo.len() == 1);
         });
     }
 
@@ -14137,6 +14950,12 @@ mod rule_tests {
             fix("Replacement conflicts with #3"),
             Tool::EditIssue(17, ItemSection::Identifiers)
         ));
+        let conflict = "Open tab conflict · male wardrobe · Other project · Durty 512px.vcloth";
+        assert_eq!(issue_label(conflict), "Tab conflicts");
+        assert!(matches!(
+            fix(conflict),
+            Tool::EditIssue(17, ItemSection::Identifiers)
+        ));
         assert!(matches!(
             fix("Alternate 1 has no trigger"),
             Tool::IssueRules(17)
@@ -14187,6 +15006,13 @@ mod rule_tests {
         assert_eq!(state.issue_order(), [1, 2, 0]);
         assert_eq!(state.issue_position(0), 2);
         assert_eq!(state.findings[0].asset, "mp_a^z.ydd");
+        state.findings[1].fatal = true;
+        state.issue_indices.take();
+        state.issue_sort = Some((IssueColumn::Severity, false));
+        assert_eq!(state.issue_order(), [1, 0, 2]);
+        state.issue_indices.take();
+        state.issue_sort = Some((IssueColumn::Cause, true));
+        assert_eq!(state.issue_order(), [2, 1, 0]);
     }
 
     #[test]
@@ -14905,7 +15731,7 @@ fn bundled_peds_work_without_custom_assets() -> Result<()> {
     Ok(())
 }
 
-fn default_freemode_zone_meshes() -> Vec<crate::placement::ZoneMesh> {
+pub(crate) fn default_freemode_zone_meshes() -> Vec<crate::placement::ZoneMesh> {
     use crate::tattoo::TattooZone;
     let mut out = Vec::new();
     for female in [false, true] {
@@ -14961,6 +15787,15 @@ impl crate::Studio {
         let region_labels = [
             "Pelvis", "L Thigh", "R Thigh", "L Calf", "R Calf", "Torso", "L Arm", "R Arm",
         ];
+        let fit_note = |text: String| {
+            let text = SharedString::from(text);
+            note(text.clone()).accessible_name(text)
+        };
+        let visible = self.tools.fit_body();
+        let ready = f.source_body.is_some()
+            && f.target_body.is_some()
+            && f.settings.active_regions.iter().any(|&active| active);
+        let can_fit = ready && !f.running && f.garment_path.is_some();
         let verdict_text = match f.last_report.as_ref() {
             Some(rep) => format!(
                 "{:?} · {} · {} ms · {} warning(s)",
@@ -14970,7 +15805,11 @@ impl crate::Studio {
                 rep.warnings.len()
             ),
             None if f.running => "Fitting in background…".to_owned(),
-            None => "Select source and target bodies".to_owned(),
+            None if f.garment_path.is_none() => "Select a Legacy YDD garment.".to_owned(),
+            None if f.source_body.is_none() => "Choose the body the garment fits now.".to_owned(),
+            None if f.target_body.is_none() => "Choose the body you want it to fit.".to_owned(),
+            None if !ready => "Choose at least one body region in Advanced.".to_owned(),
+            None => "Fit previews a copy. Your original stays unchanged.".to_owned(),
         };
         let needs_ack = f
             .last_report
@@ -14984,60 +15823,72 @@ impl crate::Studio {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(crate::ui::TEXT_PRIMARY))
-                    .child("Fit to body (Legacy YDD)"),
+                    .accessible_name(format!("Legacy YDD · {}", short_name(&f.garment_path)))
+                    .child(format!("Legacy YDD · {}", short_name(&f.garment_path)))
+                    .truncate(),
             )
-            .child(note(format!(
-                "Source: {}  ·  Target: {}",
-                short_name(&f.source_body),
-                short_name(&f.target_body)
-            )))
+            .when(!self.p.items[self.index].alternates.is_empty(), |d| {
+                d.child(note("YDD export includes this model only. Project copies fit all alternates."))
+            })
+            .child(fit_note(format!("Source body · {}", short_name(&f.source_body))).truncate())
             .child(
                 row()
                     .flex_wrap()
                     .gap_1()
                     .child(Self::button("Source YDD…", Fit(PickSourceBody), false, cx))
-                    .child(Self::button(
-                        "Visible→Src",
-                        Fit(UseVisibleSource),
-                        false,
-                        cx,
-                    ))
-                    .child(Self::button("Target YDD…", Fit(PickTargetBody), false, cx))
-                    .child(Self::button(
-                        "Visible→Dst",
-                        Fit(UseVisibleTarget),
-                        false,
-                        cx,
-                    )),
+                    .when(visible.is_some(), |r| {
+                        r.child(Self::button("Use as source", Fit(UseVisibleSource), false, cx))
+                    }),
             )
+            .child(fit_note(format!("Target body · {}", short_name(&f.target_body))).truncate())
             .child(
                 row()
                     .flex_wrap()
                     .gap_1()
-                    .child(Self::button(
-                        if f.running { "Fitting…" } else { "Fit" },
-                        Fit(RunFit),
-                        true,
-                        cx,
-                    ))
+                    .child(Self::button("Target YDD…", Fit(PickTargetBody), false, cx))
+                    .when(visible.is_some(), |r| {
+                        r.child(Self::button("Use as target", Fit(UseVisibleTarget), false, cx))
+                    }),
+            )
+            .when_some(visible, |d, path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                d.child(fit_note(format!("Visible body · {name}")).truncate())
+            })
+            .when_some(f.map_path.as_ref(), |d, _| {
+                d.child(row().child(fit_note(format!("Map · {}", short_name(&f.map_path))).truncate())
+                    .child(Self::button("Clear map", Fit(ClearMap), false, cx)))
+            })
+            .child(fit_note(verdict_text))
+            .when_some(f.last_error.clone(), |d, err| {
+                d.child(fit_note(err).text_xs().text_color(rgb(crate::ui::DANGER_TEXT)))
+            })
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(if can_fit {
+                        Self::button("Fit", Fit(RunFit), true, cx)
+                    } else {
+                        crate::ui::styled_button_enabled("fit-run", "Fit", crate::ui::BtnStyle::Primary, false)
+                    })
                     .when(f.running, |r| {
                         r.child(Self::button("Cancel", Fit(CancelFit), false, cx))
                     })
                     .when(f.scratch_ydd.is_some(), |r| {
                         r.child(Self::button(
                             if f.show_after {
-                                "After (A/B)"
+                                "Show before"
                             } else {
-                                "Before (A/B)"
+                                "Show after"
                             },
                             Fit(ToggleBeforeAfter),
                             f.show_after,
                             cx,
                         ))
                     })
-                    .child(Self::button("Reset", Fit(Reset), false, cx)),
+                    .child(Self::button("Reset fit", Fit(Reset), false, cx)),
             )
-            .child(note(format!(
+            .child(fit_note(format!(
                 "Strength: {:.0}% · Clearance: {:.1} mm",
                 f.settings.strength * 100.0,
                 f.settings.clearance_mm
@@ -15046,10 +15897,10 @@ impl crate::Studio {
                 row()
                     .flex_wrap()
                     .gap_1()
-                    .child(Self::button("Str −10%", Fit(StrengthDelta(-1)), false, cx))
-                    .child(Self::button("Str +10%", Fit(StrengthDelta(1)), false, cx))
-                    .child(Self::button("Clr −1mm", Fit(ClearanceDelta(-1)), false, cx))
-                    .child(Self::button("Clr +1mm", Fit(ClearanceDelta(1)), false, cx))
+                    .child(Self::button("Strength −10%", Fit(StrengthDelta(-1)), false, cx))
+                    .child(Self::button("Strength +10%", Fit(StrengthDelta(1)), false, cx))
+                    .child(Self::button("Clearance −1 mm", Fit(ClearanceDelta(-1)), false, cx))
+                    .child(Self::button("Clearance +1 mm", Fit(ClearanceDelta(1)), false, cx))
                     .when(f.can_undo(), |r| {
                         r.child(Self::button("Undo", Fit(Undo), false, cx))
                     })
@@ -15057,13 +15908,9 @@ impl crate::Studio {
                         r.child(Self::button("Redo", Fit(Redo), false, cx))
                     }),
             )
-            .child(note(verdict_text))
-            .when_some(f.last_error.clone(), |d, err| {
-                d.child(div().text_xs().text_color(rgb(0xe06c75)).child(err))
-            })
             .when(needs_ack, |d| {
                 d.child(Self::button(
-                    "Review & allow export with warnings",
+                    "Review fit warnings…",
                     Fit(AcknowledgeWarnings),
                     false,
                     cx,
@@ -15095,7 +15942,9 @@ impl crate::Studio {
                         Fit(ToggleRegion(ri)),
                         f.settings.active_regions[ri],
                         cx,
-                    ));
+                    )
+                    .accessible_name(format!("Fit region {}", label.replace("L ", "Left ").replace("R ", "Right ")))
+                    .accessible_checked(f.settings.active_regions[ri]));
                 }
                 d.child(note("Active regions (25 mm feathered):"))
                     .child(reg_row)
@@ -15112,20 +15961,14 @@ impl crate::Studio {
                                 Fit(ToggleEnhancedContact),
                                 f.settings.enhanced_contact,
                                 cx,
-                            ))
+                            ).accessible_checked(f.settings.enhanced_contact))
                             .child(Self::button("Load Map…", Fit(PickMap), false, cx))
-                            .child(Self::button(
-                                "Save Project Copy…",
-                                Fit(ExportProjectCopy),
-                                false,
-                                cx,
-                            ))
-                            .child(Self::button(
-                                "Batch Fit Selected…",
-                                Fit(BatchFitSelected),
-                                false,
-                                cx,
-                            )),
+                            .when(can_fit, |r| {
+                                r.child(Self::button("Save fitted project copy…", Fit(ExportProjectCopy), false, cx))
+                            })
+                            .when(ready && !f.running && !self.tools.selected.is_empty(), |r| {
+                                r.child(Self::button("Fit marked garments…", Fit(BatchFitSelected), false, cx))
+                            }),
                     )
             })
     }

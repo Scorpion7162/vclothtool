@@ -89,9 +89,17 @@ pub(super) fn apply(plan: &mut PortPlan) -> Result<()> {
         }
     }
     edits.sort_unstable_by_key(|(range, _)| range.start);
-    for (range, value) in edits.into_iter().rev() {
-        plan.manifest.replace_range(range, &value);
+    // Each token occupies a distinct range. Copy each intervening span once
+    // instead of shifting the remaining manifest for every shortened path.
+    let mut rewritten = String::with_capacity(plan.manifest.len());
+    let mut cursor = 0;
+    for (range, value) in edits {
+        rewritten.push_str(&plan.manifest[cursor..range.start]);
+        rewritten.push_str(&value);
+        cursor = range.end;
     }
+    rewritten.push_str(&plan.manifest[cursor..]);
+    plan.manifest = rewritten;
     Ok(())
 }
 

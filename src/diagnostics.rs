@@ -4,9 +4,17 @@ use gpui::AppContext;
 use serde_json::{Value, json};
 use std::path::Path;
 
+pub(crate) fn report(project: Option<Value>, viewport: Option<Value>) -> Value {
+    json!({
+        "format_version": 1, "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS, "architecture": std::env::consts::ARCH,
+        "project": project, "viewport": viewport,
+    })
+}
+
 impl Studio {
     // Only include known counters and enum values. Status and error text can contain paths.
-    fn diagnostics(&self) -> Value {
+    pub(crate) fn diagnostics(&self) -> Value {
         let r = &self.renderer;
         let t = &self.tools;
         let ready = self.frame.is_some() && !self.awaiting_selection_frame && !t.comparing;
@@ -31,11 +39,9 @@ impl Studio {
                 })),
             })
         });
-        json!({
-            "format_version": 1, "version": env!("CARGO_PKG_VERSION"),
-            "os": std::env::consts::OS, "architecture": std::env::consts::ARCH,
-            "project": project,
-            "viewport": {
+        report(
+            project,
+            Some(json!({
                 "backend": ready.then(|| FrameStatus::backend(r).0),
                 "render_ms": render_ms.filter(|_| ready),
                 "loading": self.awaiting_selection_frame, "comparing": t.comparing,
@@ -51,8 +57,8 @@ impl Studio {
                     "missing_maps": v.missing_maps().len(), "animation": v.animation.is_some(),
                     "map_counts_diffuse_normal_specular": v.material_map_counts(),
                 })),
-            },
-        })
+            })),
+        )
     }
 
     pub(super) fn export_diagnostics(&self, cx: &mut gpui::Context<Self>) {
@@ -82,7 +88,7 @@ impl Studio {
     }
 }
 
-fn write_report(output: &Path, report: &Value) -> Result<()> {
+pub(crate) fn write_report(output: &Path, report: &Value) -> Result<()> {
     ensure!(
         output
             .extension()
@@ -90,7 +96,12 @@ fn write_report(output: &Path, report: &Value) -> Result<()> {
         "Use a .json filename."
     );
     let mut temp = tempfile::NamedTempFile::new_in(output.parent().context("Choose a folder.")?)?;
-    serde_json::to_writer_pretty(&mut temp, report)?;
+    {
+        use std::io::{BufWriter, Write};
+        let mut writer = BufWriter::new(&mut temp);
+        serde_json::to_writer_pretty(&mut writer, report)?;
+        writer.flush()?;
+    }
     temp.as_file().sync_all()?;
     temp.persist_noclobber(output)
         .map_err(|e| e.error)

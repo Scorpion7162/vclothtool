@@ -34,6 +34,7 @@ impl Job {
         self: &Arc<Self>,
         s: &mut Studio,
         picker: &mut Option<Arc<durty_picker::Picker>>,
+        cx: &mut Context<Studio>,
     ) {
         let Some(selection) = picker.take() else {
             return;
@@ -46,15 +47,41 @@ impl Job {
         } else {
             return;
         };
-        if tab.durty_picker.is_none() {
+        if Self::editor_available(tab) && Self::overlay_clear(tab) {
             tab.durty_picker = Arc::into_inner(selection);
+            return;
         }
+        // A cancelled selection can be expensive to recreate. Restore it when
+        // the dialog closes, unless the tab is replaced or starts another import.
+        let document = tab.autosave.info(&self.document.path, tab.draft_revision);
+        let mut selection = Some(selection);
+        let subscription = std::rc::Rc::new(std::cell::Cell::new(None));
+        let stop = subscription.clone();
+        subscription.set(Some(cx.observe_self(move |s, cx| {
+            if s.busy {
+                return;
+            }
+            let tab = if s.autosave.current(&document) {
+                Some(s)
+            } else {
+                s.tabs.iter_mut().find(|t| t.autosave.current(&document))
+            };
+            if let Some(tab) = tab
+                && tab.durty_picker.is_none()
+                && (tab.import_job.ptr_eq(&owner) || tab.import_job.strong_count() == 0)
+            {
+                if !Self::editor_available(tab) || !Self::overlay_clear(tab) {
+                    return;
+                }
+                tab.durty_picker = selection.take().and_then(Arc::into_inner);
+                cx.notify();
+            }
+            drop(stop.take());
+        })));
     }
 
-    fn can_commit(&self, s: &Studio) -> bool {
-        self.current(s)
-            && !self.token.is_cancelled()
-            && !s.busy
+    pub(crate) fn editor_available(s: &Studio) -> bool {
+        !s.busy
             && s.review.is_none()
             && s.details.is_none()
             && s.tools.editor.is_none()
@@ -68,6 +95,27 @@ impl Job {
             && s.durty_picker.is_none()
             && s.quick.is_none()
             && !s.tools.tattoo_open
+    }
+
+    pub(crate) fn overlay_clear(s: &Studio) -> bool {
+        !s.settings_modal
+            && !s.build_wizard
+            && s.palette.is_none()
+            && s.file_menu.is_none()
+            && s.context_menu.is_none()
+            && s.history_panel.is_none()
+            && s.local_copies.is_none()
+            && s.recovery_index.is_none()
+            && s.texture_sizes.is_none()
+            && s.subfolder_draft.is_none()
+    }
+
+    fn can_publish(&self, s: &Studio) -> bool {
+        self.current(s) && !self.token.is_cancelled() && Self::editor_available(s)
+    }
+
+    fn can_commit(&self, s: &Studio) -> bool {
+        self.can_publish(s) && Self::overlay_clear(s)
     }
 }
 
@@ -103,29 +151,57 @@ pub(super) struct Variations {
     row: usize,
     texture: usize,
     selected_entry: usize,
-    item: pack::Item,
+    pub(super) item: pack::Item,
     generated: Option<tempfile::TempDir>,
-    first: usize,
+    pub(super) first: usize,
     entry: Option<usize>,
-    filled: usize,
+    pub(super) filled: usize,
     count: usize,
 }
 
 impl VariationTarget {
     pub(super) fn capture(studio: &Studio) -> Result<Self> {
+        Self::for_project(&studio.p, studio.index, studio.texture, studio.tools.entry)
+    }
+
+    pub(super) fn for_project(
+        project: &Project,
+        row: usize,
+        texture: usize,
+        selected_entry: usize,
+    ) -> Result<Self> {
         Ok(Self {
-            row: studio.index,
-            texture: studio.texture,
-            selected_entry: studio.tools.entry,
-            item: studio
-                .p
+            row,
+            texture,
+            selected_entry,
+            item: project
                 .items
-                .get(studio.index)
+                .get(row)
                 .context("Select a garment")?
                 .clone(),
-            addon: studio.p.addon,
-            fill: studio.p.addon && studio.p.fill_reserved_ids,
+            addon: project.addon,
+            fill: project.addon && project.fill_reserved_ids,
         })
+    }
+
+    pub(super) fn import_files(
+        self,
+        paths: &[PathBuf],
+        template: Option<&Path>,
+        resize: bool,
+    ) -> Result<Variations> {
+        let Some(base) = self.base(paths, template) else {
+            let name = preview::Preview::missing_clothing_diffuse(Path::new(&self.item.model))
+                .context("Cannot infer a diffuse name. Supply a YTD template.")?
+                .context("Supply a matching YTD template for image files.")?;
+            return self.convert(paths, None, Some(&name));
+        };
+        let approval = if resize {
+            sizes::Approval::inspect(&self, &base, paths)?
+        } else {
+            None
+        };
+        self.convert_checked(paths, Some(&base), None, approval.as_ref())
     }
 
     pub(super) fn prepare(self, paths: &[PathBuf]) -> Result<Option<Variations>> {
@@ -265,7 +341,16 @@ impl VariationTarget {
                 .with_context(|| format!("Converting {}", path.display()))?;
                 output
             };
-            let index = item.attach_variation(&asset, fill, addon)?;
+            let index = item
+                .attach_variation(&asset, fill, addon)
+                .with_context(|| {
+                    format!(
+                        "Adding texture {} of {} ({})",
+                        i + 1,
+                        paths.len(),
+                        path.display()
+                    )
+                })?;
             if i == 0 {
                 first = index;
             }
@@ -399,7 +484,7 @@ impl StageInventory {
 /// Keep every generated file private until the original editor accepts the job.
 /// The real folder name is significant for managed project and asset paths.
 pub(super) struct StagedProject {
-    _scratch: tempfile::TempDir,
+    _scratch: project::ImportStage,
     folder: PathBuf,
     destination: PathBuf,
     manifest: PathBuf,
@@ -421,11 +506,10 @@ impl StagedProject {
         if !archive {
             project::ensure_import_destination(source, &destination)?;
         }
-        let parent = destination.parent().context("Missing destination folder")?;
         let name = destination.file_name().context("Missing project name")?;
-        let scratch = tempfile::tempdir_in(parent)?;
+        let scratch = project::ImportStage::new(&destination)?;
         let folder = scratch.path().join(name);
-        let (path, warnings) = progress::private_stage(|| {
+        let (path, warnings) = progress::private_stage(&destination, || {
             if archive {
                 progress::report(format_args!("Importing ZIP…"));
                 package::import_archive_as(source, &folder, if female { "female" } else { "male" })
@@ -454,6 +538,7 @@ impl StagedProject {
         self.inventory.verify(&self.folder, &staged)?;
         progress::begin_commit()?;
         project::publish_directory(&self.folder, &self.destination)?;
+        self._scratch.reclaim(&self.destination);
         studio.open_imported_copy(
             self.manifest,
             self.warnings,
@@ -481,7 +566,7 @@ fn assignment(item: &pack::Item) -> pack::Item {
 }
 
 pub(super) struct Managed {
-    stage: tempfile::TempDir,
+    stage: project::ImportStage,
     dest: PathBuf,
     manifest: PathBuf,
     inventory: StageInventory,
@@ -495,9 +580,9 @@ impl Managed {
         assets: Option<&project::MergeAssets>,
     ) -> Result<Self> {
         let dest = std::path::absolute(dest)?;
-        let (parent, name) = project::validate_import_folder(&dest)?;
+        let (_, name) = project::validate_import_folder(&dest)?;
         let manifest = dest.join(format!("{name}.vcloth"));
-        let stage = tempfile::tempdir_in(parent)?;
+        let stage = project::ImportStage::new(&dest)?;
         project::stage_import(stage.path(), name, imported, report)?;
         if let Some(assets) = assets {
             assets.copy_into(stage.path())?;
@@ -538,7 +623,7 @@ impl Managed {
             .join(self.manifest.strip_prefix(&self.dest)?);
         self.inventory.verify(self.stage.path(), &staged)?;
         progress::begin_commit()?;
-        project::publish_directory(self.stage.path(), &self.dest)?;
+        self.stage.publish(&self.dest)?;
         studio.durty_picker = None;
         studio.set_project(self.manifest, false)
     }
@@ -679,7 +764,7 @@ impl Studio {
             let show = review || selection.has_matches();
             Ok(Prepared::Review(Box::new(selection), show))
         } else {
-            let (items, warnings, skipped, artwork) = self.scan_import(paths)?;
+            let (items, warnings, skipped, artwork) = Self::scan_import(&self.p, paths)?;
             Ok(Prepared::Direct(items, warnings, skipped, artwork))
         }
     }
@@ -783,7 +868,7 @@ impl Studio {
         let Some(path) = next.path.as_ref() else {
             return;
         };
-        let activate = job.can_commit(self) && self.palette.is_none() && self.file_menu.is_none();
+        let activate = job.can_commit(self);
         self.recents.retain(|p| p != path);
         self.recents.insert(0, path.clone());
         self.recents.truncate(5);
@@ -821,7 +906,7 @@ impl Studio {
         if !saved
             && progress::with_cancellation(Some(job.token.clone()), progress::begin_commit).is_err()
         {
-            job.restore_selection(self, &mut picker);
+            job.restore_selection(self, &mut picker, cx);
             self.import_job = Default::default();
             self.message = "Import cancelled.".into();
             cx.background_spawn(async move { drop(prepared) }).detach();
@@ -907,7 +992,7 @@ impl Studio {
                             cx.background_spawn(async move { drop(finished) }).detach();
                         }
                         Err(err) => {
-                            job.restore_selection(s, &mut picker);
+                            job.restore_selection(s, &mut picker, cx);
                             let message = if job.token.is_cancelled() {
                                 "Opening cancelled.".to_string()
                             } else if saved {
@@ -1073,11 +1158,16 @@ impl Studio {
                 && worker.p.items.len() < job.count
             {
                 let start = worker.p.items.len();
+                if start == 0 {
+                    // The job freezes the row count. Avoid reallocating the growing
+                    // snapshot (and temporarily keeping both buffers) on the UI thread.
+                    worker.p.items.reserve_exact(job.count);
+                }
                 // A merge copies every texture path and override, so yield more often.
                 let end = (start + if merge { 256 } else { 2048 }).min(job.count);
                 let copied = this.update(cx, |s, cx| {
                     if !job.current(s) || job.token.is_cancelled() {
-                        job.restore_selection(s, &mut picker);
+                        job.restore_selection(s, &mut picker, cx);
                         if s.import_job.ptr_eq(&Arc::downgrade(&job)) {
                             s.import_job = Default::default();
                             s.message = "Import cancelled. Project unchanged by import.".into();
@@ -1252,8 +1342,7 @@ impl Studio {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                let allowed = job.can_commit(s);
-                if allowed
+                if job.can_publish(s)
                     && s.import_job.ptr_eq(&Arc::downgrade(&job))
                     && matches!(
                         &result,
@@ -1272,7 +1361,10 @@ impl Studio {
                     }
                     return;
                 }
-                job.restore_selection(s, &mut picker);
+                // Failures and picker cancellations only update the status line.
+                let allowed =
+                    job.can_commit(s) || (!matches!(result, Ok(Some(_))) && job.can_publish(s));
+                job.restore_selection(s, &mut picker, cx);
                 if !s.import_job.ptr_eq(&Arc::downgrade(&job)) {
                     cx.background_spawn(async move { drop(result) }).detach();
                     return;
@@ -1281,6 +1373,8 @@ impl Studio {
                 if !allowed {
                     s.message = if job.token.is_cancelled() {
                         "Import cancelled."
+                    } else if !Job::overlay_clear(s) {
+                        "Import stopped. Close the active menu or dialog and try again."
                     } else {
                         "Project or editor changed. Start the import again."
                     }
@@ -1360,6 +1454,21 @@ mod variation_tests {
                 .convert(&[png, bad], None, Some("diffuse"))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_dictionary_identifies_failed_texture_in_batch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let good = dir.path().join("first.ytd");
+        let bad = dir.path().join("broken.ytd");
+        let png = dir.path().join("first.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([100, 100, 100, 255])).save(&png)?;
+        crate::texture::write_clothing_ytd(&png, "diffuse", &good)?;
+        std::fs::write(&bad, b"broken")?;
+        let err = request().convert(&[good, bad], None, None).err().unwrap();
+        assert!(err.to_string().contains("2 of 2"));
+        assert!(err.to_string().contains("broken.ytd"));
         Ok(())
     }
 
@@ -1589,7 +1698,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let original = tmp.path().join("original.vcloth");
         let first = tmp.path().join("background/background.vcloth");
-        for name in ["background", "switched", "foreground"] {
+        for name in ["background", "switched", "settings", "foreground"] {
             let dest = tmp.path().join(name);
             let manifest = dest.join(format!("{name}.vcloth"));
             let prepared = super::Managed::prepare(Default::default(), &dest, None, |_| panic!())
@@ -1612,6 +1721,8 @@ mod tests {
                 assert_eq!(s.path.as_ref(), Some(&original));
                 if name == "switched" {
                     s.switch_tab(1);
+                } else if name == "settings" {
+                    s.settings_modal = true;
                 } else if name == "background" {
                     s.edit();
                     s.p.details.title = "Edited during activation".into();
@@ -1629,7 +1740,7 @@ mod tests {
                 assert_eq!(
                     s.path.as_ref(),
                     Some(match name {
-                        "background" => &original,
+                        "background" | "settings" => &original,
                         "switched" => &first,
                         _ => &manifest,
                     })
@@ -1643,6 +1754,9 @@ mod tests {
                 assert_eq!(original_tab.import_job.strong_count(), 0);
                 if name == "switched" {
                     s.switch_tab(0);
+                } else if name == "settings" {
+                    assert!(s.settings_modal);
+                    s.settings_modal = false;
                 }
             });
         }
@@ -1650,7 +1764,8 @@ mod tests {
 
     #[gpui::test]
     fn cancelled_picker_returns_only_to_its_own_tab(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
+        let (editor, view) = cx.add_window_view(|_, cx| Studio::blank(cx.focus_handle()));
+        editor.update(view, |s, cx| {
             let tmp = tempfile::tempdir().unwrap();
             fs::write(tmp.path().join("main.dctproj"), b"truncated").unwrap();
             fs::create_dir(tmp.path().join("data")).unwrap();
@@ -1658,7 +1773,6 @@ mod tests {
             let mut picker = Some(Arc::new(
                 crate::durty_picker::Picker::folder(tmp.path().to_owned()).unwrap(),
             ));
-            let mut s = Studio::blank(cx.focus_handle());
             let path = tmp.path().join("open.vcloth");
             s.path = Some(path.clone());
             let job = Arc::new(Job {
@@ -1673,13 +1787,27 @@ mod tests {
             other.path = Some(tmp.path().join("other.vcloth"));
             s.tabs.push(other);
             s.switch_tab(1);
-            assert!(!job.can_commit(&s));
+            assert!(!job.can_commit(s));
             job.token.cancel();
-            job.restore_selection(&mut s, &mut picker);
+            job.restore_selection(s, &mut picker, cx);
             assert!(s.durty_picker.is_none());
             s.switch_tab(0);
             assert!(s.durty_picker.is_some());
-            assert!(!job.can_commit(&s));
+            assert!(!job.can_commit(s));
+            let mut picker = s.durty_picker.take().map(Arc::new);
+            s.settings_modal = true;
+            job.restore_selection(s, &mut picker, cx);
+            assert!(s.durty_picker.is_none());
+            cx.notify();
+        });
+        view.run_until_parked();
+        editor.update(view, |s, cx| {
+            assert!(s.settings_modal && s.durty_picker.is_none());
+            s.act(Action::CloseModals, cx);
+        });
+        view.run_until_parked();
+        editor.update(view, |s, _| {
+            assert!(!s.settings_modal && s.durty_picker.is_some());
         });
     }
 
@@ -1720,6 +1848,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn import_review_never_opens_behind_a_new_dialog(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (editor, view) = cx.add_window_view(|window, cx| {
+            let s = Studio::blank(cx.focus_handle());
+            s.focus.focus(window, cx);
+            s
+        });
+        let models = ["jbib_001_u.ydd", "jbib_002_u.ydd"].map(|name| dir.path().join(name));
+        for path in &models {
+            fs::write(path, b"matching models").unwrap();
+        }
+        for action in [Action::Commands, Action::OpenSettings] {
+            editor.update(view, |s, cx| {
+                if s.path.is_none() {
+                    s.set_project(dir.path().join("open.vcloth"), true).unwrap();
+                    s.p.review_duplicates = true;
+                }
+                s.dropped = models.to_vec();
+                s.act(Action::DropFiles, cx);
+                assert!(s.import_job.strong_count() > 0);
+                s.act(action, cx);
+            });
+            view.run_until_parked();
+            editor.update(view, |s, _| {
+                assert!(s.message.contains("Import stopped"), "{}", s.message);
+                assert!(s.settings_modal || s.palette.is_some());
+                assert!(s.review.is_none() && s.p.items.is_empty() && !s.dirty);
+            });
+            view.simulate_keystrokes("escape");
+            editor.update(view, |s, _| {
+                assert!(!s.settings_modal && s.palette.is_none())
+            });
+        }
+    }
+
+    #[gpui::test]
     fn scan_survives_navigation_but_rejects_edits_and_reopened_documents(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1742,6 +1906,29 @@ mod tests {
             studio.versions = Some(Vec::new());
             assert!(!job.can_commit(&studio));
             studio.versions = None;
+            studio.palette = Some(Default::default());
+            assert!(!job.can_commit(&studio));
+            assert!(job.can_publish(&studio));
+            studio.palette = None;
+            studio.settings_modal = true;
+            assert!(!job.can_commit(&studio));
+            assert!(job.can_publish(&studio));
+            studio.settings_modal = false;
+            studio.file_menu = Some(false);
+            assert!(!job.can_commit(&studio));
+            studio.file_menu = None;
+            studio.build_wizard = true;
+            assert!(!job.can_commit(&studio));
+            studio.build_wizard = false;
+            studio.history_panel = Some(Default::default());
+            assert!(!job.can_commit(&studio));
+            studio.history_panel = None;
+            studio.local_copies = Some(Vec::new());
+            assert!(!job.can_commit(&studio));
+            studio.local_copies = None;
+            studio.context_menu = Some((crate::MenuTarget::Project(0), Default::default()));
+            assert!(!job.can_commit(&studio));
+            studio.context_menu = None;
             assert!(job.can_commit(&studio));
             studio.stamp = Some(Arc::new(vec![1]));
             assert!(!job.current(&studio));

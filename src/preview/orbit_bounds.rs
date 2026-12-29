@@ -1,10 +1,14 @@
 use super::{Mat3, Preview, Vec3};
+use std::sync::Mutex;
 
 const BLOCK: usize = 128;
 
 pub(super) struct OrbitBounds {
     points: Vec<Vec3>,
     blocks: Vec<(Vec3, Vec3)>,
+    // Immutable positions belong to one resident scene. Pan, zoom, target
+    // size and sampling quality do not affect the rotated extrema.
+    last: Mutex<Option<(Mat3, (Vec3, Vec3))>>,
     pub min: Vec3,
     pub max: Vec3,
 }
@@ -30,7 +34,8 @@ impl OrbitBounds {
         (!points.is_empty()).then(|| Self::build(points))
     }
 
-    fn build(points: Vec<Vec3>) -> Self {
+    pub(super) fn build(points: Vec<Vec3>) -> Self {
+        debug_assert!(!points.is_empty());
         let mut min = Vec3::splat(f32::MAX);
         let mut max = -min;
         let mut blocks = Vec::with_capacity(points.len().div_ceil(BLOCK));
@@ -48,12 +53,20 @@ impl OrbitBounds {
         Self {
             points,
             blocks,
+            last: Mutex::new(None),
             min,
             max,
         }
     }
 
     pub fn project(&self, rotation: Mat3) -> (Vec3, Vec3) {
+        if let Some((previous, pair)) = *self.last.lock().unwrap()
+            && previous == rotation
+        {
+            return pair;
+        }
+        // Do not hold the cache lock during a scan. Concurrent callers can
+        // publish either result because each entry includes its rotation.
         let mut lo = Vec3::splat(f32::MAX);
         let mut hi = -lo;
         // Seed all directions before traversing spatially ordered strips.
@@ -78,6 +91,7 @@ impl OrbitBounds {
                 hi = hi.max(q);
             }
         }
+        *self.last.lock().unwrap() = Some((rotation, (lo, hi)));
         (lo, hi)
     }
 }
@@ -111,6 +125,7 @@ fn orbit_bounds_match_full_scan() {
     let full = start.elapsed();
     let start = std::time::Instant::now();
     for (r, pair) in rotations.into_iter().zip(expected) {
+        assert_eq!(bounds.project(r), pair);
         assert_eq!(bounds.project(r), pair);
     }
     eprintln!("Full scan {full:?}, cached blocks {:?}", start.elapsed());

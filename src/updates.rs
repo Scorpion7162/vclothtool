@@ -181,7 +181,7 @@ fn stage_pair(payload: &Path, expected: &str, stage: &Path) -> Result<String> {
 }
 
 // The checksum beside the rollback executable is a receipt, not a trust anchor.
-fn verify_pair(stage: &Path, expected: &str, running: &Path) -> Result<()> {
+fn verify_pair(stage: &Path, expected: &str, running: &Path) -> Result<String> {
     transfer(&stage.join("vClothTool.exe"), None, Some(expected))?;
     let previous = transfer(running, None, None)?;
     transfer(&stage.join("rollback.exe"), None, Some(&previous))
@@ -194,7 +194,7 @@ fn verify_pair(stage: &Path, expected: &str, running: &Path) -> Result<()> {
         record == format!("{previous}  rollback.exe\n"),
         "Invalid rollback receipt"
     );
-    Ok(())
+    Ok(previous)
 }
 
 fn check(args: &[OsString]) -> Result<()> {

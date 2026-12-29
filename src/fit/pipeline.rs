@@ -459,16 +459,17 @@ pub(crate) fn fit_legacy_mesh<'pair>(
     let eps = eps_for_height(settings.ref_height);
     pair.rig.clone().include(mesh, false)?;
 
-    let mut part_positions = Vec::with_capacity(mesh.parts.len());
+    let mut part_positions: Vec<Vec<DVec3>> = Vec::with_capacity(mesh.parts.len());
     let mut bindings_all = Vec::with_capacity(mesh.parts.len());
     let mut summaries = Vec::with_capacity(mesh.parts.len());
     let mut overall_verdict = Verdict::Ready;
     let mut warnings = Vec::new();
 
     // Track shared physical stream goals to reject incompatible writes (> 0.1 mm, §6.5).
-    let mut stream_goals: BTreeMap<usize, Vec<DVec3>> = BTreeMap::new();
+    let mut stream_goals: BTreeMap<usize, usize> = BTreeMap::new();
 
     for part in &mesh.parts {
+        crate::progress::checkpoint()?;
         if cancel.load(Ordering::Acquire) {
             bail!("Fit cancelled");
         }
@@ -483,7 +484,8 @@ pub(crate) fn fit_legacy_mesh<'pair>(
         );
         let mut fitted = solve_garment(&surf, pair, &bindings, settings, cancel)?;
 
-        if let Some(prev) = stream_goals.get(&part.stream) {
+        if let Some(&index) = stream_goals.get(&part.stream) {
+            let prev = &part_positions[index];
             ensure!(
                 prev.len() == fitted.len(),
                 "Shared stream {} vertex count mismatch",
@@ -503,7 +505,7 @@ pub(crate) fn fit_legacy_mesh<'pair>(
             // positions for every alias's bounds and quality checks.
             fitted.copy_from_slice(prev);
         } else {
-            stream_goals.insert(part.stream, fitted.clone());
+            stream_goals.insert(part.stream, part_positions.len());
         }
 
         let quality = evaluate_quality(&surf, &fitted, pair, &bindings, settings, sample_count);

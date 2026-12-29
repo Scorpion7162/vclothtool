@@ -35,6 +35,34 @@ pub fn comparison_image(path: &Path, entry: usize) -> Result<RgbaImage> {
     Ok(TextureEditor::open_entry(path, entry)?.original)
 }
 
+/// Inflate once and decode lazily, keeping just one full-size image live.
+pub(crate) fn comparison_entries(
+    path: &Path,
+) -> Result<impl Iterator<Item = (String, Result<RgbaImage>)>> {
+    let (file, header) = read_resource(path)?;
+    let entries = dictionary_entries(&file, &header, path)?;
+    let names = TextureEditor::entry_names(&file, &entries)?;
+    // An unsupported neighbour is allowed by the export layout validator,
+    // but opening a later entry individually checks all earlier formats.
+    // Preserve that behaviour and partial results for damaged dictionaries.
+    let layout = ValidatedLayout::new(&file, &entries).ok().filter(|_| {
+        let b = file.buffers();
+        entries
+            .iter()
+            .all(|&d| b.read::<4>(d + 88).and_then(legacy_format).is_ok())
+    });
+    Ok(names.into_iter().enumerate().map(move |(i, name)| {
+        let boundary = match &layout {
+            Some(layout) => Ok(layout.boundaries[i]),
+            None => TextureEditor::entry_boundary(&file, &entries, i),
+        };
+        let image = boundary.and_then(|end| {
+            TextureEditor::decode_entry(&file, entries[i], end).map(|(_, _, image)| image)
+        });
+        (name, image)
+    }))
+}
+
 /// Count changed RGBA pixels at native size. Pool the strongest difference
 /// into each preview pixel so even one changed texel remains visible.
 pub fn difference(a: &RgbaImage, b: &RgbaImage) -> Option<(usize, RgbaImage)> {
@@ -90,6 +118,15 @@ pub struct TextureLayer {
 }
 
 impl TextureLayer {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self.operation {
+            Layer::Half => "half",
+            Layer::Replacement(_) => "replace",
+            Layer::Stroke(_, _, Some(_)) => "paint",
+            Layer::Stroke(_, _, None) => "restore",
+        }
+    }
+
     pub fn linked_path(&self) -> Option<&Path> {
         self.external_path.as_deref()
     }
@@ -104,7 +141,7 @@ struct StrokeCache {
     points_drawn: usize,
     composite: RgbaImage,
     resized_base: Option<RgbaImage>,
-    covered: Option<Vec<bool>>,
+    covered: Option<Vec<u64>>,
 }
 
 pub struct TextureEditor {
@@ -122,6 +159,37 @@ pub struct TextureEditor {
     undo_stack: Vec<Vec<TextureLayer>>,
     redo_stack: Vec<Vec<TextureLayer>>,
     stroke_cache: Option<StrokeCache>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct TextureEntry {
+    index: usize,
+    name: String,
+    width: usize,
+    height: usize,
+    format: String,
+    mipmaps: u8,
+}
+
+impl TextureEntry {
+    fn read(file: &Resource, index: usize, descriptor: usize) -> Result<Self> {
+        let name = TextureEditor::entry_name(file, index, descriptor)?;
+        let b = file.buffers();
+        let tag = b.read::<4>(descriptor + 88)?;
+        let format = if tag.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
+            String::from_utf8_lossy(&tag).trim_end().to_owned()
+        } else {
+            format!("D3D:{}", u32::from_le_bytes(tag))
+        };
+        Ok(Self {
+            index,
+            name,
+            width: b.short(descriptor + 80)?,
+            height: b.short(descriptor + 82)?,
+            format,
+            mipmaps: b.read::<1>(descriptor + 93)?[0].max(1),
+        })
+    }
 }
 
 fn bytes(format: Option<Format>, code: u8, w: u32, h: u32) -> usize {
@@ -453,10 +521,18 @@ pub(crate) fn reserve_variation(source: &Path, dest: &Path) -> Result<()> {
     let entries = dictionary_entries(&file, &header, source)?;
     ensure!(!entries.is_empty(), "Choose a nonempty texture dictionary.");
     let mut used = file.0.len() - file.1;
+    let original_end = file.0.len();
+    let layout = ValidatedLayout::new(&file, &entries)?;
     for index in 0..entries.len() {
         crate::progress::checkpoint()?;
-        let mut editor =
-            TextureEditor::from_resource(source.to_owned(), header, file, &entries, index)?;
+        let mut editor = TextureEditor::from_resource_with_boundary(
+            source.to_owned(),
+            header,
+            file,
+            &entries,
+            index,
+            layout.boundaries[index].min(original_end),
+        )?;
         let end = editor.pixels + editor.storage_bytes();
         editor.file.0[editor.pixels..end].fill(0);
         editor.encode_export(
@@ -842,9 +918,10 @@ fn optimize_entries(
     }
     let mut changed = 0;
     let mut used = file.0.len() - file.1;
-    let mut validated = (!entries.is_empty())
-        .then(|| ValidatedLayout::new(&file, &entries))
-        .transpose()?;
+    // Each entry is visited once. Relocations append beyond the original file,
+    // so unread entries retain their original bounds even after page growth.
+    let original_end = file.0.len();
+    let layout = ValidatedLayout::new(&file, &entries)?;
     for (index, &descriptor) in entries.iter().enumerate() {
         let mut setting = names
             .get(index)
@@ -888,25 +965,20 @@ fn optimize_entries(
         if setting == Encoding::default() && longest_edge(&file, descriptor)? <= limit as usize {
             continue;
         }
-        let mut editor = if let Some(layout) = &validated {
-            TextureEditor::from_resource_with_boundary(
-                source.to_owned(),
-                *header,
-                file,
-                &entries,
-                index,
-                layout.boundaries[index],
-            )
-        } else {
-            TextureEditor::from_resource(source.to_owned(), *header, file, &entries, index)
-        }
+        let mut editor = TextureEditor::from_resource_with_boundary(
+            source.to_owned(),
+            *header,
+            file,
+            &entries,
+            index,
+            layout.boundaries[index].min(original_end),
+        )
         .with_context(|| format!("Texture entry {}", index + 1))?;
         while setting.dimensions.is_none()
             && editor.dimensions().0.max(editor.dimensions().1) > limit
         {
             editor.add_layer("Half resolution", Layer::Half, None);
         }
-        let prev_used = used;
         // A size-only optimisation uses DXT1 for opaque maps and DXT5 for alpha.
         // Untouched entries above were skipped before decoding.
         if setting.compression.is_none() && editor.reductions() > 0 {
@@ -914,10 +986,6 @@ fn optimize_entries(
         }
         if editor.encode_export(header, setting, &mut used, None)? {
             changed += 1;
-            if used != prev_used {
-                // Relocation appends at `used`, so refresh boundaries if needed.
-                validated = None;
-            }
         }
         file = editor.file;
     }
@@ -1009,24 +1077,42 @@ pub(crate) fn edit_embedded_copy(
     let (mut file, mut header) = read_resource(source)?;
     let entries = dictionary_entries(&file, &header, source)?;
     let names = TextureEditor::entry_names(&file, &entries)?;
-    let mut used = file.0.len() - file.1;
+    let end = file.0.len();
+    let mut used = end - file.1;
+    // Keep per-entry validation for a single edit or unusual dictionaries.
+    // A normal batch can share the original boundaries even if graphics data grows.
+    let layout = if replacements.len() > 1
+        && entries.iter().all(|&at| {
+            file.buffers()
+                .read::<4>(at + 88)
+                .and_then(legacy_format)
+                .is_ok()
+        })
+    {
+        ValidatedLayout::new(&file, &entries).ok()
+    } else {
+        None
+    };
+    let indices = rename::lookup(&names, replacements);
     for (name, image_path) in replacements {
         crate::progress::checkpoint()?;
-        let mut matches = names
-            .iter()
-            .enumerate()
-            .filter(|(_, candidate)| *candidate == name);
-        let (index, _) = matches
-            .next()
-            .with_context(|| format!("Missing embedded texture {name}"))?;
-        ensure!(
-            matches.next().is_none(),
-            "Ambiguous embedded texture {name}"
-        );
+        let index = indices
+            .get(name.as_str())
+            .with_context(|| format!("Missing embedded texture {name}"))?
+            .with_context(|| format!("Ambiguous embedded texture {name}"))?;
         let pixels = replacement::decode(image_path)
             .with_context(|| format!("Reading replacement {}", image_path.display()))?;
-        let mut editor =
-            TextureEditor::from_resource(source.to_owned(), header, file, &entries, index)?;
+        let mut editor = match &layout {
+            Some(layout) => TextureEditor::from_resource_with_boundary(
+                source.to_owned(),
+                header,
+                file,
+                &entries,
+                index,
+                layout.boundaries[index].min(end),
+            )?,
+            None => TextureEditor::from_resource(source.to_owned(), header, file, &entries, index)?,
+        };
         let mut encoding = Encoding {
             dimensions: Some([pixels.width(), pixels.height()]),
             ..Default::default()
@@ -1259,13 +1345,15 @@ pub(crate) fn export_dictionary(
     fs::create_dir(destination)?;
     for (index, &descriptor) in entries.iter().enumerate() {
         crate::progress::checkpoint()?;
+        let entry = || format!("Texture entry {}", index + 1);
         if dds {
             dds::export_bounded(
                 &file,
                 boundaries[index],
                 descriptor,
                 &destination.join(format!("{index:03}.dds")),
-            )?;
+            )
+            .with_context(entry)?;
         } else {
             // Move the already inflated resource between entries. Only one
             // decoded image is live, with no editing layers or image clones.
@@ -1276,10 +1364,12 @@ pub(crate) fn export_dictionary(
                 &entries,
                 index,
                 boundaries[index],
-            )?;
+            )
+            .with_context(entry)?;
             editor
                 .original
-                .save(destination.join(format!("{index:03}.png")))?;
+                .save(destination.join(format!("{index:03}.png")))
+                .with_context(entry)?;
             file = editor.file;
         }
     }
@@ -1312,34 +1402,66 @@ impl TextureEditor {
         Self::entry_names(&file, &dictionary_entries(&file, &header, path)?)
     }
 
+    /// Inspect descriptors without loading the graphics pages or decoding pixels.
+    pub(crate) fn entry_page(
+        path: &Path,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<TextureEntry>)> {
+        let (file, header) = Resource::system_pages(path)?;
+        let entries = dictionary_entries(&file, &header, path)?;
+        let page = entries
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(limit)
+            .map(|(index, &d)| TextureEntry::read(&file, index, d))
+            .collect::<Result<_>>()?;
+        Ok((entries.len(), page))
+    }
+
+    pub(crate) fn entry_info(&self, index: usize) -> Result<TextureEntry> {
+        TextureEntry::read(&self.file, index, self.descriptor)
+    }
+
+    pub(crate) fn select_image(
+        path: &Path,
+        select: impl FnOnce(&[String]) -> Result<usize>,
+    ) -> Result<(usize, RgbaImage)> {
+        let source = path.canonicalize()?;
+        let (file, header) = read_resource(&source)?;
+        let entries = dictionary_entries(&file, &header, path)?;
+        let index = select(&Self::entry_names(&file, &entries)?)?;
+        let editor = Self::from_resource(source, header, file, &entries, index)?;
+        Ok((index, editor.original))
+    }
+
     fn entry_names(file: &Resource, entries: &[usize]) -> Result<Vec<String>> {
-        let b = file.buffers();
         entries
             .iter()
-            .copied()
             .enumerate()
-            .map(|(index, descriptor)| {
-                ensure!(descriptor + 120 <= file.1, "Invalid texture descriptor");
-                let fallback = || format!("Texture {}", index + 1);
-                let raw_pointer = b.read::<8>(descriptor + 40)?;
-                if raw_pointer == [0; 8] {
-                    return Ok(fallback());
-                }
-                let name = b.ptr(descriptor + 40)?;
-                let name =
-                    b.0.get(name..file.1)
-                        .context("Invalid texture name pointer")?;
-                let end = name
-                    .iter()
-                    .position(|&byte| byte == 0)
-                    .context("Unterminated texture name")?;
-                Ok(if end == 0 {
-                    fallback()
-                } else {
-                    String::from_utf8_lossy(&name[..end]).into_owned()
-                })
-            })
+            .map(|(index, &d)| Self::entry_name(file, index, d))
             .collect()
+    }
+
+    fn entry_name(file: &Resource, index: usize, descriptor: usize) -> Result<String> {
+        let b = file.buffers();
+        ensure!(descriptor + 120 <= file.1, "Invalid texture descriptor");
+        let fallback = || format!("Texture {}", index + 1);
+        if b.read::<8>(descriptor + 40)? == [0; 8] {
+            return Ok(fallback());
+        }
+        let name = b.ptr(descriptor + 40)?;
+        let name = b.0.get(name..file.1).context("Invalid texture name pointer")?;
+        let end = name
+            .iter()
+            .position(|&byte| byte == 0)
+            .context("Unterminated texture name")?;
+        Ok(if end == 0 {
+            fallback()
+        } else {
+            String::from_utf8_lossy(&name[..end]).into_owned()
+        })
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -1361,17 +1483,42 @@ impl TextureEditor {
         index: usize,
         boundary: usize,
     ) -> Result<Self> {
-        let b = file.buffers();
         let descriptor = *entries.get(index).context("Texture entry does not exist")?;
+        let (pixels, layout, original) = Self::decode_entry(&file, descriptor, boundary)?;
+        Ok(Self {
+            source,
+            header,
+            file,
+            descriptor,
+            pixels,
+            stride: layout.stride,
+            format: layout.format,
+            code: layout.code,
+            levels: layout.levels,
+            original,
+            layers: vec![],
+            undo_stack: vec![],
+            redo_stack: vec![],
+            stroke_cache: None,
+        })
+    }
+
+    fn decode_entry(
+        file: &Resource,
+        descriptor: usize,
+        boundary: usize,
+    ) -> Result<(usize, TextureLayout, RgbaImage)> {
+        let b = file.buffers();
         let pixels = b.ptr(descriptor + 112)?;
+        let layout = texture_layout(&b, descriptor, pixels, boundary)?;
         let TextureLayout {
             w,
             h,
-            levels,
             code,
             format,
             stride,
-        } = texture_layout(&b, descriptor, pixels, boundary)?;
+            ..
+        } = layout;
         if format.is_none() {
             ensure!(stride >= w * raw_size(code), "Invalid texture row pitch");
         }
@@ -1392,22 +1539,7 @@ impl TextureEditor {
                 &mut original,
             );
         }
-        Ok(Self {
-            source,
-            header,
-            file,
-            descriptor,
-            pixels,
-            stride,
-            format,
-            code,
-            levels,
-            original,
-            layers: vec![],
-            undo_stack: vec![],
-            redo_stack: vec![],
-            stroke_cache: None,
-        })
+        Ok((pixels, layout, original))
     }
 
     fn from_resource(
@@ -1417,6 +1549,11 @@ impl TextureEditor {
         entries: &[usize],
         index: usize,
     ) -> Result<Self> {
+        let boundary = Self::entry_boundary(&file, entries, index)?;
+        Self::from_resource_with_boundary(source, header, file, entries, index, boundary)
+    }
+
+    fn entry_boundary(file: &Resource, entries: &[usize], index: usize) -> Result<usize> {
         let b = file.buffers();
         ensure!(!entries.is_empty(), "Empty texture dictionary");
         let descriptor = *entries.get(index).context("Texture entry does not exist")?;
@@ -1442,14 +1579,22 @@ impl TextureEditor {
                 texture_layout(&b, other, at, pixels)?;
             }
         }
-        Self::from_resource_with_boundary(source, header, file, entries, index, boundary)
+        Ok(boundary)
     }
 
     pub fn original(&self) -> RgbaImage {
         self.original.clone()
     }
     pub fn image(&self) -> RgbaImage {
-        self.composite_layers(&self.layers).0
+        self.composite_layers(&self.layers, None).0
+    }
+
+    pub(crate) fn try_image(&self) -> Result<RgbaImage> {
+        let cancel = crate::progress::Cancellation::current();
+        let (image, _) = self.composite_layers(&self.layers, cancel.as_ref());
+        // A cancelled stroke may have left a partial composite. Never expose it.
+        crate::progress::checkpoint()?;
+        Ok(image)
     }
 
     /// Incrementally composites the active stroke onto the cached pre-stroke
@@ -1481,9 +1626,9 @@ impl TextureEditor {
             .as_ref()
             .is_some_and(|c| c.layer_index == last_idx && points.len() >= c.points_drawn);
         if !reuse {
-            let (composite, base) = self.composite_layers(&self.layers[..last_idx]);
+            let (composite, base) = self.composite_layers(&self.layers[..last_idx], None);
             let (w, h) = composite.dimensions();
-            let covered = (color[3] < 255).then(|| vec![false; (w * h) as usize]);
+            let covered = (color[3] < 255).then(|| vec![0; (w as usize * h as usize).div_ceil(64)]);
             self.stroke_cache = Some(StrokeCache {
                 layer_index: last_idx,
                 points_drawn: 0,
@@ -1505,14 +1650,22 @@ impl TextureEditor {
                     .is_none()
                     .then_some(cache.resized_base.as_ref().unwrap_or(&self.original)),
                 &mut cache.covered,
+                None,
             );
             cache.points_drawn = points.len();
         }
         (cache.composite.clone(), alpha_changed)
     }
 
-    fn composite_layers(&self, layers: &[TextureLayer]) -> (RgbaImage, Option<RgbaImage>) {
-        let mut img = self.original.clone();
+    fn composite_layers(
+        &self,
+        layers: &[TextureLayer],
+        cancel: Option<&crate::progress::Cancellation>,
+    ) -> (RgbaImage, Option<RgbaImage>) {
+        use std::borrow::Cow;
+        // A reduction or opaque replacement can consume a borrowed source.
+        // Materialize a writable copy only when a layer actually edits pixels.
+        let mut img = Cow::Borrowed(&self.original);
         // Restore strokes can borrow the original until a visible reduction changes its size.
         let mut base = None;
         let restoring = self
@@ -1523,6 +1676,9 @@ impl TextureEditor {
             .iter()
             .filter(|layer| layer.visible && layer.opacity > 0)
         {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                break;
+            }
             match layer.operation {
                 Layer::Replacement(ref replacement) => {
                     let replacement = if replacement.dimensions() == img.dimensions() {
@@ -1536,10 +1692,12 @@ impl TextureEditor {
                         ))
                     };
                     if layer.opacity == 255 {
-                        img = replacement.into_owned();
+                        img = replacement;
                     } else {
                         let opacity = u16::from(layer.opacity);
-                        for (pixel, replacement) in img.pixels_mut().zip(replacement.pixels()) {
+                        for (pixel, replacement) in
+                            img.to_mut().pixels_mut().zip(replacement.pixels())
+                        {
                             for (original, edited) in pixel.0.iter_mut().zip(replacement.0) {
                                 *original = ((u16::from(*original) * (255 - opacity)
                                     + u16::from(edited) * opacity
@@ -1558,29 +1716,30 @@ impl TextureEditor {
                             Triangle,
                         ));
                     }
-                    img = resize(
-                        &img,
+                    img = Cow::Owned(resize(
+                        img.as_ref(),
                         (img.width() / 2).max(1),
                         (img.height() / 2).max(1),
                         Triangle,
-                    )
+                    ))
                 }
                 Layer::Stroke(ref points, radius, Some(mut color)) => {
                     color[3] = ((u16::from(color[3]) * u16::from(layer.opacity) + 127) / 255) as u8;
-                    draw_stroke(&mut img, points, radius, color, None);
+                    draw_stroke(img.to_mut(), points, radius, color, None, cancel);
                 }
                 Layer::Stroke(ref points, radius, None) => {
                     draw_stroke(
-                        &mut img,
+                        img.to_mut(),
                         points,
                         radius,
                         [0, 0, 0, layer.opacity],
                         Some(base.as_ref().unwrap_or(&self.original)),
+                        cancel,
                     );
                 }
             }
         }
-        (img, base)
+        (img.into_owned(), base)
     }
 
     pub fn layers(&self) -> &[TextureLayer] {
@@ -1610,41 +1769,41 @@ impl TextureEditor {
     }
 
     pub fn set_layer_name(&mut self, index: usize, name: String) -> bool {
-        if self
-            .layers
-            .get(index)
-            .is_none_or(|layer| layer.name == name)
-        {
-            return false;
-        }
-        self.record_edit();
-        self.layers[index].name = name;
-        true
+        self.set_layer(index, Some(name), None, None)
     }
 
     pub fn set_layer_visible(&mut self, index: usize, visible: bool) -> bool {
-        if self
-            .layers
-            .get(index)
-            .is_none_or(|layer| layer.visible == visible)
-        {
-            return false;
-        }
-        self.record_edit();
-        self.layers[index].visible = visible;
-        true
+        self.set_layer(index, None, Some(visible), None)
     }
 
     pub fn set_layer_opacity(&mut self, index: usize, opacity: u8) -> bool {
-        if self
-            .layers
-            .get(index)
-            .is_none_or(|layer| !layer.supports_opacity() || layer.opacity == opacity)
+        self.set_layer(index, None, None, Some(opacity))
+    }
+
+    pub(crate) fn set_layer(
+        &mut self,
+        index: usize,
+        name: Option<String>,
+        visible: Option<bool>,
+        opacity: Option<u8>,
+    ) -> bool {
+        let Some(layer) = self.layers.get(index) else {
+            return false;
+        };
+        if (opacity.is_some() && !layer.supports_opacity())
+            || (name.as_ref().is_none_or(|n| n == &layer.name)
+                && visible.is_none_or(|v| v == layer.visible)
+                && opacity.is_none_or(|v| v == layer.opacity))
         {
             return false;
         }
         self.record_edit();
-        self.layers[index].opacity = opacity;
+        let layer = &mut self.layers[index];
+        if let Some(name) = name {
+            layer.name = name;
+        }
+        layer.visible = visible.unwrap_or(layer.visible);
+        layer.opacity = opacity.unwrap_or(layer.opacity);
         true
     }
 
@@ -1802,10 +1961,15 @@ impl TextureEditor {
         limits.max_image_width = Some(w);
         limits.max_image_height = Some(h);
         reader.limits(limits);
-        let img = reader.decode()?.into_rgba8();
+        let img = reader
+            .decode()
+            .with_context(|| format!("Choose a valid {w}×{h} PNG to match this layer."))?
+            .into_rgba8();
         ensure!(
             img.dimensions() == (w, h),
-            "PNG dimensions must match current texture"
+            "Expected a {w}×{h} PNG. Found {}×{}.",
+            img.width(),
+            img.height()
         );
         Ok(img)
     }
@@ -1926,10 +2090,12 @@ impl TextureEditor {
             "Choose a PNG, JPEG or DDS file."
         );
         let mut signature = [0; 8];
-        fs::File::open(path)?.read_exact(&mut signature)?;
+        fs::File::open(path)?
+            .read_exact(&mut signature)
+            .context("Incomplete image. Finish saving the file, then try again.")?;
         ensure!(
-            image::guess_format(&signature)? == format,
-            "Image contents do not match the filename."
+            image::guess_format(&signature).ok() == Some(format),
+            "Image contents do not match the filename. Choose a valid PNG, JPEG or DDS."
         );
         Ok(format)
     }
@@ -1988,6 +2154,7 @@ impl TextureEditor {
     }
     /// Exports the saved source pixels and mip levels without applying editor layers.
     pub fn export_dds(&self, path: &Path) -> Result<DdsExport> {
+        self.check_export_path(path)?;
         let entries = dictionary_entries(&self.file, &self.header, &self.source)?;
         dds::export(&self.file, &entries, self.descriptor, path)
     }
@@ -2006,15 +2173,24 @@ impl TextureEditor {
                 .is_some_and(|e| e.eq_ignore_ascii_case("png")),
             "Choose a PNG path"
         );
+        self.check_export_path(path)?;
         let mut out = tempfile::NamedTempFile::new_in(
             path.parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),
         )?;
-        self.image().write_to(&mut out, image::ImageFormat::Png)?;
+        if self.layers.is_empty() {
+            self.original.write_to(&mut out, image::ImageFormat::Png)?;
+        } else {
+            self.try_image()?.write_to(&mut out, image::ImageFormat::Png)?;
+        }
         out.persist(path)?;
         Ok(())
     }
+    pub(crate) fn source_stem(&self) -> std::borrow::Cow<'_, str> {
+        self.source.file_stem().unwrap_or_default().to_string_lossy()
+    }
+
     pub fn is_embedded(&self) -> bool {
         is_ydd(&self.source)
     }
@@ -2024,8 +2200,6 @@ impl TextureEditor {
             path.canonicalize().ok().as_ref() != Some(&self.source),
             "Save to a copy to preserve the original"
         );
-        let mut data = self.file.0.clone();
-        self.apply_edits(&mut data)?;
         if self.is_embedded() {
             ensure!(is_ydd(path), "Choose a new .ydd file");
         } else {
@@ -2034,6 +2208,10 @@ impl TextureEditor {
                     .is_some_and(|e| e.eq_ignore_ascii_case("ytd")),
                 "Choose a new .ytd file"
             );
+        }
+        let mut data = std::borrow::Cow::Borrowed(&self.file.0);
+        if self.layers.iter().any(|l| l.visible && l.opacity > 0) {
+            self.apply_edits(data.to_mut())?;
         }
         write_resource_file(path, &self.header, &data)?.persist_noclobber(path)?;
         Ok(())
@@ -2071,7 +2249,7 @@ impl TextureEditor {
             .iter()
             .any(|layer| layer.visible && layer.opacity > 0)
         {
-            let mut img = self.image();
+            let mut img = self.try_image()?;
             if img == self.original {
                 return Ok(());
             }
@@ -2123,16 +2301,41 @@ impl TextureEditor {
     }
 }
 
+#[test]
+fn cancelled_strokes_do_not_return_partial_images() {
+    let cancel = crate::progress::Cancellation::default();
+    cancel.cancel();
+    let mut img = RgbaImage::new(64, 64);
+    let points = [[0.25, 0.5], [0.75, 0.5]];
+    draw_stroke(&mut img, &points, 4096, [255; 4], None, Some(&cancel));
+    assert!(img.pixels().all(|pixel| pixel.0 == [0; 4]));
+    let mut editor = TextureEditor::for_test("original.ytd", img);
+    editor.paint(points[0], 4096, [255; 4]);
+    assert!(crate::progress::with_cancellation(Some(cancel), || editor.try_image()).is_err());
+    assert_eq!(editor.image()[(0, 0)].0, [255; 4]);
+}
+
+#[test]
+fn translucent_stroke_covers_each_pixel_once_across_word_boundaries() {
+    let mut img = RgbaImage::new(65, 1);
+    let points = [[0.95, 0.0], [0.99, 0.0], [0.95, 0.0]];
+    draw_stroke(&mut img, &points, 5, [255, 0, 0, 127], None, None);
+    assert_eq!(img[(63, 0)][3], 127);
+    assert_eq!(img[(64, 0)][3], 127);
+}
+
 fn draw_stroke(
     img: &mut RgbaImage,
     points: &[[f32; 2]],
     radius: u32,
     color: [u8; 4],
     base: Option<&RgbaImage>,
+    cancel: Option<&crate::progress::Cancellation>,
 ) {
     let (w, h) = img.dimensions();
-    let mut covered = (points.len() > 1 && color[3] < 255).then(|| vec![false; (w * h) as usize]);
-    draw_stroke_segment(img, points, 0, radius, color, base, &mut covered);
+    let mut covered = (points.len() > 1 && color[3] < 255)
+        .then(|| vec![0; (w as usize * h as usize).div_ceil(64)]);
+    draw_stroke_segment(img, points, 0, radius, color, base, &mut covered, cancel);
 }
 
 fn draw_stroke_segment(
@@ -2142,7 +2345,8 @@ fn draw_stroke_segment(
     radius: u32,
     color: [u8; 4],
     base: Option<&RgbaImage>,
-    covered: &mut Option<Vec<bool>>,
+    covered: &mut Option<Vec<u64>>,
+    cancel: Option<&crate::progress::Cancellation>,
 ) -> bool {
     if color[3] == 0 || start_index >= points.len() {
         return false;
@@ -2159,13 +2363,19 @@ fn draw_stroke_segment(
     let mut alpha_changed = false;
     let mut dab = |[x, y]: [i64; 2]| {
         for j in (y - radius).max(0)..=(y + radius).min(i64::from(h) - 1) {
+            if j % 64 == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
+                return;
+            }
             let span = ((radius * radius - (j - y).pow(2)) as f64).sqrt() as i64;
             for i in (x - span).max(0)..=(x + span).min(i64::from(w) - 1) {
                 if let Some(covered) = covered.as_mut() {
                     let index = j as usize * w as usize + i as usize;
-                    if std::mem::replace(&mut covered[index], true) {
+                    let word = &mut covered[index / 64];
+                    let mask = 1u64 << (index % 64);
+                    if *word & mask != 0 {
                         continue;
                     }
+                    *word |= mask;
                 }
                 let pixel = img.get_pixel_mut(i as u32, j as u32);
                 let previous_alpha = pixel[3];
@@ -2192,6 +2402,9 @@ fn draw_stroke_segment(
         .and_then(|i| points.get(i).copied())
         .filter(|p| p[0].is_finite());
     for &point in &points[start_index..] {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            break;
+        }
         if !point[0].is_finite() {
             previous = None;
             continue;
@@ -2499,6 +2712,7 @@ mod tests {
             ],
             2,
             [255, 0, 0, 128],
+            None,
             None,
         );
         assert!((6..=28).all(|x| image[(x, 16)] == Rgba([255, 0, 0, 128])));

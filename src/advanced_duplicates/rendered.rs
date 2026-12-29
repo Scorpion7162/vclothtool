@@ -10,7 +10,33 @@ const TOLERANCE: f32 = 0.012;
 
 struct Sample {
     bounds: [f32; 6],
-    views: Vec<Vec<[u8; 4]>>,
+    views: Vec<View>,
+}
+
+struct View {
+    cells: Vec<[u8; 4]>,
+    totals: [u32; 4],
+}
+
+impl View {
+    fn new(cells: Vec<[u8; 4]>) -> Self {
+        let mut totals = [0; 4];
+        for cell in &cells {
+            for (sum, &value) in totals.iter_mut().zip(cell) {
+                *sum += u32::from(value);
+            }
+        }
+        Self { cells, totals }
+    }
+
+    fn possible_match(&self, other: &Self) -> bool {
+        // For each cell 2*max(a,b) = a+b+|a-b|. A match requires
+        // silhouette <= 0.12*covered, so covered <= (A+B)/1.88.
+        // Differences of totals lower-bound the full absolute errors.
+        let [r, g, b, alpha] = std::array::from_fn(|i| self.totals[i].abs_diff(other.totals[i]));
+        let max_covered = (self.totals[3] + other.totals[3]) * 100 / 188;
+        alpha * 100 <= max_covered * 12 && (r + g + b) * 100 <= max_covered * 3 * 12
+    }
 }
 
 impl Sample {
@@ -31,12 +57,12 @@ impl Sample {
                     *sum += u32::from(value);
                 }
             }
-            views.push(
+            views.push(View::new(
                 cells
                     .into_iter()
                     .map(|cell| cell.map(|v| (v / (CELL * CELL) as u32) as u8))
                     .collect(),
-            );
+            ));
         }
         ensure!(visible >= 255 * 8, "No visible garment");
         Ok(Self {
@@ -55,9 +81,13 @@ impl Sample {
         {
             return false;
         }
-        self.views.iter().zip(&other.views).all(|(a, b)| {
+        let mut views = self.views.iter().zip(&other.views);
+        if !views.clone().all(|(a, b)| a.possible_match(b)) {
+            return false;
+        }
+        views.all(|(a, b)| {
             let (mut covered, mut silhouette, mut colour) = (0u32, 0u32, 0u32);
-            for (left, right) in a.iter().zip(b) {
+            for (left, right) in a.cells.iter().zip(&b.cells) {
                 covered += u32::from(left[3].max(right[3]));
                 silhouette += u32::from(left[3].abs_diff(right[3]));
                 for i in 0..3 {
@@ -134,6 +164,7 @@ impl Cluster {
             Detail {
                 label: format!("{examples} · review only"),
                 variations: self.variations,
+                examples: Vec::new(),
             },
         ))
     }
@@ -214,6 +245,15 @@ mod tests {
     use super::*;
     use crate::preview::legacy_mesh::synth::build_synthetic_ydd;
 
+    #[test]
+    fn summary_accepts_matches_at_the_exact_silhouette_and_colour_limits() {
+        let a = View::new(vec![[0, 0, 0, 88], [0, 0, 0, 100]]);
+        let b = View::new(vec![[12, 12, 12, 100], [12, 12, 12, 88]]);
+        assert!(a.possible_match(&b));
+        let c = View::new(vec![[13, 12, 12, 100], [12, 12, 12, 88]]);
+        assert!(!a.possible_match(&c));
+    }
+
     #[cfg(feature = "ui-tests")]
     #[gpui::test]
     fn stepping_looks_updates_the_viewer_and_both_browser_tiles(cx: &mut gpui::TestAppContext) {
@@ -232,6 +272,7 @@ mod tests {
                 .map(|variations| Detail {
                     label: "Match".into(),
                     variations,
+                    examples: Vec::new(),
                 })
                 .collect();
             for (previous, first, second) in [(false, 2, 0), (true, 1, 2), (true, 2, 0)] {

@@ -214,7 +214,7 @@ pub fn interrupted(dir: &Path) -> Option<(usize, Vec<PathBuf>)> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Report {
+pub(crate) struct Report {
     version: String,
     os: String,
     architecture: String,
@@ -252,6 +252,10 @@ pub fn export_report(source: &Path, output: &Path) -> Result<()> {
             .is_some_and(|e| e.eq_ignore_ascii_case("json")),
         "Use a .json filename."
     );
+    checked_crash_report(source)?.write(output)
+}
+
+pub(crate) fn checked_crash_report(source: &Path) -> Result<Report> {
     let report: Report = serde_json::from_reader(BufReader::new(
         File::open(source)
             .context("No crash report available")?
@@ -264,7 +268,7 @@ pub fn export_report(source: &Path, output: &Path) -> Result<()> {
             && current.architecture == report.architecture,
         "No crash report for this build."
     );
-    current.write(output)
+    Ok(current)
 }
 
 #[cfg(test)]

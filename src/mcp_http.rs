@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
-    io::Read,
+    io::{self, Read, Write},
     net::{SocketAddr, TcpListener},
     sync::{
         Arc, Mutex,
@@ -15,16 +15,24 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use uuid::Uuid;
 
 const MAX_BODY: u64 = 65_536;
+const ACTIVE_CALLS: usize = 4;
 
 pub struct LocalServer {
     server: Arc<Server>,
     address: SocketAddr,
     token: String,
     stopping: Arc<AtomicBool>,
+    desktop: crate::mcp::desktop::Connection,
+    requests: crate::mcp::Requests,
 }
 
 impl LocalServer {
+    #[cfg(test)]
     pub fn start() -> Result<Self> {
+        Self::start_with_desktop(async_channel::bounded(1).0)
+    }
+
+    pub fn start_with_desktop(desktop: crate::mcp::desktop::Connection) -> Result<Self> {
         let socket = TcpListener::bind(("127.0.0.1", 0)).context("Binding local MCP")?;
         let address = socket.local_addr()?;
         let server = Arc::new(
@@ -37,14 +45,19 @@ impl LocalServer {
         let write_lock = Arc::new(Mutex::new(()));
         let (send, receive) = mpsc::sync_channel::<Request>(16);
         let receive = Arc::new(Mutex::new(receive));
-        for worker_id in 0..4 {
+        let requests = crate::mcp::Requests::default();
+        // Keep one worker available for cancellation even when all writes queue.
+        for worker_id in 0..=ACTIVE_CALLS {
+            let worker_requests = requests.clone();
             let worker_stopping = stopping.clone();
             let worker_auth = authorization.clone();
             let worker_rx = receive.clone();
             let worker_write = write_lock.clone();
+            let connection = desktop.clone();
             thread::Builder::new()
                 .name(format!("mcp-worker-{worker_id}"))
                 .spawn(move || {
+                    crate::mcp::desktop::bind(connection);
                     loop {
                         let request = {
                             let Ok(rx) = worker_rx.lock() else { break };
@@ -60,6 +73,7 @@ impl LocalServer {
                             &worker_auth,
                             &worker_stopping,
                             &worker_write,
+                            &worker_requests,
                         );
                     }
                 })?;
@@ -91,6 +105,8 @@ impl LocalServer {
             address,
             token,
             stopping,
+            desktop,
+            requests,
         })
     }
 
@@ -106,6 +122,8 @@ impl LocalServer {
 impl Drop for LocalServer {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        self.requests.stop();
+        self.desktop.close();
         self.server.unblock();
     }
 }
@@ -128,12 +146,22 @@ fn acquire_write<'a>(
     (!stopping.load(Ordering::Acquire)).then_some(guard)
 }
 
+// tiny_http buffers small response bodies. Flush each SSE chunk immediately.
+fn event(writer: &mut impl Write, message: &Value) -> io::Result<()> {
+    let body = serde_json::to_vec(message)?;
+    write!(writer, "{:x}\r\ndata: ", body.len() + 8)?;
+    writer.write_all(&body)?;
+    writer.write_all(b"\n\n\r\n")?;
+    writer.flush()
+}
+
 fn handle(
     mut request: Request,
     port: u16,
     authorization: &str,
     stopping: &AtomicBool,
     write_lock: &Mutex<()>,
+    requests: &crate::mcp::Requests,
 ) {
     let host = single_header(&request, "Host");
     if request
@@ -175,17 +203,44 @@ fn handle(
         return;
     }
     let reply = match serde_json::from_slice::<Value>(&body) {
-        Ok(value) => {
-            if crate::mcp::is_read_only_request(&value) {
-                crate::mcp::respond(&value)
-            } else {
-                let Some(_guard) = acquire_write(write_lock, stopping) else {
+        Ok(value) => match requests.register(&value, ACTIVE_CALLS) {
+            Err(reply) => Some(reply),
+            Ok(None) => crate::mcp::respond(&value),
+            Ok(Some(pending)) => {
+                let _guard = if crate::mcp::is_read_only_request(&value) {
+                    None
+                } else {
+                    let Some(guard) = acquire_write(write_lock, stopping) else {
+                        let _ = request.respond(Response::empty(503));
+                        return;
+                    };
+                    Some(guard)
+                };
+                if stopping.load(Ordering::Acquire) {
                     let _ = request.respond(Response::empty(503));
                     return;
-                };
-                crate::mcp::respond(&value)
+                }
+                if crate::mcp::progress_token(&value).is_some()
+                    && single_header(&request, "Accept").is_some_and(|s| {
+                        s.split(',')
+                            .any(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+                    })
+                {
+                    let mut writer = request.into_writer();
+                    if writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\n\r\n").is_err() {
+                        return;
+                    }
+                    let reply =
+                        pending.run(&value, Some(|message: &Value| event(&mut writer, message)));
+                    drop(_guard);
+                    if event(&mut writer, &reply).is_ok() {
+                        let _ = writer.write_all(b"0\r\n\r\n").and_then(|_| writer.flush());
+                    }
+                    return;
+                }
+                Some(pending.run(&value, None::<fn(&Value) -> io::Result<()>>))
             }
-        }
+        },
         Err(_) => {
             Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}))
         }
@@ -201,7 +256,7 @@ fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, net::TcpStream, time::Duration};
+    use std::{net::TcpStream, time::Duration};
 
     fn request(server: &LocalServer, headers: &[(&str, &str)], body: &str) -> Result<String> {
         let mut socket = TcpStream::connect(server.address)?;
@@ -238,6 +293,60 @@ mod tests {
             drop(active);
             assert!(!queued.join().unwrap());
         });
+    }
+
+    #[test]
+    fn live_catalog_is_scoped_to_its_window() -> Result<()> {
+        let (send, receive) = async_channel::bounded(1);
+        let server = LocalServer::start_with_desktop(send)?;
+        let authorization = format!("Bearer {}", server.token());
+        let auth = [("Authorization", authorization.as_str())];
+        let list = r#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#;
+        let catalog = request(&server, &auth, list)?;
+        assert!(catalog.contains("\"control_desktop\""));
+        assert!(catalog.contains("\"desktop_state\""));
+        assert!(catalog.contains("\"preview_desktop\""));
+        let invalid = r#"{"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"control_desktop","arguments":{"action":"undo"}}}"#;
+        assert!(request(&server, &auth, invalid)?.contains("expected_revision"));
+        assert!(receive.is_empty());
+        drop(server);
+        assert!(receive.is_closed());
+        Ok(())
+    }
+
+    #[test]
+    fn sse_progress_is_opt_in_and_finishes_with_a_response() -> Result<()> {
+        let server = LocalServer::start()?;
+        let auth = format!("Bearer {}", server.token());
+        let body = r#"{"id":"test","method":"tools/call","params":{"name":"get_diagnostics","arguments":{},"_meta":{"progressToken":0}}}"#;
+        let json = request(&server, &[("Authorization", &auth)], body)?;
+        assert!(json.contains("application/json"));
+        assert!(!json.contains("notifications/progress"));
+        let reply = request(
+            &server,
+            &[
+                ("Authorization", &auth),
+                ("Accept", "application/json, text/event-stream"),
+            ],
+            body,
+        )?;
+        assert!(reply.contains("text/event-stream"));
+        let mut body = reply.split_once("\r\n\r\n").unwrap().1;
+        let mut events = Vec::new();
+        while body != "0\r\n\r\n" {
+            let (length, chunk) = body.split_once("\r\n").unwrap();
+            let (event, rest) = chunk.split_at(usize::from_str_radix(length, 16)?);
+            events.push(serde_json::from_str::<Value>(
+                event.strip_prefix("data: ").unwrap(),
+            )?);
+            body = rest.strip_prefix("\r\n").unwrap();
+        }
+        assert_eq!(events[0]["method"], "notifications/progress");
+        assert_eq!(events[0]["params"]["progressToken"], 0);
+        let result = events.last().unwrap();
+        assert_eq!(result["id"], "test");
+        assert_ne!(result["result"]["isError"], true);
+        Ok(())
     }
 
     #[test]

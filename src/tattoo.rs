@@ -220,6 +220,42 @@ impl Default for TattooSpec {
 }
 
 impl TattooSpec {
+    pub(crate) fn validate_placement(&self) -> Result<()> {
+        ensure!(
+            self.position.iter().all(|v| (0. ..=1.).contains(v)),
+            "Tattoo position must be within 0–1"
+        );
+        ensure!(
+            self.scale.iter().all(|v| *v > 0. && *v <= 1.),
+            "Tattoo scale must be greater than 0 and at most 1"
+        );
+        ensure!(self.rotation.is_finite(), "Invalid tattoo rotation");
+        Ok(())
+    }
+
+    pub(crate) fn saved_index(&self, designs: &[Design]) -> Option<usize> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let collection = self.collection_name();
+        designs.iter().position(|d| {
+            d.spec.name.trim().eq_ignore_ascii_case(name)
+                && d.spec.collection_name().eq_ignore_ascii_case(&collection)
+        })
+    }
+
+    // A new PNG can reuse placement and shop options, but has no imported identity.
+    pub(crate) fn reset_artwork(&mut self) {
+        self.name.clear();
+        self.shop_id = None;
+        self.labels.clear();
+        self.source_preset = None;
+        self.dictionary = None;
+        self.durty_facing = None;
+        self.durty_update_group = None;
+    }
+
     pub fn cycle_facing(&mut self) {
         self.facing = match self.facing.as_deref() {
             None => Some("TATTOO_FRONT".into()),
@@ -329,15 +365,7 @@ fn overlay(spec: &TattooSpec, name: &str, texture: &str, asset: &str) -> Result<
                 .all(|ch| ch.is_ascii_alphanumeric() || b"_.-^@".contains(&ch)),
         "The template entry must have a texture name"
     );
-    ensure!(
-        spec.position.iter().all(|v| (0. ..=1.).contains(v)),
-        "Tattoo position must be within 0–1"
-    );
-    ensure!(
-        spec.scale.iter().all(|v| *v > 0. && *v <= 1.),
-        "Tattoo scale must be greater than 0 and at most 1"
-    );
-    ensure!(spec.rotation.is_finite(), "Invalid tattoo rotation");
+    spec.validate_placement()?;
     for token in [spec.facing.as_deref(), spec.update_group.as_deref()]
         .into_iter()
         .flatten()
@@ -599,17 +627,29 @@ do
         writeln!(out,r#"        {{ name = "{key}", label = "{escaped}", hashMale = "{male}", hashFemale = "{female}", zone = "{}", collection = "{collection}" }},"#,spec.zone.game_name()).unwrap();
     }
     out.push_str(r#"    }
+    local seen = {}
+    local function identity(t)
+        if type(t.collection) == "string" and type(t.hashMale) == "string" and type(t.hashFemale) == "string" then
+            return string.format("%q%q%q", t.collection, t.hashMale, t.hashFemale)
+        end
+    end
     for _, tattoo in ipairs(additions) do
         local zone = Config.Tattoos[tattoo.zone] or {}
         Config.Tattoos[tattoo.zone] = zone
-        local found = false
-        for _, existing in ipairs(zone) do
-            if existing.collection == tattoo.collection and existing.hashMale == tattoo.hashMale and existing.hashFemale == tattoo.hashFemale then
-                found = true
-                break
+        local keys = seen[zone]
+        if not keys then
+            keys = {}
+            seen[zone] = keys
+            for _, existing in ipairs(zone) do
+                local key = identity(existing)
+                if key then keys[key] = true end
             end
         end
-        if not found then zone[#zone + 1] = tattoo end
+        local key = identity(tattoo)
+        if not keys[key] then
+            zone[#zone + 1] = tattoo
+            keys[key] = true
+        end
     end
 end
 "#);
@@ -619,15 +659,23 @@ end
     for _, category in pairs(Config.TattooCategories) do
         categories[category.value] = true
     end
+    local seen = {}
     for _, entry in ipairs(additions) do
         local key = entry.value
         local list = Config.TattooList[key] or {}
         Config.TattooList[key] = list
-        local found = false
-        for _, existing in ipairs(list) do
-            if existing.nameHash == entry.item.nameHash then found = true break end
+        local names = seen[list]
+        if not names then
+            names = {}
+            seen[list] = names
+            for _, existing in ipairs(list) do
+                if type(existing.nameHash) == "string" then names[existing.nameHash] = true end
+            end
         end
-        if not found then table.insert(list, entry.item) end
+        if not names[entry.item.nameHash] then
+            table.insert(list, entry.item)
+            names[entry.item.nameHash] = true
+        end
         if not categories[key] then
             table.insert(Config.TattooCategories, {name = entry.name, value = key})
             categories[key] = true
@@ -839,13 +887,12 @@ pub(crate) fn import_folder(
     let mut all = current.to_vec();
     for (idx, file) in files.iter().enumerate() {
         let mut spec = defaults.clone();
+        spec.reset_artwork();
         spec.name = file
             .file_stem()
             .and_then(|n| n.to_str())
             .context("Invalid PNG filename")?
             .to_ascii_lowercase();
-        spec.shop_id = None;
-        spec.labels.clear();
         let mut gender = None;
         let mut zone = None;
         for part in file
@@ -932,7 +979,15 @@ fn folder_placement_and_duplicates() -> Result<()> {
         image::Rgba([20, 20, 20, if x < 16 { 255 } else { 0 }])
     });
     image.save(dir.join("wave.png"))?;
-    let defaults = TattooSpec::default();
+    let defaults = TattooSpec {
+        name: "old".into(),
+        dictionary: Some("original".into()),
+        source_preset: Some("Old".into()),
+        durty_facing: Some(42),
+        durty_update_group: Some(10),
+        shop_id: Some(123456),
+        ..Default::default()
+    };
     let (import, _tmp) = import_folder(root.path(), &defaults, &[])?;
     let mut project = crate::project::Project {
         tattoo_outputs: Outputs([Output::Esx].into()),
@@ -944,6 +999,15 @@ fn folder_placement_and_duplicates() -> Result<()> {
     assert!(project.tattoos_dump);
     assert!(project.tattoos[0].spec.female);
     assert_eq!(project.tattoos[0].spec.zone, TattooZone::LeftArm);
+    let mut draft = project.tattoos[0].spec.clone();
+    assert!(draft.dictionary.is_none() && draft.source_preset.is_none());
+    assert!(draft.durty_facing.is_none() && draft.durty_update_group.is_none());
+    assert!(draft.shop_id.is_none());
+    assert_eq!(asset_names(&project.tattoos)?, ["wave"]);
+    draft.name = " WAVE ".into();
+    assert_eq!(draft.saved_index(&project.tattoos), Some(0));
+    draft.collection = Some("other".into());
+    assert_eq!(draft.saved_index(&project.tattoos), None);
     validate(&project.tattoos[0])?;
     assert!(import_folder(root.path(), &defaults, &project.tattoos).is_err());
     image.save(root.path().join("Wave.PNG"))?;
@@ -1044,6 +1108,7 @@ pub fn build_selected(designs: &[Design], destination: &Path, outputs: &Outputs)
     let mut keys = std::collections::BTreeSet::new();
     let mut collections = std::collections::BTreeMap::<String, (String, String)>::new();
     for (index, d) in designs.iter().enumerate() {
+        crate::progress::checkpoint()?;
         crate::progress::report(format_args!(
             "Encoding tattoo {} of {}",
             index + 1,
@@ -1226,6 +1291,7 @@ fn encode(
     drop(original);
     drop(image);
     editor.save(&dictionary)?;
+    drop(editor);
     let saved = TextureEditor::open_entry(&dictionary, entry)?.original();
     ensure!(
         saved.pixels().any(|pixel| pixel.0[3] < 255) && saved.pixels().any(|pixel| pixel.0[3] > 0),

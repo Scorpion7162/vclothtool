@@ -1,32 +1,42 @@
 use crate::project;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
-    fs, io,
-    path::PathBuf,
+    fs,
+    path::{Path, PathBuf},
 };
 
-fn normalized(
-    mut p: project::Project,
-    hashes: &mut HashMap<PathBuf, PathBuf>,
-) -> Result<project::Project> {
-    p.map_assets(|path| {
-        crate::progress::checkpoint()?;
-        if let Some(hash) = hashes.get(path) {
-            return Ok(hash.clone());
-        }
-        let mut hash = Sha256::new();
-        io::copy(&mut fs::File::open(path)?, &mut hash)?;
-        let digest = PathBuf::from(format!("sha256:{:x}", hash.finalize()));
-        // Millions of unique texture paths would otherwise outlive their page.
+fn asset_digest(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    crate::progress::copy(fs::File::open(path)?, &mut hash)?;
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
+
+fn cached_digest<'a>(name: &str, hashes: &'a mut HashMap<PathBuf, String>) -> Result<&'a str> {
+    crate::progress::checkpoint()?;
+    let path = Path::new(name);
+    // Millions of unique texture paths would otherwise outlive their page.
+    if !hashes.contains_key(path) {
+        let digest = asset_digest(path).with_context(|| format!("Asset {name}"))?;
         if hashes.len() >= 8192 {
             hashes.clear();
         }
-        hashes.insert(path.to_owned(), digest.clone());
-        Ok(digest)
-    })?;
+        hashes.insert(path.to_owned(), digest);
+    }
+    Ok(&hashes[path])
+}
+
+fn normalized(
+    mut p: project::Project,
+    hashes: &mut HashMap<PathBuf, String>,
+) -> Result<project::Project> {
+    for name in p.asset_paths_mut() {
+        let hash = cached_digest(name, hashes)?;
+        name.clear();
+        name.push_str(hash);
+    }
     Ok(p)
 }
 
@@ -111,16 +121,14 @@ fn garments(
     out: &mut Page,
     a: &project::Project,
     b: &project::Project,
-    hashes: &mut HashMap<PathBuf, PathBuf>,
+    hashes: &mut HashMap<PathBuf, String>,
 ) -> Result<()> {
     let mut models = HashMap::new();
     for item in a.items.iter().chain(&b.items) {
         crate::progress::checkpoint()?;
         if let std::collections::hash_map::Entry::Vacant(entry) = models.entry(item.model.as_str())
         {
-            let mut hash = Sha256::new();
-            io::copy(&mut fs::File::open(&item.model)?, &mut hash)?;
-            entry.insert(format!("sha256:{:x}", hash.finalize()));
+            entry.insert(asset_digest(Path::new(&item.model))?);
         }
     }
     let item = |right: bool, i: usize| if right { &b.items[i] } else { &a.items[i] };
@@ -159,18 +167,26 @@ fn garments(
         {
             diff(out, &format!("{path}/@position"), &json!(i), &json!(j));
         }
+        // The model was checked above. Still read all other assets so an
+        // unchanged row cannot hide a missing texture or custom mask.
+        if let (Some(i), Some(j)) = (before_index, after_index)
+            && a.items[i] == b.items[j]
+        {
+            for name in project::item_asset_paths(&a.items[i]).skip(1) {
+                cached_digest(name, hashes)?;
+            }
+            continue;
+        }
         let mut record = |right: bool, idx: Option<usize>| -> Result<Value> {
             let Some(i) = idx else { return Ok(Value::Null) };
-            let row = item(right, i);
-            if hashes.len() >= 8192 {
-                hashes.clear();
+            let mut row = item(right, i).clone();
+            row.model = model(right, i).to_owned();
+            for name in project::item_paths(&mut row).skip(1) {
+                let digest = cached_digest(name, hashes)?;
+                name.clear();
+                name.push_str(digest);
             }
-            hashes.insert(PathBuf::from(&row.model), PathBuf::from(model(right, i)));
-            let one = project::Project {
-                items: vec![row.clone()],
-                ..Default::default()
-            };
-            Ok(serde_json::to_value(&normalized(one, hashes)?.items[0])?)
+            Ok(serde_json::to_value(row)?)
         };
         diff(
             out,
@@ -205,8 +221,8 @@ pub(crate) fn collect(
         ..Default::default()
     };
     let mut hashes = HashMap::new();
-    // Preserve the existing field order. Reuse map_assets on a single
-    // record so even a page near the end needs only one pair of JSON records.
+    // Validate both projects once. Normalize a single record at a time so
+    // even a page near the end needs only one pair of JSON records.
     a.validate_metadata()?;
     b.validate_metadata()?;
     diff(&mut out, "/addon", &json!(a.addon), &json!(b.addon));
@@ -407,6 +423,38 @@ pub(crate) fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_items_still_check_all_custom_mask_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let model = dir.path().join("shirt.ydd");
+        fs::write(&model, b"model")?;
+        let path = model.display().to_string();
+        let texture = dir.path().join("mask.ytd");
+        let mut p = project::Project::default();
+        p.items.push(crate::pack::Item {
+            model: path.clone(),
+            textures: vec![path.clone()],
+            physics: Some(path.clone()),
+            alternates: vec![path.clone()],
+            first_person_mask: Some(crate::pack::FirstPersonMask {
+                model: "mask".into(),
+                offset: [0.; 3],
+                custom: Some(crate::pack::FirstPersonMaskAssets {
+                    drawable: path.clone(),
+                    archetypes: path,
+                    texture: Some(texture.display().to_string()),
+                }),
+            }),
+            ..Default::default()
+        });
+        let names = p.asset_paths().cloned().collect::<Vec<_>>();
+        assert_eq!(names, p.asset_paths_mut().map(|s| s.clone()).collect::<Vec<_>>());
+        assert!(collect(&p, &p, 0, 1).is_err());
+        fs::write(texture, b"texture")?;
+        assert_eq!(collect(&p, &p, 0, 1)?.0, 0);
+        Ok(())
+    }
 
     #[test]
     fn detail_views_and_resource_cap_are_reported_on_their_own() -> Result<()> {

@@ -1,6 +1,38 @@
 use super::*;
 use catalog::series::{Review, Series};
 
+pub(super) fn label_field(
+    label: &'static str,
+    text: &str,
+    code: bool,
+    active: bool,
+    cx: &Context<Studio>,
+) -> Stateful<Div> {
+    div()
+        .id(("label-input", usize::from(code)))
+        .when(!active, |field| {
+            field.cursor_pointer().on_click(cx.listener(move |s, _, _, cx| {
+                s.act(Action::Tool(Tool::NameField(code)), cx)
+            }))
+        })
+        .accessible_name(label)
+        .accessible_value(text.to_owned())
+        .accessible_focused(active)
+        .on_accessible_value(cx.listener(move |s, text: &SharedString, _, cx| {
+            let Some(draft) = &mut s.tools.label else { return };
+            let Some(item) = s.p.items.get(s.index) else { return };
+            let previous = (draft.editing_code, draft.selected);
+            draft.focus(code);
+            if let Err(error) = draft.input(&item.labels, Some(text)) {
+                (draft.editing_code, draft.selected) = previous;
+                s.message = error.to_string();
+            } else if let Some(series) = &mut draft.series {
+                series.jump = None;
+            }
+            cx.notify();
+        }))
+}
+
 impl Studio {
     pub(super) fn rename_review(
         &self,
@@ -11,7 +43,9 @@ impl Studio {
         let range = series.visible();
         let total = series.rows.len();
         let action = |cmd| Action::Tool(Tool::ReviewName(cmd));
-        let button = |label, cmd| Self::button(label, action(cmd), false, cx);
+        let button = |label, name: &'static str, cmd| {
+            Self::button(label, action(cmd), false, cx).accessible_name(name)
+        };
         let prompt = series.jump.as_ref().map_or_else(
             || format!("{}–{} / {total}", range.start + 1, range.end),
             |digits| format!("Row {digits}▏"),
@@ -20,11 +54,27 @@ impl Studio {
             row()
                 .items_center()
                 .gap_1()
-                .child(button("|‹", Review::First))
-                .child(button("‹", Review::Previous))
+                .child(button("|‹", "First rename page", Review::First))
+                .child(button("‹", "Previous rename page", Review::Previous))
                 .child(
                     div()
                         .id("rename-range")
+                        .accessible_name(format!("Go to rename row, Ctrl+G. {prompt}"))
+                        .when_some(series.jump.as_ref(), |d, value| {
+                            d.accessible_name("Rename row number")
+                                .accessible_value(value.clone())
+                                .accessible_focused(true)
+                                .on_accessible_value(cx.listener(|s, text: &SharedString, _, cx| {
+                                    if let Some(jump) = s.tools.label.as_mut()
+                                        .and_then(|draft| draft.series.as_mut())
+                                        .and_then(|series| series.jump.as_mut())
+                                        && text.len() <= 9 && text.bytes().all(|b| b.is_ascii_digit())
+                                    {
+                                        text.as_str().clone_into(jump);
+                                        cx.notify();
+                                    }
+                                }))
+                        })
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -37,8 +87,8 @@ impl Studio {
                             s.act(Action::Tool(Tool::ReviewName(Review::Jump)), cx)
                         })),
                 )
-                .child(button("›", Review::Next))
-                .child(button("›|", Review::Last)),
+                .child(button("›", "Next rename page", Review::Next))
+                .child(button("›|", "Last rename page", Review::Last)),
         );
         let valid = draft.validate_series(total);
         for offset in range {
@@ -68,6 +118,8 @@ impl Studio {
             panel = panel.child(
                 row()
                     .id(("rename-row", offset))
+                    .accessible_name(format!("Rename row {}. {before} to {after}", offset + 1))
+                    .accessible_checked(rename)
                     .h(px(22.))
                     .gap_1()
                     .items_center()

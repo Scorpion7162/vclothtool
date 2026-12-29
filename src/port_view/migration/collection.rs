@@ -32,14 +32,17 @@ fn qualified(s: &str) -> bool {
 // A pack can itself have a suffix looking exactly like a full namespace.
 // Refuse ambiguous rows instead of preferring one possible interpretation.
 #[derive(Default)]
-pub(super) struct Names(BTreeSet<(&'static str, &'static str, String)>);
+pub(super) struct Names(Vec<(&'static str, &'static str, String)>);
 
 impl Names {
     pub(super) fn new(inv: &Inventory) -> Self {
         Self(
             inv.keys()
                 .filter(|id| qualified(&id.collection))
-                .map(|id| (id.gender, id.slot, id.collection.clone()))
+                .map(|id| (id.gender, id.slot, &id.collection))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|(g, s, name)| (g, s, name.clone()))
                 .collect(),
         )
     }
@@ -50,10 +53,9 @@ impl Names {
             return Ok((name, false));
         }
         ensure!(
-            !self
-                .0
-                .iter()
-                .any(|(g, s, n)| *g == gender && *s == slot && n == &name),
+            self.0
+                .binary_search_by(|(g, s, n)| (*g, *s, n.as_str()).cmp(&(gender, slot, name.as_str())))
+                .is_err(),
             "Ambiguous collection namespace"
         );
         let tail = name

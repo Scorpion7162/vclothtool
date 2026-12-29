@@ -1,13 +1,15 @@
 [package]
 name = "vclothtool"
-version = "0.1.127"
+version = "0.1.128"
 edition = "2024"
 
 [features]
 ui-tests = ["gpui/test-support"]
 
 [dependencies]
+async-channel = "2"
 rayon="1.12"
+regex="1"
 glob="0.3"
 tiny_http="0.12"
 base64="0.22"
@@ -29,6 +31,7 @@ md-5="0.10"
 roxmltree="0.20"
 quick-xml="0.41"
 zip={version="4",default-features=false,features=["deflate-flate2"]}
+unicode-segmentation="1"
 uuid={version="1",features=["v4"]}
 rmp = "0.8"
 lz4_flex = "0.13"

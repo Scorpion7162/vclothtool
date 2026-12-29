@@ -70,6 +70,9 @@ impl Choices {
     }
 
     pub(super) fn sync_merges(&mut self, r: &mut Report) {
+        // A replacement plan may have different linked files even if none
+        // of the user's decisions changed.
+        self.refresh(r);
         self.set(self.kept.iter().copied().collect(), true, true, r);
     }
 
@@ -79,16 +82,20 @@ impl Choices {
             if !seen.insert(i) {
                 continue;
             }
-            if keep {
-                self.kept.insert(i);
+            let changed = if keep {
+                self.kept.insert(i)
             } else {
-                self.kept.remove(&i);
+                self.kept.remove(&i)
+            };
+            if changed {
+                self.account(r, i, !keep, false);
+                self.account(r, i, keep, true);
             }
             if merge && let Some(peers) = self.peers.get(&i) {
                 pending.extend(peers);
             }
         }
-        self.refresh(r);
+        Self::savings(r);
     }
 
     fn refresh(&self, r: &mut Report) {
@@ -101,34 +108,56 @@ impl Choices {
         r.changed = 0;
         r.oversized_after = 0;
         r.incomplete_mips_after = 0;
-        for (i, f) in r.files.iter().enumerate() {
-            let keep = self.kept.contains(&i);
-            r.changed += usize::from(!keep && f.copy.is_some());
-            let disk = if keep { f.before_disk } else { f.after_disk };
-            r.after_disk += disk;
-            if self.linked[i] {
-                r.linked_disk_after += disk;
+        for i in 0..r.files.len() {
+            self.account(r, i, self.kept.contains(&i), true);
+        }
+        Self::savings(r);
+    }
+
+    // A checkbox changes only this resource and its merge peers. Use the
+    // same contributions for initial totals and later incremental updates.
+    fn account(&self, r: &mut Report, i: usize, keep: bool, add: bool) {
+        let f = &r.files[i];
+        let count = |total: &mut usize, value: bool| {
+            if add {
+                *total += usize::from(value);
+            } else {
+                *total -= usize::from(value);
             }
-            for m in &f.maps {
-                let ([w, h], levels, bytes) = if keep {
-                    (m.before, m.old_levels, m.old_bytes)
-                } else {
-                    (m.after, m.levels, m.bytes)
-                };
-                r.after_vram += bytes as u64;
-                if self.linked[i] {
-                    r.linked_vram_after += bytes as u64;
-                }
-                let oversized = usize::from(m.oversized && (keep || m.output.is_none()));
-                let incomplete = usize::from(u32::from(levels) < w.max(h).ilog2() + 1);
-                r.oversized_after += oversized;
-                r.incomplete_mips_after += incomplete;
-                if self.linked[i] {
-                    r.linked_oversized_after += oversized;
-                    r.linked_incomplete_mips_after += incomplete;
-                }
+        };
+        let bytes = |total: &mut u64, value: u64| {
+            if add {
+                *total += value;
+            } else {
+                *total -= value;
+            }
+        };
+        count(&mut r.changed, !keep && f.copy.is_some());
+        let disk = if keep { f.before_disk } else { f.after_disk };
+        bytes(&mut r.after_disk, disk);
+        if self.linked[i] {
+            bytes(&mut r.linked_disk_after, disk);
+        }
+        for m in &f.maps {
+            let ([w, h], levels, size) = if keep {
+                (m.before, m.old_levels, m.old_bytes)
+            } else {
+                (m.after, m.levels, m.bytes)
+            };
+            let oversized = m.oversized && (keep || m.output.is_none());
+            let incomplete = u32::from(levels) < w.max(h).ilog2() + 1;
+            bytes(&mut r.after_vram, size as u64);
+            count(&mut r.oversized_after, oversized);
+            count(&mut r.incomplete_mips_after, incomplete);
+            if self.linked[i] {
+                bytes(&mut r.linked_vram_after, size as u64);
+                count(&mut r.linked_oversized_after, oversized);
+                count(&mut r.linked_incomplete_mips_after, incomplete);
             }
         }
+    }
+
+    fn savings(r: &mut Report) {
         r.disk_bytes_saved = i128::from(r.before_disk) - i128::from(r.after_disk);
         r.vram_bytes_saved = i128::from(r.before_vram) - i128::from(r.after_vram);
     }
@@ -164,6 +193,30 @@ impl Choices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_totals_match_full_refresh_across_overlapping_choices() -> Result<()> {
+        let (project, mut report) = merges::tests::fixture();
+        for (i, file) in report.files.iter_mut().enumerate() {
+            file.copy = Some(file.source.clone());
+            file.before_disk = 100;
+            file.after_disk = 70 + i as u64 * 17;
+        }
+        let plan = merges::plan(&project, &report, Default::default(), 0, 0)?;
+        let mut choices = Choices::new(&project.items, &plan, &mut report);
+        for (files, keep, merge) in [
+            (vec![0, 1], true, false),
+            (vec![0, 1, 1], true, true),
+            (vec![2, 3, 4], false, true),
+            (vec![1, 5], false, false),
+        ] {
+            choices.set(files, keep, merge, &mut report);
+            let incremental = serde_json::to_vec(&report)?;
+            choices.refresh(&mut report);
+            assert_eq!(incremental, serde_json::to_vec(&report)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_equivalent_files_share_a_merge_decision() -> Result<()> {

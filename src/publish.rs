@@ -16,7 +16,7 @@ pub struct Profile {
     pub addon: bool,
     pub inspector: bool,
     pub enhanced: Option<PathBuf>,
-    digest: String,
+    pub(crate) digest: String,
     previous: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     newer: Vec<(String, String)>,
@@ -48,6 +48,13 @@ pub fn remember(project: &Path, profile: Profile) -> Result<()> {
     let file = profiles_file(project)?;
     let dir = file.parent().context("Profile directory")?;
     fs::create_dir_all(dir)?;
+    // Desktop and MCP can finish builds for different targets of the same project together.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(file.with_extension("lock"))?;
+    lock.lock().context("Locking build profiles")?;
     let mut list = recent(project)?;
     list.retain(|p| p.target != profile.target);
     list.insert(0, profile);
@@ -308,14 +315,26 @@ pub(crate) fn copy_makeup(
     }
     let stream = resource.join("stream");
     fs::create_dir_all(&stream)?;
-    let existing = walkdir::WalkDir::new(&stream)
-        .into_iter()
-        .map(|entry| entry.map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()))
-        .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
+    // Index the requested overlays, not every garment in the stream tree.
+    let requested = files
+        .keys()
+        .map(String::as_str)
+        .collect::<std::collections::HashSet<_>>();
+    let mut leaf = String::new();
+    for entry in walkdir::WalkDir::new(&stream) {
+        crate::progress::checkpoint()?;
+        let entry = entry?;
+        leaf.clear();
+        leaf.push_str(&entry.file_name().to_string_lossy());
+        leaf.make_ascii_lowercase();
+        ensure!(
+            !requested.contains(leaf.as_str()),
+            "Duplicate output {leaf}"
+        );
+    }
     for (filename, source) in files {
         crate::progress::checkpoint()?;
         crate::extras::validate_makeup_name(filename)?;
-        ensure!(!existing.contains(filename), "Duplicate output {filename}");
         fs::copy(source, stream.join(filename))?;
     }
     Ok(())
@@ -742,6 +761,47 @@ fn append_split_commands(guide: &mut String, edition: &str, names: &[String]) {
     guide.push_str("```\n");
 }
 
+pub(crate) fn project_resource_name<'a>(
+    project: Option<&'a Path>,
+    p: &Project,
+    inspector: bool,
+) -> Result<&'a str> {
+    let name = project
+        .and_then(Path::file_stem)
+        .and_then(|s| s.to_str())
+        .context("Save the project before building.")?;
+    pack::validate_name(name).with_context(|| {
+        format!("The project filename '{name}' is also the FiveM resource name. Use Save as (Ctrl+Shift+S) with a name like city_clothes.vcloth.")
+    })?;
+    ensure!(
+        p.resource_size_cap_bytes.is_none() || (p.addon && !inspector),
+        "The FiveM resource size cap requires add-on mode with Inspector off. Change those build options or clear the cap in Settings."
+    );
+    Ok(name)
+}
+
+pub(crate) fn new_target(parent: &Path, name: &str) -> Result<PathBuf> {
+    pack::validate_name(name)?;
+    let target = parent.join(name);
+    ensure!(
+        !target.try_exists()? && !target.is_symlink(),
+        "{} already exists. Choose another parent folder or use Build history to update a managed resource.",
+        target.display()
+    );
+    // Resolve directory links before checking for a resource above stream/ or other subfolders.
+    let absolute = std::path::absolute(parent)?;
+    if let Some(existing) = absolute.ancestors().find(|p| p.is_dir()) {
+        for dir in existing.canonicalize()?.ancestors() {
+            ensure!(
+                !dir.join("fxmanifest.lua").is_file() && !dir.join("__resource.lua").is_file(),
+                "Choose a parent folder outside the existing FiveM resource {}.",
+                dir.display()
+            );
+        }
+    }
+    Ok(target)
+}
+
 pub fn build(
     parent: &Path,
     name: &str,
@@ -749,13 +809,8 @@ pub fn build(
     inspector: bool,
     enhanced: Option<PathBuf>,
 ) -> Result<Profile> {
-    pack::validate_name(name)?;
+    let target = new_target(parent, name)?;
     fs::create_dir_all(parent)?;
-    let target = parent.join(name);
-    ensure!(
-        !target.try_exists()? && !target.is_symlink(),
-        "Choose a new resource folder"
-    );
     let stage = tempfile::tempdir_in(parent)?;
     let built = export_editions(stage.path(), name, p, inspector, enhanced.as_deref())?;
     let digest = fingerprint(&built)?;
@@ -777,11 +832,12 @@ impl Profile {
             self.addon == p.addon,
             "Switch to the saved profile’s export mode before copying."
         );
-        let target = parent.join(self.target.file_name().context("Missing resource name")?);
-        ensure!(
-            !target.try_exists()? && !target.is_symlink(),
-            "Resource already exists. Choose another parent folder."
-        );
+        let name = self
+            .target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Missing resource name")?;
+        let target = new_target(parent, name)?;
         if self.target.try_exists()? {
             ensure!(
                 !parent
@@ -937,6 +993,69 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_build_checks_name_and_size_cap_before_choosing_output() -> Result<()> {
+        let mut project = Project::default();
+        let valid = Some(Path::new("summer_pack.vcloth"));
+        let error = project_resource_name(Some(Path::new("my pack.vcloth")), &project, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("Ctrl+Shift+S"));
+        assert_eq!(project_resource_name(valid, &project, true)?, "summer_pack");
+        project.resource_size_cap_bytes = Some(1_000_000);
+        project.addon = false;
+        assert!(project_resource_name(valid, &project, false).is_err());
+        project.addon = true;
+        assert!(project_resource_name(valid, &project, true).is_err());
+        assert_eq!(project_resource_name(valid, &project, false)?, "summer_pack");
+        Ok(())
+    }
+
+    #[test]
+    fn new_build_rejects_existing_and_nested_resources_without_writing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path();
+        let target = new_target(parent, "summer")?;
+        assert!(!target.exists());
+        fs::create_dir(&target)?;
+        let collision = new_target(parent, "summer").unwrap_err().to_string();
+        assert!(collision.contains("summer") && collision.contains("Build history"));
+        let nested = target.join("stream/models");
+        fs::create_dir_all(&nested)?;
+        let alias = dir.path().join("alias");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &alias).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &alias).is_ok();
+        for manifest in ["fxmanifest.lua", "__resource.lua"] {
+            fs::write(target.join(manifest), b"game 'gta5'")?;
+            assert!(new_target(&target, "winter").is_err());
+            assert!(new_target(&nested, "winter").is_err());
+            if linked {
+                assert!(new_target(&alias, "winter").is_err());
+            }
+            assert!(!target.join("winter").exists());
+            fs::remove_file(target.join(manifest))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn makeup_rejects_nested_case_insensitive_collisions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let nested = root.path().join("stream/collection");
+        fs::create_dir_all(&nested)?;
+        fs::write(nested.join("MP_FM_FAOV_001.YTD"), b"original")?;
+        let source = root.path().join("source.ytd");
+        fs::write(&source, b"overlay")?;
+        let slot = "mp_fm_faov_001.ytd";
+        let overlays = [(slot.to_owned(), source.to_str().unwrap().to_owned())].into();
+        let err = copy_makeup(root.path(), &overlays).unwrap_err();
+        assert_eq!(err.to_string(), format!("Duplicate output {slot}"));
+        assert!(!root.path().join("stream").join(slot).exists());
+        Ok(())
+    }
+
     #[test]
     fn split_zip_staging_keeps_cancellation_open() -> Result<()> {
         std::thread::spawn(|| -> Result<()> {

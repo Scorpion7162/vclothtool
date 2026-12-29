@@ -35,19 +35,20 @@ pub(super) fn supported(path: &Path) -> bool {
 }
 
 pub(super) struct Viewer {
-    files: Vec<PathBuf>,
+    files: Arc<Vec<PathBuf>>,
+    model_slot: Option<usize>,
     index: usize,
     entries: Arc<Vec<(usize, usize, String)>>,
-    label: String,
+    pub(super) label: String,
     pub(super) view: SharedScene,
     pub(super) camera: [f32; 3],
     pub(super) pan: [f32; 2],
     pub(super) frame: Arc<RenderImage>,
     frame_camera: preview::ViewportCamera,
     drag: Option<Point<Pixels>>,
-    bounds: Arc<std::sync::Mutex<Bounds<Pixels>>>,
-    inspected: bool,
-    panel_size: [f32; 2],
+    pub(super) bounds: Arc<std::sync::Mutex<Bounds<Pixels>>>,
+    pub(super) inspected: bool,
+    pub(super) target: [usize; 2],
 }
 
 fn frame(mut image: image::RgbaImage) -> Arc<RenderImage> {
@@ -72,12 +73,26 @@ fn render(
 }
 
 impl Viewer {
+    pub(super) fn step_mesh(&mut self, backwards: bool) {
+        let count = self.view.section_count();
+        if count == 0 {
+            return;
+        }
+        let next = if !self.inspected {
+            if backwards { count - 1 } else { 0 }
+        } else {
+            (self.view.selected_section + if backwards { count - 1 } else { 1 }) % count
+        };
+        self.view.selected_section = next;
+        self.inspected = true;
+    }
+
     pub(super) fn present(&mut self, image: Arc<RenderImage>, camera: preview::ViewportCamera) {
         self.frame = image;
         self.frame_camera = camera;
     }
 
-    fn inspect(&mut self, point: [f32; 2], size: [usize; 2]) -> Option<preview::MeshHit> {
+    pub(super) fn inspect(&mut self, point: [f32; 2], size: [usize; 2]) -> Option<preview::MeshHit> {
         let hit = self
             .view
             .pick_viewport_mesh(self.frame_camera, size, point)?;
@@ -86,24 +101,24 @@ impl Viewer {
         Some(hit)
     }
 
-    pub(super) fn target(&self) -> [usize; 2] {
-        panel_target(self.panel_size[0], self.panel_size[1]).unwrap_or([800; 2])
-    }
     pub(super) fn rotate(&mut self, yaw: f32, pitch: f32, renderer: &mut DesktopRenderer) {
         self.camera[0] += yaw;
         self.camera[1] = (self.camera[1] + pitch).clamp(-1.57, 1.57);
-        let image = render(&self.view, self.camera, self.pan, renderer, self.target());
+        let image = render(&self.view, self.camera, self.pan, renderer, self.target);
         self.present(image, preview::ViewportCamera::new(self.camera, self.pan));
     }
     pub(super) fn panel(
         &self,
         status: &str,
         backdrop: preview::Backdrop,
+        target: Option<[f32; 2]>,
         cx: &mut Context<Studio>,
     ) -> Div {
         use crate::Action::*;
         let btn = |label, action| Studio::button(label, action, false, cx);
         let mut bar = row()
+            .flex_wrap()
+            .flex_shrink_0()
             .child(btn("Back   Esc", CloseQuick))
             .child(btn("Open files", QuickLook));
         if self.entries.len() > 1 {
@@ -113,7 +128,11 @@ impl Viewer {
                 .child(btn("Next", QuickStep(1)));
         }
         if self.view.has_geometry() {
-            bar = bar.child(btn("Wireframe   W", QuickWire));
+            bar = bar
+                .child(btn("Wireframe   W", QuickWire).accessible_checked(self.view.wireframe))
+                .child(btn("Inspect   M", Tool(tools::Tool::MeshPick))
+                    .accessible_name("Inspect surface at target, M")
+                    .accessible_checked(target.is_some()));
         }
         bar = bar
             .child(btn("Fit   F", QuickFit))
@@ -121,9 +140,9 @@ impl Viewer {
         let measured_bounds = self.bounds.clone();
         let selected = self.inspected.then(|| self.view.section_info()).flatten();
         let studio = cx.weak_entity();
-        let previous = self.panel_size;
+        let previous = self.target;
         let area = div()
-            .bg(rgb(backdrop.rgb()))
+            .bg(gpui::rgb(backdrop.rgb()))
             .relative()
             .overflow_hidden()
             .flex_1()
@@ -132,23 +151,18 @@ impl Viewer {
                 canvas(
                     move |bounds, window, _| {
                         *measured_bounds.lock().unwrap() = bounds;
-                        let measured =
-                            [f32::from(bounds.size.width), f32::from(bounds.size.height)];
-                        if measured != previous
-                            && let Some(target) = panel_target(measured[0], measured[1])
+                        if let Some(target) = panel_target(bounds.size, window.scale_factor())
+                            && target != previous
                         {
+                            let owner = measured_bounds.clone();
                             window.on_next_frame(move |_, cx| {
                                 let _ = studio.update(cx, |s, cx| {
-                                    if s.busy {
-                                        return;
-                                    }
-                                    if let Some(q) = &mut s.quick {
-                                        let changed = q.target() != target;
-                                        q.panel_size = measured;
-                                        if changed {
-                                            s.camera_dirty = true;
-                                            cx.notify();
-                                        }
+                                    if !s.busy && let Some(q) = &mut s.quick
+                                        && Arc::ptr_eq(&owner, &q.bounds) && q.target != target
+                                    {
+                                        q.target = target;
+                                        s.camera_dirty = true;
+                                        cx.notify();
                                     }
                                 });
                             });
@@ -167,6 +181,7 @@ impl Viewer {
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             )
+            .when_some(target, |d, p| d.child(viewport_overlay::mesh_target(p)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, _, _| {
@@ -186,33 +201,8 @@ impl Viewer {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                    if s.busy {
-                        return;
-                    }
-                    let Some(q) = &mut s.quick else {
-                        return;
-                    };
-                    let size = q.frame.size(0);
-                    let size = [size.width.0 as usize, size.height.0 as usize];
-                    let panel = *q.bounds.lock().unwrap();
-                    let Some(point) = contained_point(panel, e.position, size) else {
-                        return;
-                    };
-                    if !q.view.has_geometry() {
-                        return;
-                    }
-                    if let Some(hit) = q.inspect(point, size) {
-                        let uv = hit.uv.map_or_else(
-                            || "No UV".to_owned(),
-                            |[u, v]| format!("UV {u:.3}, {v:.3}"),
-                        );
-                        s.message = format!(
-                            "Triangle {} · {uv} · Right-drag to pan · F to fit",
-                            hit.triangle + 1
-                        );
-                    } else {
-                        s.message = "No mesh here · Middle-click a visible surface".into();
-                    }
+                    s.tools.mesh_cursor = None;
+                    s.inspect_surface(e.position);
                     cx.notify();
                 }),
             )
@@ -231,7 +221,8 @@ impl Viewer {
                         q.camera[0] += f32::from(d.x) * 0.01;
                         q.camera[1] = (q.camera[1] + f32::from(d.y) * 0.01).clamp(-1.57, 1.57);
                     } else {
-                        let side = q.panel_size[0].min(q.panel_size[1]).max(1.);
+                        let panel = q.bounds.lock().unwrap().size;
+                        let side = f32::from(panel.width.min(panel.height)).max(1.);
                         q.pan[0] += f32::from(d.x) / side;
                         q.pan[1] += f32::from(d.y) / side;
                     }
@@ -268,13 +259,22 @@ impl Viewer {
                                 .map_or_else(|| self.label.clone(), |(info, _)| info.clone()),
                         ),
                     )
-                    .when_some(selected, |d, (_, hidden)| {
-                        d.child(btn(
-                            if hidden { "Show H" } else { "Hide H" },
-                            QuickMesh(preview::Visibility::Toggle),
-                        ))
-                        .child(btn("Solo S", QuickMesh(preview::Visibility::Solo)))
-                        .child(btn("All A", QuickMesh(preview::Visibility::All)))
+                    .when_some(selected, |d, (info, hidden)| {
+                        d.child(
+                            btn(
+                                if hidden { "Show H" } else { "Hide H" },
+                                QuickMesh(preview::Visibility::Toggle),
+                            )
+                            .accessible_name(format!("{} mesh {info}, H", if hidden { "Show" } else { "Hide" })),
+                        )
+                        .child(
+                            btn("Solo S", QuickMesh(preview::Visibility::Solo))
+                                .accessible_name(format!("Show only mesh {info}, S")),
+                        )
+                        .child(
+                            btn("All A", QuickMesh(preview::Visibility::All))
+                                .accessible_name("Show all meshes, A"),
+                        )
                     })
                     .child(note(status.to_owned()).truncate().max_w(px(285.))),
             )
@@ -287,6 +287,15 @@ impl Studio {
         ensure!(
             self.path.is_none() && !files.is_empty() && files.iter().all(|p| supported(p)),
             "Select a YDD model or YTD dictionary."
+        );
+        let mut models = files
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ydd")));
+        let model_slot = models.next().map(|(slot, _)| slot);
+        ensure!(
+            models.next().is_none(),
+            "Choose one YDD and optional YTD variations."
         );
         let mut entries = Vec::new();
         for (slot, file) in files
@@ -304,7 +313,7 @@ impl Studio {
                     .map(|(entry, name)| (slot, entry, name)),
             );
         }
-        self.show_quick(files, Arc::new(entries), index)
+        self.show_quick(Arc::new(files), model_slot, Arc::new(entries), index)
     }
     fn retire_quick_render(&mut self) {
         // The outgoing camera job may still complete. Its image and retry
@@ -315,18 +324,12 @@ impl Studio {
 
     fn show_quick(
         &mut self,
-        files: Vec<PathBuf>,
+        files: Arc<Vec<PathBuf>>,
+        model_slot: Option<usize>,
         entries: Arc<Vec<(usize, usize, String)>>,
         index: usize,
     ) -> Result<()> {
-        let mut models = files
-            .iter()
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ydd")));
-        let model = models.next();
-        ensure!(
-            models.next().is_none(),
-            "Choose one YDD and optional YTD variations."
-        );
+        let model = model_slot.map(|slot| &files[slot]);
         let mut label = model
             .map(|m| filename(&m.to_string_lossy()))
             .unwrap_or_default();
@@ -338,19 +341,13 @@ impl Studio {
             label.push_str(&format!("{}  ·  {name}", filename(&file.to_string_lossy())));
             (file.as_path(), *entry)
         });
-        let camera = self
+        let previous = self
             .quick
             .as_ref()
-            .filter(|q| q.files == files)
-            .map(|q| q.camera)
-            .unwrap_or([0., 0., 1.]);
-        let pan = self
-            .quick
-            .as_ref()
-            .filter(|q| q.files == files)
-            .map_or([0.; 2], |q| q.pan);
-        let panel_size = self.quick.as_ref().map_or([800.; 2], |q| q.panel_size);
-        let target = self.quick.as_ref().map_or([800; 2], Viewer::target);
+            .filter(|q| Arc::ptr_eq(&q.files, &files) || q.files == files);
+        let camera = previous.map_or([0., 0., 1.], |q| q.camera);
+        let pan = previous.map_or([0.; 2], |q| q.pan);
+        let target = self.quick.as_ref().map_or([800; 2], |q| q.target);
         let scene = if let Some(path) = model {
             let mut scene = if let Some((dictionary, entry)) = selected {
                 preview::Preview::load_at(path, Some(dictionary), None, entry)?
@@ -365,11 +362,7 @@ impl Studio {
                 scene
             };
             ensure!(scene.has_geometry(), "No previewable geometry");
-            scene.wireframe = self
-                .quick
-                .as_ref()
-                .filter(|q| q.files == files)
-                .is_some_and(|q| q.view.wireframe);
+            scene.wireframe = previous.is_some_and(|q| q.view.wireframe);
             scene
         } else {
             let (path, entry) = selected.context("Select a texture entry.")?;
@@ -380,14 +373,15 @@ impl Studio {
         let frame = render(&scene, camera, pan, &mut self.renderer, target);
         progress::checkpoint()?;
         self.message = if model.is_some() {
-            "Drag to rotate · Right-drag to pan · Middle-click a mesh · Scroll to zoom · B background"
+            "Drag or Ctrl+Shift+arrows rotate · Right-drag or Ctrl+arrows pan · Tab selects mesh · M inspects surface · +/− zoom · B background"
         } else {
-            "Quick preview · Drag to pan · Scroll to zoom · B background"
+            "Quick preview · Drag or Ctrl+arrows pan · Scroll or +/− zoom · B background"
         }
         .into();
         self.retire_quick_render();
         self.quick = Some(Viewer {
             files,
+            model_slot,
             index,
             entries,
             label,
@@ -399,7 +393,7 @@ impl Studio {
             drag: None,
             bounds: Default::default(),
             inspected: false,
-            panel_size,
+            target,
         });
         Ok(())
     }
@@ -427,8 +421,9 @@ impl Studio {
                 let index =
                     (q.index as i64 + step as i64).rem_euclid(q.entries.len() as i64) as usize;
                 let files = q.files.clone();
+                let model_slot = q.model_slot;
                 let entries = q.entries.clone();
-                self.show_quick(files, entries, index)?;
+                self.show_quick(files, model_slot, entries, index)?;
             }
             Action::QuickMesh(mode) => {
                 if !q.view.has_geometry()

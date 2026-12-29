@@ -281,10 +281,22 @@ impl Item {
     // Freeze positional source names before reordering. Empty entries prevent
     // an unnamed variation from inheriting the previous occupant's name.
     fn freeze_texture_labels(&mut self) {
-        if self.durty_origin.is_some() {
-            for index in 0..self.textures.len() {
-                let name = self.texture_label(index).unwrap_or_default().to_owned();
-                self.texture_labels.insert(index, name);
+        let Some(origin) = &self.durty_origin else {
+            return;
+        };
+        // Preserve explicit edits and the first source name at each position.
+        for (position, name) in &origin.textures {
+            let index = *position as usize;
+            if index < self.textures.len() {
+                self.texture_labels
+                    .entry(index)
+                    .or_insert_with(|| name.clone());
+            }
+        }
+        for index in 0..self.textures.len() {
+            let label = self.texture_labels.entry(index).or_default();
+            if self.reserved_drawable || self.reserved_textures.contains(&index) {
+                *label = String::new();
             }
         }
     }
@@ -440,6 +452,41 @@ pub(crate) fn scan_with_artwork(
     scan_import(paths, gender, artwork, makeup, None)
 }
 
+pub(super) fn prefix_gender(prefix: &str) -> Option<&'static str> {
+    match prefix.get(..5)? {
+        head if head.eq_ignore_ascii_case("mp_f_") => Some("female"),
+        head if head.eq_ignore_ascii_case("mp_m_") => Some("male"),
+        _ => None,
+    }
+}
+
+pub(super) fn folder_gender(folder: &Path) -> Option<&'static str> {
+    folder
+        .ancestors()
+        .filter_map(|a| a.file_name()?.to_str())
+        .map(str::to_ascii_lowercase)
+        .find_map(|s| {
+            if s.starts_with("mp_f_freemode_01") || s.starts_with("mp_m_freemode_01") {
+                return prefix_gender(&s);
+            }
+            let name = s
+                .strip_suffix(".rpf")
+                .or_else(|| s.strip_suffix(".zip"))
+                .unwrap_or(&s);
+            let mut female = matches!(name, "f" | "mp_f");
+            let mut male = matches!(name, "m" | "mp_m");
+            for word in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+                female |= matches!(word, "female" | "females" | "women");
+                male |= matches!(word, "male" | "males" | "men");
+            }
+            match (female, male) {
+                (true, false) => Some("female"),
+                (false, true) => Some("male"),
+                _ => None,
+            }
+        })
+}
+
 pub(crate) fn scan_import(
     paths: &[PathBuf],
     gender: &str,
@@ -454,7 +501,7 @@ pub(crate) fn scan_import(
     let mut scanned = 0;
     let mut resources = BTreeMap::<PathBuf, Vec<usize>>::new();
     let mut last_folder = PathBuf::new();
-    let mut inferred = String::new();
+    let mut inferred = None;
     for path in paths {
         crate::progress::checkpoint()?;
         let root = std::path::absolute(path)?;
@@ -501,10 +548,17 @@ pub(crate) fn scan_import(
                 }
                 continue;
             }
-            let Some((stem, ext)) = file.rsplit_once('.') else {
-                continue;
-            };
+            let (stem, ext) = file.rsplit_once('.').unwrap_or(("", ""));
             if !matches!(ext, "ydd" | "ytd" | "yld") {
+                // Warn about explicit selections, not unrelated files found in a folder.
+                if entry.depth() == 0 {
+                    let help = if matches!(ext, "png" | "jpg" | "jpeg" | "dds") {
+                        "Select a garment and add images separately with Add texture."
+                    } else {
+                        "Choose YDD models, YTD textures or YLD physics."
+                    };
+                    warnings.push(format!("Skipped {}. {help}", entry.path().display()));
+                }
                 continue;
             }
             // WalkDir starts at the absolute root above.
@@ -555,48 +609,13 @@ pub(crate) fn scan_import(
                 continue;
             }
             let folder = absolute.parent().context("Missing parent")?;
-            let ped = if !prefix.starts_with("mp_f_") && !prefix.starts_with("mp_m_") {
+            let sex = prefix_gender(prefix).unwrap_or_else(|| {
                 if last_folder != folder {
-                    inferred = folder
-                        .ancestors()
-                        .filter_map(|a| a.file_name()?.to_str())
-                        .map(str::to_ascii_lowercase)
-                        .find_map(|s| {
-                            if s.starts_with("mp_f_freemode_01")
-                                || s.starts_with("mp_m_freemode_01")
-                            {
-                                return Some(s);
-                            }
-                            let name = s
-                                .strip_suffix(".rpf")
-                                .or_else(|| s.strip_suffix(".zip"))
-                                .unwrap_or(&s);
-                            let mut female = matches!(name, "f" | "mp_f");
-                            let mut male = matches!(name, "m" | "mp_m");
-                            for word in name.split(|c: char| !c.is_ascii_alphanumeric()) {
-                                female |= matches!(word, "female" | "females" | "women");
-                                male |= matches!(word, "male" | "males" | "men");
-                            }
-                            match (female, male) {
-                                (true, false) => Some("mp_f_".into()),
-                                (false, true) => Some("mp_m_".into()),
-                                _ => None,
-                            }
-                        })
-                        .unwrap_or_default();
+                    inferred = folder_gender(folder);
                     last_folder = folder.to_owned();
                 }
-                inferred.as_str()
-            } else {
-                prefix
-            };
-            let sex = if ped.starts_with("mp_f_") {
-                "female"
-            } else if ped.starts_with("mp_m_") {
-                "male"
-            } else {
-                gender
-            };
+                inferred.unwrap_or(gender)
+            });
             let key = (
                 sex.to_owned(),
                 slot,
@@ -780,9 +799,9 @@ pub(crate) fn scan_import(
             || artwork
                 .as_ref()
                 .is_some_and(|(_, ink)| !ink.designs.is_empty()),
-        "No supported clothing YDD files found. {}",
+        "No supported clothing YDD files found. Choose a model such as jbib_000_u.ydd with its textures in the same folder.{}",
         warnings.first().map_or(String::new(), |first| format!(
-            "{} warnings. First example: {first}",
+            " Warnings ({}). First example: {first}",
             warnings.len()
         ))
     );
@@ -1451,7 +1470,7 @@ fn archive_passthrough_keeps_sources_out_of_staging() -> Result<()> {
 
 mod conditional;
 pub(crate) use conditional::isolate_links;
-pub(crate) use conditional::reserve_batch;
+pub(crate) use conditional::{remove_conditional_items, reserve_batch};
 pub(crate) use conditional::split_links;
 mod creature;
 mod fps_mask;
@@ -1976,7 +1995,7 @@ pub(crate) fn export_rows(
     let stream = tmp.path().join("stream");
     fs::create_dir(&stream)?;
     let mut manifest = String::from("fx_version 'cerulean'\ngame 'gta5'\n");
-    let mut mask_assets = BTreeMap::new();
+    let mut mask_assets = fps_mask::WrittenAssets::default();
     let mut groups = BTreeMap::new();
     for i in items.iter().map(|row| row.as_ref()) {
         ensure!(
@@ -2768,6 +2787,38 @@ const SCHEMA: &[u8] = &[
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn frozen_labels_match_original_lookups_on_sparse_imports() {
+        let mut item = Item {
+            textures: vec![String::new(); 6],
+            texture_labels: BTreeMap::from([(0, "edit".into()), (2, String::new())]),
+            reserved_textures: [3].into_iter().collect(),
+            durty_origin: Some(Box::new(crate::dct::Origin {
+                creator: None,
+                model: String::new(),
+                drawable: 0,
+                slot: String::new(),
+                gender: String::new(),
+                textures: vec![
+                    (3, "reserved".into()),
+                    (1, "first".into()),
+                    (1, "duplicate".into()),
+                    (2, "erased".into()),
+                    (0, "old".into()),
+                    (8, "out of range".into()),
+                ],
+                changed_at_import: Vec::new(),
+            })),
+            ..Default::default()
+        };
+        let expected = (0..item.textures.len())
+            .map(|i| (i, item.texture_label(i).unwrap_or_default().to_owned()))
+            .collect::<BTreeMap<_, _>>();
+        item.freeze_texture_labels();
+        assert_eq!(item.texture_labels, expected);
+    }
+
     #[test]
     fn large_collection_order_and_oversized_preflight() {
         let normal = Item {
@@ -3293,7 +3344,7 @@ mod tests {
     fn alternate_removal_compacts_rules_across_three_collections() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let model = dir.path().join("base.ydd");
-        fs::write(&model, [0])?;
+        fs::write(&model, [0; 4])?;
         let item = |slot: &str| Item {
             gender: "female".into(),
             slot: slot.into(),
@@ -3309,7 +3360,7 @@ mod tests {
         let other = 386;
         for number in 1..=3 {
             let path = dir.path().join(format!("alt_{number}.ydd"));
-            fs::write(&path, [number])?;
+            fs::write(&path, [number; 4])?;
             items[target]
                 .alternates
                 .push(path.to_string_lossy().into_owned());
@@ -3357,7 +3408,7 @@ mod tests {
         let output = export(dir.path(), "after", true, &items)?;
         assert_eq!(
             fs::read(output.join("stream/mp_f_freemode_01_after_03^jbib_000_u_2.ydd"))?,
-            [3]
+            [3; 4]
         );
         assert!(
             !output
